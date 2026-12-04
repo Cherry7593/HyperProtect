@@ -1,0 +1,435 @@
+package net.coreprotect.command.parser;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+
+import org.bukkit.Material;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.EntityType;
+
+import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import net.coreprotect.language.LocalizedNames;
+import net.coreprotect.language.Phrase;
+import net.coreprotect.model.BlockGroup;
+import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.utility.BlockTypeUtils;
+import net.coreprotect.utility.Chat;
+import net.coreprotect.utility.Color;
+import net.coreprotect.utility.EntityUtils;
+import net.coreprotect.utility.MaterialUtils;
+
+/**
+ * Parser for material and entity related command arguments
+ */
+public class MaterialParser {
+
+    /** H5: Hard ceiling on deduplicated material/entity targets in {@code i:} / {@code e:}. */
+    public static final int MAX_MATERIALS = 64;
+
+    private static final String[] INCLUDE_PREFIXES = {
+            "include:",
+            "blocks:",
+            "block:",
+            "items:",
+            "item:",
+            "type:",
+            "i:",
+            "b:"
+    };
+
+    private static final String[] EXCLUDE_PREFIXES = {
+            "exclude:",
+            "e:"
+    };
+
+    private static final Map<String, Supplier<Set<Material>>> TAGS = Map.of(
+            "#button", () -> BlockGroup.BUTTONS,
+            "#sign", () -> BlockGroup.SIGNS,
+            "#container", () -> BlockGroup.CONTAINERS,
+            "#door", () -> BlockGroup.DOORS,
+            "#natural", () -> BlockGroup.NATURAL_BLOCKS,
+            "#pressure_plate", () -> BlockGroup.PRESSURE_PLATES,
+            "#shulker_box", () -> BlockGroup.SHULKER_BOXES,
+            "#bundle", () -> BlockGroup.BUNDLES.isEmpty() ? null : BlockGroup.BUNDLES);
+
+    public static String stripIncludePrefix(String normalizedArgument) {
+        return ParserUtils.stripPrefix(normalizedArgument, INCLUDE_PREFIXES);
+    }
+
+    public static String stripExcludePrefix(String normalizedArgument) {
+        return ParserUtils.stripPrefix(normalizedArgument, EXCLUDE_PREFIXES);
+    }
+
+    /**
+     * Parse restricted materials and entities from command arguments
+     * 
+     * @param player
+     *            The command sender
+     * @param inputArguments
+     *            The command arguments
+     * @param argAction
+     *            The list of actions to include
+     * @return A list of restricted materials and entities
+     */
+    public static List<Object> parseRestricted(CommandSender player, String[] inputArguments, List<Integer> argAction) {
+        Set<Object> restrictedSet = new LinkedHashSet<>();
+        int explicitTokens = 0;
+        int next = 0;
+        String activePrefix = null;
+        boolean hasResolvedItem = false;
+
+        for (int index = 1; index < inputArguments.length; index++) {
+            String argument = ParserUtils.normalize(inputArguments[index]);
+
+            if (ParserUtils.equalsAny(argument, INCLUDE_PREFIXES)) {
+                if (activePrefix != null && !hasResolvedItem) {
+                    rejectTarget(player, activePrefix);
+                    return null;
+                }
+                activePrefix = argument;
+                hasResolvedItem = false;
+                next = 4;
+                continue;
+            }
+
+            String stripped = stripIncludePrefix(argument);
+            boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
+            if (activePrefix != null && !hasResolvedItem && (startsParameter || stripped != null)) {
+                rejectTarget(player, activePrefix);
+                return null;
+            }
+            if (stripped == null && next == 4 && startsParameter) {
+                activePrefix = null;
+                hasResolvedItem = false;
+                next = 0;
+                continue;
+            }
+            if (next == 4 || stripped != null) {
+                if (stripped != null) {
+                    activePrefix = argument.substring(0, argument.length() - stripped.length());
+                    hasResolvedItem = false;
+                }
+                String spec = (stripped != null) ? stripped : argument;
+                if (spec.contains(",")) {
+                    for (String part : spec.split(",")) {
+                        String candidate = part.trim();
+                        if (!candidate.isEmpty()) {
+                            if (++explicitTokens > MAX_MATERIALS) {
+                                rejectTarget(player, candidate);
+                                return null;
+                            }
+                            if (!addRestrictedTarget(player, candidate, argAction, restrictedSet)) {
+                                return null;
+                            }
+                            hasResolvedItem = true;
+                        }
+                    }
+                    next = spec.endsWith(",") ? 4 : 0;
+                }
+                else {
+                    if (spec.isEmpty() && activePrefix != null && !hasResolvedItem) {
+                        rejectTarget(player, activePrefix);
+                        return null;
+                    }
+                    if (++explicitTokens > MAX_MATERIALS) {
+                        rejectTarget(player, spec);
+                        return null;
+                    }
+                    if (!addRestrictedTarget(player, spec, argAction, restrictedSet)) {
+                        return null;
+                    }
+                    hasResolvedItem = true;
+                    next = 0;
+                }
+                if (next == 0) {
+                    activePrefix = null;
+                    hasResolvedItem = false;
+                }
+            }
+            else {
+                next = 0;
+            }
+        }
+        if (activePrefix != null && !hasResolvedItem) {
+            rejectTarget(player, activePrefix);
+            return null;
+        }
+        return new ArrayList<>(restrictedSet);
+    }
+
+    /**
+     * Parse excluded materials and entities from command arguments
+     * 
+     * @param player
+     *            The command sender
+     * @param inputArguments
+     *            The command arguments
+     * @param argAction
+     *            The list of actions to include
+     * @return A map of excluded materials and entities
+     */
+    public static Map<Object, Boolean> parseExcluded(CommandSender player, String[] inputArguments, List<Integer> argAction) {
+        Map<Object, Boolean> excluded = new LinkedHashMap<>();
+        int explicitTokens = 0;
+        int next = 0;
+        String activePrefix = null;
+        boolean hasCandidate = false;
+
+        for (int index = 1; index < inputArguments.length; index++) {
+            String argument = ParserUtils.normalize(inputArguments[index]);
+
+            if (ParserUtils.equalsAny(argument, EXCLUDE_PREFIXES)) {
+                if (activePrefix != null && !hasCandidate) {
+                    rejectTarget(player, activePrefix);
+                    return null;
+                }
+                activePrefix = argument;
+                hasCandidate = false;
+                next = 5;
+                continue;
+            }
+
+            String stripped = stripExcludePrefix(argument);
+            boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
+            if (activePrefix != null && !hasCandidate && (startsParameter || stripped != null)) {
+                rejectTarget(player, activePrefix);
+                return null;
+            }
+            if (stripped == null && next == 5 && startsParameter) {
+                activePrefix = null;
+                hasCandidate = false;
+                next = 0;
+                continue;
+            }
+            if (next == 5 || stripped != null) {
+                if (stripped != null) {
+                    activePrefix = argument.substring(0, argument.length() - stripped.length());
+                    hasCandidate = false;
+                }
+                String spec = (stripped != null) ? stripped : argument;
+                if (spec.contains(",")) {
+                    for (String part : spec.split(",")) {
+                        String candidate = part.trim();
+                        if (!candidate.isEmpty()) {
+                            if (++explicitTokens > MAX_MATERIALS) {
+                                rejectTarget(player, candidate);
+                                return null;
+                            }
+                            if (!addExcludedTarget(player, candidate, argAction, excluded)) {
+                                return null;
+                            }
+                            hasCandidate = true;
+                        }
+                    }
+                    next = spec.endsWith(",") ? 5 : 0;
+                }
+                else {
+                    if (spec.isEmpty() && activePrefix != null && !hasCandidate) {
+                        rejectTarget(player, activePrefix);
+                        return null;
+                    }
+                    if (++explicitTokens > MAX_MATERIALS) {
+                        rejectTarget(player, spec);
+                        return null;
+                    }
+                    if (!addExcludedTarget(player, spec, argAction, excluded)) {
+                        return null;
+                    }
+                    hasCandidate = true;
+                    next = 0;
+                }
+                if (next == 0) {
+                    activePrefix = null;
+                    hasCandidate = false;
+                }
+            }
+            else {
+                next = 0;
+            }
+        }
+        if (activePrefix != null && !hasCandidate) {
+            rejectTarget(player, activePrefix);
+            return null;
+        }
+        return excluded;
+    }
+
+    private static boolean addRestrictedTarget(CommandSender player, String token, List<Integer> argAction, Set<Object> restricted) {
+        Set<Material> tagMaterials = resolveTagMaterials(token);
+        if (tagMaterials != null) {
+            restricted.addAll(tagMaterials);
+            return true;
+        }
+        Object target = hasInvalidNamespace(token) ? null : resolveTarget(token, argAction);
+        if (target != null) {
+            if (!restricted.contains(target) && restricted.size() >= MAX_MATERIALS && !hasAnyTagExpansion(restricted)) {
+                return rejectTarget(player, token);
+            }
+            restricted.add(target);
+            return true;
+        }
+        return rejectTarget(player, token);
+    }
+
+    private static boolean hasAnyTagExpansion(Set<Object> targets) {
+        return targets.size() > MAX_MATERIALS;
+    }
+
+    private static boolean addExcludedTarget(CommandSender player, String token, List<Integer> argAction, Map<Object, Boolean> excluded) {
+        if (hasInvalidNamespace(token)) {
+            return rejectTarget(player, token);
+        }
+        if (!checkTags(token, excluded)) {
+            Object target = resolveTarget(token, argAction);
+            if (target != null) {
+                excluded.put(target, false);
+            }
+            else if (token.indexOf(':') >= 0) {
+                return rejectTarget(player, token);
+            }
+        }
+        return true;
+    }
+
+    private static boolean rejectTarget(CommandSender player, String token) {
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_INCLUDE, token));
+        return false;
+    }
+
+    private static boolean hasInvalidNamespace(String token) {
+        int separator = token.indexOf(':');
+        return separator >= 0 && (separator == token.length() - 1 || token.indexOf(':', separator + 1) >= 0);
+    }
+
+    private static String normalizeDefaultNamespace(String token) {
+        return token.startsWith(":") ? token.substring(1) : token;
+    }
+
+    private static Object resolveTarget(String token, List<Integer> argAction) {
+        token = normalizeDefaultNamespace(token);
+        String materialToken = LocalizedNames.resolveMaterialAlias(token);
+        String entityToken = LocalizedNames.resolveEntityAlias(token);
+        boolean containerAction = argAction != null && argAction.contains(LookupActions.CONTAINER);
+        boolean entityAction = argAction != null && !argAction.isEmpty()
+                && argAction.stream().allMatch(action -> action == LookupActions.ENTITY_KILL || action == LookupActions.ENTITY_SPAWN);
+        if (entityAction) {
+            EntityType entityType = EntityUtils.getEntityType(entityToken);
+            if (entityType != null) {
+                return entityType;
+            }
+        }
+        Material material = MaterialUtils.getType(materialToken);
+        if (material != null && (containerAction || material.isBlock())) {
+            return material;
+        }
+        if (!containerAction && !entityAction && BlockTypeUtils.hasBlockType(materialToken)) {
+            return BlockTypeUtils.normalizeKey(materialToken);
+        }
+        if (!entityAction && CraftEngineBridge.isKnownId(materialToken)) {
+            return materialToken.trim().toLowerCase(Locale.ROOT);
+        }
+        EntityType entityType = EntityUtils.getEntityType(entityToken);
+        if (entityType != null) {
+            return entityType;
+        }
+        return material;
+    }
+
+    /**
+     * Get a map of block tags and their associated materials
+     * 
+     * @return A map of block tags and their associated materials
+     */
+    public static Map<String, Set<Material>> getTags() {
+        Map<String, Set<Material>> tagMap = new HashMap<>();
+        TAGS.forEach((tag, supplier) -> {
+            Set<Material> materials = supplier.get();
+            if (materials != null) {
+                tagMap.put(tag, materials);
+            }
+        });
+        return tagMap;
+    }
+
+    private static Set<Material> resolveTagMaterials(String argument) {
+        Supplier<Set<Material>> supplier = argument == null ? null : TAGS.get(argument);
+        return supplier == null ? null : supplier.get();
+    }
+
+    /**
+     * Check if an argument matches a block tag
+     * 
+     * @param argument
+     *            The argument to check
+     * @return true if the argument matches a block tag
+     */
+    public static boolean checkTags(String argument) {
+        return resolveTagMaterials(argument) != null;
+    }
+
+    /**
+     * Check if an argument matches a block tag and add the associated materials to the list
+     * 
+     * @param argument
+     *            The argument to check
+     * @param list
+     *            The list to add the associated materials to
+     * @return true if the argument matches a block tag
+     */
+    public static boolean checkTags(String argument, Map<Object, Boolean> list) {
+        Set<Material> materials = resolveTagMaterials(argument);
+        if (materials == null) {
+            return false;
+        }
+        for (Material block : materials) {
+            list.put(block, false);
+        }
+        return true;
+    }
+
+    /**
+     * Check if an argument matches a block tag and add the associated materials to the list
+     * 
+     * @param argument
+     *            The argument to check
+     * @param list
+     *            The list to add the associated materials to
+     * @return true if the argument matches a block tag
+     */
+    public static boolean checkTags(String argument, List<Object> list) {
+        Set<Material> materials = resolveTagMaterials(argument);
+        if (materials == null) {
+            return false;
+        }
+        list.addAll(materials);
+        return true;
+    }
+
+    /**
+     * Check if a string represents a block or entity
+     * 
+     * @param argument
+     *            The string to check
+     * @return true if the string represents a block or entity
+     */
+    public static boolean isBlockOrEntity(String argument) {
+        if (argument == null || hasInvalidNamespace(argument)) {
+            return false;
+        }
+        String target = normalizeDefaultNamespace(argument);
+        String materialTarget = LocalizedNames.resolveMaterialAlias(target);
+        String entityTarget = LocalizedNames.resolveEntityAlias(target);
+        return checkTags(argument)
+                || MaterialUtils.getType(materialTarget) != null
+                || BlockTypeUtils.hasBlockType(materialTarget)
+                || CraftEngineBridge.isKnownId(materialTarget)
+                || EntityUtils.getEntityType(entityTarget) != null;
+    }
+}

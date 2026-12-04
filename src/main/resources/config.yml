@@ -1,0 +1,250 @@
+# HyperProtect 配置文件（修改数据库连接后请执行 /hp reload 或重启）
+
+# === 数据库 ===
+# 数据库引擎：timescaledb | postgresql | mysql
+database-type: postgresql
+# 数据表前缀
+table-prefix: hp_
+# 数据库连接池最大连接数
+maximum-pool-size: 10
+
+# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 COREPROTECT_PG_PASSWORD）
+postgresql-host: 127.0.0.1
+postgresql-port: 5432
+postgresql-database: hyperprotect
+postgresql-schema: public
+postgresql-username: hyperprotect
+postgresql-password: ""
+# TLS 模式：disable | allow | prefer | require | verify-ca | verify-full
+postgresql-sslmode: prefer
+
+# TimescaleDB 转冷压缩期限（不删历史）：auto 按近一天的数据量和数据库内存调整；也可填 12h、3d。
+timescaledb-hot-window: auto
+
+# MySQL / MariaDB 连接（密码留空时读取环境变量 COREPROTECT_MYSQL_PASSWORD）
+mysql-host: 127.0.0.1
+mysql-port: 3306
+mysql-database: database
+mysql-username: root
+mysql-password: ""
+
+# === 通用 ===
+# 语言：zh-cn | zh-tw | en
+language: zh-cn
+# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）
+auto-purge: false
+# 启动检查更新
+check-updates: false
+# 本地记录详细异常堆栈
+error-reporting: true
+# 启用 CoreProtectAPI
+api-enabled: true
+# 回滚与还原时默认显示详细进度
+verbose: true
+# 回滚与还原默认半径（0 表示不补默认半径）
+default-radius: 10
+# 单次命令最大半径（0 表示不限）
+max-radius: 100
+# 查询每页条数（1 ~ 20）
+lookup-rows: 8
+# 回滚容器内物品变更
+rollback-items: true
+# 回滚实体击杀与玩家生成实体
+rollback-entities: true
+# 跳过无意义自然数据（如僵尸白天自燃）
+skip-generic-data: true
+
+# === 基础事件记录 ===
+# 玩家放置方块
+block-place: true
+# 玩家破坏方块
+block-break: true
+# 支撑方块破坏引发的自然脱落（门/床/牌子/火把回滚需开启）
+natural-break: true
+# 重力方块下落移动（沙子/沙砾/混凝土粉末）
+block-movement: true
+# 活塞推动方块
+pistons: true
+# 发射器放置与移除方块/液体
+dispensers: true
+# 火焰烧毁方块
+block-burn: true
+# 火焰蔓延引燃方块
+block-ignite: true
+# 火焰自然熄灭
+fire-extinguish: false
+# 爆炸破坏方块
+explosions: true
+# 实体更改方块（细分见下方 logging.entity-change）
+entity-change: true
+# 实体死亡与击杀（细分见下方 logging.mob-farms）
+entity-kills: true
+# 玩家放置或生成实体
+entity-spawns: true
+# 告示牌文字、颜色与涂蜡
+sign-text: true
+# 桶放置与回收水/岩浆/细雪
+buckets: true
+# 树叶自然腐烂
+leaf-decay: false
+# 树木生长
+tree-growth: false
+# 蘑菇生长
+mushroom-growth: false
+# 藤蔓、竹子、海带、紫颂花蔓延生长
+vine-growth: false
+# 幽匿蔓延
+sculk-spread: false
+# 传送门生成
+portals: true
+# 水流扩散
+water-flow: false
+# 岩浆流动
+lava-flow: true
+# 液体源头归因到倒液玩家
+liquid-tracking: true
+# 玩家存取容器物品
+item-transactions: true
+# 玩家丢弃物品
+item-drops: true
+# 玩家拾取物品
+item-pickups: true
+# 漏斗/投掷器容器间传物（细分见下方 logging.hopper-*）
+hopper-transactions: false
+# 玩家方块与实体交互
+player-interactions: true
+# 玩家聊天消息
+player-messages: false
+# 玩家指令（自动脱敏密码类指令）
+player-commands: false
+# 玩家登录与登出
+player-sessions: false
+# 玩家改名历史
+username-changes: true
+# WorldEdit / FAWE 选区修改
+worldedit: true
+
+# === 内存 ===
+memory:
+  # 预设档位：auto（按 -Xmx 自适应）| low | balanced | high
+  profile: auto
+  # 以下均支持：auto（跟随档位）| 百分比（如 0.2%）| 固定大小（如 128M、512M、1G）
+  # 写入缓冲队列上限（超限时溢写到磁盘）
+  queue: auto
+  # 队列磁盘溢写上限（设为 0 关闭溢写）
+  disk-spill: auto
+  # 运行时事件与查询缓存上限
+  cache: auto
+  # PostgreSQL 物品/方块状态去重缓存上限
+  dedup-cache: auto
+
+# === 机器与生物细粒度开关 ===
+logging:
+  # 漏斗/投掷器在容器间传物
+  hopper-container-transfer: false
+  # 漏斗/漏斗矿车吸取地面掉落物
+  hopper-pickup: false
+  # 漏斗吸走玩家主动丢弃的物品时仍保留记录
+  hopper-pickup-keep-player-drops: true
+  # 漏斗吸走带附魔/NBT/潜影盒/自定义物品时仍保留记录
+  hopper-pickup-keep-valuable-meta: true
+  # 发射器容器消耗
+  dispenser-container: true
+  # 发射器放置方块
+  dispenser-block-place: true
+  # 发射器骨粉催熟
+  dispenser-bonemeal: false
+  # 发射器放水/收水/放岩浆
+  dispenser-liquid: true
+  # 发射器剪羊毛与生物
+  dispenser-shear: false
+  # 铜傀儡分拣容器交易
+  copper-golem-transactions: false
+  # 自动合成器物品变动
+  crafter-transactions: false
+  # 熔炉自动烧炼变动
+  furnace-transactions: false
+  # 刷石机/玄武岩机凝固生成方块
+  cobble-generator: false
+  # 冰霜行者踩水结冰
+  frost-walker: false
+  # 海绵吸水与排水
+  sponge-absorb: true
+  # 玩家与实体操作炼药锅
+  cauldron-change: true
+  # 炼药锅接雨/滴水石柱填充与蒸发
+  cauldron-natural-change: false
+  # 玩家工具改块（去皮/涂蜡刮蜡/耕地/草径/泥巴/堆肥/采浆果/剪南瓜蜂巢）
+  player-block-modify: true
+  # 水桶装取鱼/美西螈/蝌蚪
+  bucket-entity: true
+  # 间接玩家归因（点燃 TNT、宠物/药水云/引雷击杀、火焰蔓延与传送门）
+  indirect-player-attribution: true
+  # 爆炸破坏方块直接归因到引爆玩家（false=经典模式记 #tnt/#creeper/#end_crystal/#bed/#respawn_anchor，支持 /hp rb u:#tnt）
+  explosion-player-attribution: false
+  # 液体玩家归因最长有效秒数（超时退化为 #water/#lava）
+  liquid-tracking-max-age-seconds: 120
+  # 火焰玩家归因最长有效秒数（超时退化为 #fire）
+  fire-tracking-max-age-seconds: 120
+
+  # 实体改块开关
+  entity-change:
+    # 凋灵破块与头颅爆炸
+    wither-block-change: true
+    # 末影龙破块
+    enderdragon: true
+    # 末影人搬块
+    enderman: false
+    # 村民耕作农田
+    villager-farming: false
+    # 绵羊吃草
+    sheep-grazing: false
+    # 狐狸采摘甜浆果
+    fox-berries: false
+    # 雪傀儡铺雪
+    snowman-snow: false
+    # 劫掠兽/僵尸与卫道士破门/蠹虫钻块
+    ravager-zombie-silverfish: true
+    # 船撞毁睡莲
+    boat-lily-pad: false
+
+  # 刷怪塔开关（设为 false 直接停记；命名/宠物/村民/铜傀儡/坐骑/Boss/带装备永不拦截）
+  mob-farms:
+    # 环境处死（摔死/挤压/岩浆/营火/岩浆块/三叉戟等）
+    entity-kills-environmental: false
+    # 刷怪塔密集击杀
+    mob-farm-kills: true
+    # 刷怪塔来源无名怪物生成记录
+    mob-farm-spawns: false
+    # 刷怪塔无 NBT 普通掉落物拾取
+    mob-farm-drops-pickup: false
+    # 保护携带自定义/贵重装备的生物
+    protect-equipped-mobs: true
+
+# === 机器容器合并（x9999）与连点去重 ===
+farm-control:
+  enabled: true
+  # 机器容器同物品短时合并写入（贵重/带附魔/NBT/自定义物品仍即时完整记录）
+  container-coalescing:
+    enabled: true
+    # auto 按机器流量与堆内存自适应；也可填 30、30s、2m。仅影响机器容器。
+    window-seconds: auto
+    max-stack-per-batch: 512
+    max-active-containers: 16384
+    # 普通大宗物品单条合并上限（攒满 x9999 写 1 条）
+    hot-summary-max-amount: 9999
+  # 玩家同坐标连点去重（仅去重短时重复交互，不影响容器存取）
+  player-interaction-dedup:
+    enabled: true
+    container-cooldown-seconds: 3
+    redstone-door-cooldown-seconds: 10
+    entity-cooldown-seconds: 3
+  rules:
+    machine-container:
+      mode: enforce
+      scope: POINT
+      window-seconds: 600
+      burst-allow: 32
+      action: COALESCE
+      sample-interval-seconds: 300
+      cooldown-seconds: 600
