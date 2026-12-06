@@ -98,8 +98,19 @@ jobs:
           prerelease: ${{ steps.meta.outputs.version_type != 'release' }}
           files: target/HyperProtect-${{ steps.meta.outputs.pom_version }}.jar
 
+      - name: Check Modrinth token availability
+        id: modrinth_auth
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          if [[ -n "${MODRINTH_TOKEN}" ]]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to Modrinth
-        if: ${{ secrets.MODRINTH_TOKEN != '' }}
+        if: steps.modrinth_auth.outputs.has_token == 'true'
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           modrinth-id: ${{ env.MODRINTH_PROJECT_ID }}
@@ -133,7 +144,7 @@ jobs:
             26.3
 
       - name: Sync README.md to Modrinth project description
-        if: ${{ secrets.MODRINTH_TOKEN != '' && (github.ref_type == 'tag' || inputs.sync_modrinth_readme) }}
+        if: steps.modrinth_auth.outputs.has_token == 'true' && (github.ref_type == 'tag' || inputs.sync_modrinth_readme)
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
         run: |
@@ -157,6 +168,6 @@ jobs:
           PY
 
       - name: Notice if MODRINTH_TOKEN is not configured
-        if: ${{ secrets.MODRINTH_TOKEN == '' }}
+        if: steps.modrinth_auth.outputs.has_token != 'true'
         run: |
           echo "::warning::MODRINTH_TOKEN secret is not set. Skipped Modrinth publishing. Add MODRINTH_TOKEN in Repository Settings -> Secrets and variables -> Actions to enable automatic Modrinth releases."
