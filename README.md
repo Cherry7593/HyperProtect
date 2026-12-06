@@ -1,11 +1,15 @@
-# HyperProtect
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/banner.jpg" alt="HyperProtect — fast, modern, lightweight" width="100%" />
+</p>
 
-[![CI](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg)](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml)
-[![Modrinth Version](https://img.shields.io/modrinth/v/6QK7S0oH?logo=modrinth&label=Modrinth&color=1bd96a)](https://modrinth.com/project/hyperprotect)
-[![Modrinth Downloads](https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a)](https://modrinth.com/project/hyperprotect)
-[![bStats Servers](https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6)](https://bstats.org/plugin/bukkit/HyperProtect/35912)
-[![Artistic License 2.0](https://img.shields.io/badge/License-Artistic--2.0-blue.svg)](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE)
-![Platform](https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.3-orange)
+<p align="center">
+  <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
+  <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/v/6QK7S0oH?logo=modrinth&label=Modrinth&color=1bd96a" alt="Modrinth Version" /></a>
+  <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a" alt="Modrinth Downloads" /></a>
+  <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
+  <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
+  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.3-orange" alt="Paper & Folia 1.21-26.3" />
+</p>
 
 **HyperProtect** is a high-performance fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) (v25.0) built for modern **Paper / Purpur / Folia 1.21–26.3** servers, featuring **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, zero-NMS **CraftEngine** integration, and first-class Chinese & English UX.
 
