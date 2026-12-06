@@ -942,6 +942,111 @@ class PostgresInspectorAndRollbackQueryTest {
                 });
     }
 
+    @Test
+    void rollbackLookupOnPostgresMaintenanceConnectionStreamsWithout15sCap() {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+
+        java.util.concurrent.atomic.AtomicBoolean autoCommit = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean sawFalseAutoCommitDuringExecute = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicInteger commitCount = new AtomicInteger(0);
+        AtomicInteger appliedFetchSize = new AtomicInteger(0);
+        AtomicInteger appliedTimeout = new AtomicInteger(-1);
+        List<String> events = new ArrayList<>();
+
+        ResultSet emptyRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[] { ResultSet.class },
+                (proxy, method, args) -> {
+                    if ("close".equals(method.getName())) {
+                        events.add("rs.close");
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
+
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] { PreparedStatement.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "setFetchSize":
+                            appliedFetchSize.set((Integer) args[0]);
+                            return null;
+                        case "setQueryTimeout":
+                            appliedTimeout.set((Integer) args[0]);
+                            return null;
+                        case "executeQuery":
+                            sawFalseAutoCommitDuringExecute.set(!autoCommit.get());
+                            events.add("ps.executeQuery");
+                            return emptyRs;
+                        default:
+                            return defaultReturn(method.getReturnType());
+                    }
+                });
+
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "getAutoCommit":
+                            return autoCommit.get();
+                        case "setAutoCommit":
+                            boolean next = (Boolean) args[0];
+                            autoCommit.set(next);
+                            events.add("setAutoCommit(" + next + ")");
+                            return null;
+                        case "commit":
+                            commitCount.incrementAndGet();
+                            events.add("commit");
+                            return null;
+                        case "prepareStatement":
+                            return ps;
+                        case "createArrayOf":
+                            return mockArray(new AtomicInteger());
+                        default:
+                            return defaultReturn(method.getReturnType());
+                    }
+                });
+
+        Statement callerStatement = statementFor(conn); // getQueryTimeout() == 0 (unbounded maintenance stmt)
+        List<Object[]> rows = LookupRaw.performLookupRawInternal(
+                callerStatement,
+                null,
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyMap(),
+                Collections.emptyList(),
+                List.of(LookupActions.BLOCK_BREAK),
+                net.coreprotect.model.action.EntityActionFilter.DEFAULT,
+                Collections.emptyList(),
+                net.coreprotect.model.lookup.EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet()),
+                null,
+                null,
+                null,
+                1_700_000_000L,
+                1_700_086_400L,
+                -1,
+                -1,
+                false,
+                false,
+                null,
+                LookupRollbackState.NOT_ROLLED_BACK,
+                null,
+                0,
+                null);
+
+        assertEquals(0, rows.size());
+        assertTrue(sawFalseAutoCommitDuringExecute.get(), "Rollback SELECT must run with autoCommit=false for pgjdbc streaming");
+        assertEquals(QueryGuard.DEFAULT_FETCH_SIZE, appliedFetchSize.get(), "Rollback SELECT must set streaming fetchSize");
+        assertEquals(-1, appliedTimeout.get(), "Rollback SELECT on unbounded maintenance statement must NOT be capped to 15s");
+        assertEquals(1, commitCount.get(), "StreamingScope must commit the read transaction on exit");
+        assertTrue(autoCommit.get(), "StreamingScope must restore autoCommit=true on exit");
+        assertTrue(events.indexOf("rs.close") < events.indexOf("commit"),
+                "ResultSet must close before StreamingScope commits: " + events);
+    }
+
     private static Statement statementFor(Connection conn) {
         return (Statement) Proxy.newProxyInstance(
                 Statement.class.getClassLoader(),

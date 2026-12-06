@@ -65,25 +65,47 @@ class QuerySqlSecurityTest {
     @Test
     void smallRadiusRewritesToDiscreteInAndPgAddsGridBounds() {
         // Radius 2 around (-1, 64, -129): x in [-3..1] (span 5 <= 21), z in [-131..-127] (span 5 <= 21)
+        // On grid-indexed PG/TimescaleDB tables (block, container, item, entity_container),
+        // covering _grid_idx (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z) serves
+        // radius lookups via range x/z + grid_x/grid_z without Cartesian x = ANY(...) AND z = ANY(...).
         // grid_x in [-1, 0] (span 2 <= 16 -> ANY), grid_z in [-2, -1] (span 2 <= 16 -> ANY)
         LookupRaw.BoundSql pgSmall = LookupRaw.buildSpatialPredicate(
                 "block", 1, -3, 1, 60, 68, -131, -127, DatabaseType.POSTGRESQL_TIMESCALEDB);
         assertTrue(pgSmall.sql().contains("wid = ?"));
-        assertTrue(pgSmall.sql().contains("x = ANY(?::int[])"));
-        assertTrue(pgSmall.sql().contains("z = ANY(?::int[])"));
+        assertTrue(pgSmall.sql().contains("x >= ? AND x <= ? AND z >= ? AND z <= ?"), pgSmall.sql());
+        assertFalse(pgSmall.sql().contains(" x = ANY(?::int[])"), pgSmall.sql());
+        assertFalse(pgSmall.sql().contains(" z = ANY(?::int[])"), pgSmall.sql());
         assertTrue(pgSmall.sql().contains("y >= ? AND y <= ?"));
         assertTrue(pgSmall.sql().contains("grid_x = ANY(?::int[]) AND grid_z = ANY(?::int[])"), pgSmall.sql());
 
         List<Object> pgParams = pgSmall.parameters();
-        // wid=1, xArray, zArray, ymin=60, ymax=68, gridXArray=[-1,0], gridZArray=[-2,-1]
-        assertEquals(7, pgParams.size());
+        // wid=1, xmin=-3, xmax=1, zmin=-131, zmax=-127, ymin=60, ymax=68, gridXArray=[-1,0], gridZArray=[-2,-1]
+        assertEquals(9, pgParams.size());
         assertEquals(1, pgParams.get(0));
-        assertEquals(60, pgParams.get(3));
-        assertEquals(68, pgParams.get(4));
-        LookupRaw.ArrayParam gridXArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(5));
+        assertEquals(-3, pgParams.get(1));
+        assertEquals(1, pgParams.get(2));
+        assertEquals(-131, pgParams.get(3));
+        assertEquals(-127, pgParams.get(4));
+        assertEquals(60, pgParams.get(5));
+        assertEquals(68, pgParams.get(6));
+        LookupRaw.ArrayParam gridXArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(7));
         assertArrayEquals(new Object[] { -1, 0 }, gridXArr.elements());
-        LookupRaw.ArrayParam gridZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(6));
+        LookupRaw.ArrayParam gridZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(8));
         assertArrayEquals(new Object[] { -2, -1 }, gridZArr.elements());
+
+        // Non-grid PG table ("sign") retains discrete x = ANY(?::int[]) AND z = ANY(?::int[]) with no grid_x/grid_z
+        LookupRaw.BoundSql pgSignSmall = LookupRaw.buildSpatialPredicate(
+                "sign", 1, -3, 1, 60, 68, -131, -127, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgSignSmall.sql().contains("wid = ?"));
+        assertTrue(pgSignSmall.sql().contains("x = ANY(?::int[])"), pgSignSmall.sql());
+        assertTrue(pgSignSmall.sql().contains("z = ANY(?::int[])"), pgSignSmall.sql());
+        assertTrue(pgSignSmall.sql().contains("y >= ? AND y <= ?"), pgSignSmall.sql());
+        assertFalse(pgSignSmall.sql().contains("grid_x"), pgSignSmall.sql());
+        assertEquals(5, pgSignSmall.parameters().size());
+        LookupRaw.ArrayParam signXArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgSignSmall.parameters().get(1));
+        assertArrayEquals(new Object[] { -3, -2, -1, 0, 1 }, signXArr.elements());
+        LookupRaw.ArrayParam signZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgSignSmall.parameters().get(2));
+        assertArrayEquals(new Object[] { -131, -130, -129, -128, -127 }, signZArr.elements());
 
         // Single grid cell (min == max): uses exact equality grid_x = ? AND grid_z = ?
         LookupRaw.BoundSql pgSameGrid = LookupRaw.buildSpatialPredicate(

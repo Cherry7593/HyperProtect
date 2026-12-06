@@ -1164,135 +1164,128 @@ public class LookupRaw extends Queue {
         }
 
         DatabaseType type = activeDatabaseType();
-        ResultSet results = null;
+        boolean streamRollback = !lookup && type != null && type.isPostgreSQL();
         try (QueryGuard.Permit ignored = QueryGuard.acquire()) {
-            results = queryResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime,
-                    QueryOptions.rows(QueryMode.ROWS, limitOffset, limitCount, restrictWorld, lookup, entityContainerId, rollbackState, cursor, explicitWorldId, entitySpawnCache));
-            if (results == null) {
-                return null;
-            }
-
-            QueryGuard.RowBudget budget = lookup ? QueryGuard.newLookupRowBudget() : null;
-            List<?> signIncludes = !lookup && actionList.contains(LookupActions.SIGN) ? List.copyOf(restrictList) : List.of();
-            List<?> signExcludes = !lookup && actionList.contains(LookupActions.SIGN) ? List.copyOf(excludeList.keySet()) : List.of();
-            while (results.next()) {
-                if (budget != null && !budget.tryConsumeRow(256)) {
-                    break;
-                }
-                if (pageTailSource != null && list.size() + 2 == limitCount) {
-                    pageTailSource.accept(results.getInt("tbl"));
-                }
-                long eventTime = results.getLong("time");
-                Number resultTime = lookup ? (Number) Long.valueOf(eventTime) : Integer.valueOf(Math.toIntExact(eventTime));
-                if (actionList.contains(LookupActions.CHAT) || actionList.contains(LookupActions.COMMAND)) {
-                    long resultId = results.getLong("id");
-                    int resultUserId = results.getInt("user");
-                    String resultMessage = results.getString("message");
-
-                    Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultMessage };
-                    if (isPluginChannelPlayer(user)) {
-                        int resultWorldId = results.getInt("wid");
-                        int resultX = results.getInt("x");
-                        int resultY = results.getInt("y");
-                        int resultZ = results.getInt("z");
-                        dataArray = new Object[] { resultId, resultTime, resultUserId, resultMessage, resultWorldId, resultX, resultY, resultZ };
-                    }
-                    list.add(dataArray);
-                }
-                else if (actionList.contains(LookupActions.SESSION)) {
-                    long resultId = results.getLong("id");
-                    int resultUserId = results.getInt("user");
-                    int resultWorldId = results.getInt("wid");
-                    int resultX = results.getInt("x");
-                    int resultY = results.getInt("y");
-                    int resultZ = results.getInt("z");
-                    int resultAction = results.getInt("action");
-
-                    Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultWorldId, resultX, resultY, resultZ, resultAction };
-                    list.add(dataArray);
-                }
-                else if (actionList.contains(LookupActions.USERNAME)) {
-                    long resultId = results.getLong("id");
-                    String resultUuid = results.getString("uuid");
-                    String resultUser = results.getString("user");
-
-                    Object[] dataArray = new Object[] { resultId, resultTime, resultUuid, resultUser };
-                    list.add(dataArray);
-                }
-                else if (actionList.contains(LookupActions.SIGN)) {
-                    long resultId = results.getLong("id");
-                    int resultUserId = results.getInt("user");
-                    int resultWorldId = results.getInt("wid");
-                    int resultX = results.getInt("x");
-                    int resultY = results.getInt("y");
-                    int resultZ = results.getInt("z");
-                    boolean isFront = results.getInt("face") == 0;
-                    if (!lookup) {
-                        int rolledBack = readRolledBack(results, type);
-                        SignRollbackChange change = new SignRollbackChange(SignState.read(results), isFront, signIncludes, signExcludes);
-                        list.add(new Object[] { resultId, resultTime, resultUserId, resultX, resultY, resultZ, 0, 0, LookupActions.SIGN, rolledBack, resultWorldId, -1, null, null, change, 0 });
-                        continue;
-                    }
-                    String message = SignLookupText.read(results, isFront);
-                    Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultWorldId, resultX, resultY, resultZ, message, readRolledBack(results, type) };
-                    list.add(dataArray);
-                }
-                else {
-                    int resultData = 0;
-                    int resultAmount = -1;
-                    int resultTable = 0;
-                    int resultEntitySpawnId = 0;
-                    byte[] resultMeta = null;
-                    byte[] resultBlockData = null;
-                    long resultId = results.getLong("id");
-                    int resultUserId = results.getInt("user");
-                    int resultAction = results.getInt("action");
-                    int resultRolledBack = readRolledBack(results, type);
-                    int resultType = results.getInt("type");
-                    int resultX = results.getInt("x");
-                    int resultY = results.getInt("y");
-                    int resultZ = results.getInt("z");
-                    int resultWorldId = results.getInt("wid");
-
-                    if ((lookup && actionList.size() == 0) || actionList.contains(LookupActions.INTERACTION) || actionList.contains(LookupActions.CONTAINER) || actionList.contains(LookupActions.INSPECT_CONTAINER) || actionList.contains(LookupActions.ITEM)) {
-                        resultData = results.getInt("data");
-                        resultAmount = results.getInt("amount");
-                        resultMeta = DatabaseUtils.getBytes(results, "metadata");
-                        resultTable = results.getInt("tbl");
-                        resultEntitySpawnId = results.getInt("entity_spawn_rowid");
-                    }
-                    else {
-                        resultData = results.getInt("data");
-                        resultMeta = DatabaseUtils.getBytes(results, "meta");
-                        resultBlockData = DatabaseUtils.getBytes(results, "blockdata");
+            try (QueryGuard.StreamingScope streamingScope = streamRollback
+                    ? QueryGuard.beginStreamingRead(statement.getConnection())
+                    : null) {
+                try (ResultSet results = queryResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime,
+                        QueryOptions.rows(QueryMode.ROWS, limitOffset, limitCount, restrictWorld, lookup, entityContainerId, rollbackState, cursor, explicitWorldId, entitySpawnCache))) {
+                    if (results == null) {
+                        return null;
                     }
 
-                    boolean valid = lookup || !invalidRollbackActions.contains(resultAction);
-                    if (valid) {
-                        Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultX, resultY, resultZ, resultType, resultData, resultAction, resultRolledBack, resultWorldId, resultAmount, resultMeta, resultBlockData, resultTable, resultEntitySpawnId };
-                        list.add(dataArray);
+                    QueryGuard.RowBudget budget = lookup ? QueryGuard.newLookupRowBudget() : null;
+                    List<?> signIncludes = !lookup && actionList.contains(LookupActions.SIGN) ? List.copyOf(restrictList) : List.of();
+                    List<?> signExcludes = !lookup && actionList.contains(LookupActions.SIGN) ? List.copyOf(excludeList.keySet()) : List.of();
+                    while (results.next()) {
+                        if (budget != null && !budget.tryConsumeRow(256)) {
+                            break;
+                        }
+                        if (pageTailSource != null && list.size() + 2 == limitCount) {
+                            pageTailSource.accept(results.getInt("tbl"));
+                        }
+                        long eventTime = results.getLong("time");
+                        Number resultTime = lookup ? (Number) Long.valueOf(eventTime) : Integer.valueOf(Math.toIntExact(eventTime));
+                        if (actionList.contains(LookupActions.CHAT) || actionList.contains(LookupActions.COMMAND)) {
+                            long resultId = results.getLong("id");
+                            int resultUserId = results.getInt("user");
+                            String resultMessage = results.getString("message");
+
+                            Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultMessage };
+                            if (isPluginChannelPlayer(user)) {
+                                int resultWorldId = results.getInt("wid");
+                                int resultX = results.getInt("x");
+                                int resultY = results.getInt("y");
+                                int resultZ = results.getInt("z");
+                                dataArray = new Object[] { resultId, resultTime, resultUserId, resultMessage, resultWorldId, resultX, resultY, resultZ };
+                            }
+                            list.add(dataArray);
+                        }
+                        else if (actionList.contains(LookupActions.SESSION)) {
+                            long resultId = results.getLong("id");
+                            int resultUserId = results.getInt("user");
+                            int resultWorldId = results.getInt("wid");
+                            int resultX = results.getInt("x");
+                            int resultY = results.getInt("y");
+                            int resultZ = results.getInt("z");
+                            int resultAction = results.getInt("action");
+
+                            Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultWorldId, resultX, resultY, resultZ, resultAction };
+                            list.add(dataArray);
+                        }
+                        else if (actionList.contains(LookupActions.USERNAME)) {
+                            long resultId = results.getLong("id");
+                            String resultUuid = results.getString("uuid");
+                            String resultUser = results.getString("user");
+
+                            Object[] dataArray = new Object[] { resultId, resultTime, resultUuid, resultUser };
+                            list.add(dataArray);
+                        }
+                        else if (actionList.contains(LookupActions.SIGN)) {
+                            long resultId = results.getLong("id");
+                            int resultUserId = results.getInt("user");
+                            int resultWorldId = results.getInt("wid");
+                            int resultX = results.getInt("x");
+                            int resultY = results.getInt("y");
+                            int resultZ = results.getInt("z");
+                            boolean isFront = results.getInt("face") == 0;
+                            if (!lookup) {
+                                int rolledBack = readRolledBack(results, type);
+                                SignRollbackChange change = new SignRollbackChange(SignState.read(results), isFront, signIncludes, signExcludes);
+                                list.add(new Object[] { resultId, resultTime, resultUserId, resultX, resultY, resultZ, 0, 0, LookupActions.SIGN, rolledBack, resultWorldId, -1, null, null, change, 0 });
+                                continue;
+                            }
+                            String message = SignLookupText.read(results, isFront);
+                            Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultWorldId, resultX, resultY, resultZ, message, readRolledBack(results, type) };
+                            list.add(dataArray);
+                        }
+                        else {
+                            int resultData = 0;
+                            int resultAmount = -1;
+                            int resultTable = 0;
+                            int resultEntitySpawnId = 0;
+                            byte[] resultMeta = null;
+                            byte[] resultBlockData = null;
+                            long resultId = results.getLong("id");
+                            int resultUserId = results.getInt("user");
+                            int resultAction = results.getInt("action");
+                            int resultRolledBack = readRolledBack(results, type);
+                            int resultType = results.getInt("type");
+                            int resultX = results.getInt("x");
+                            int resultY = results.getInt("y");
+                            int resultZ = results.getInt("z");
+                            int resultWorldId = results.getInt("wid");
+
+                            if ((lookup && actionList.size() == 0) || actionList.contains(LookupActions.INTERACTION) || actionList.contains(LookupActions.CONTAINER) || actionList.contains(LookupActions.INSPECT_CONTAINER) || actionList.contains(LookupActions.ITEM)) {
+                                resultData = results.getInt("data");
+                                resultAmount = results.getInt("amount");
+                                resultMeta = DatabaseUtils.getBytes(results, "metadata");
+                                resultTable = results.getInt("tbl");
+                                resultEntitySpawnId = results.getInt("entity_spawn_rowid");
+                            }
+                            else {
+                                resultData = results.getInt("data");
+                                resultMeta = DatabaseUtils.getBytes(results, "meta");
+                                resultBlockData = DatabaseUtils.getBytes(results, "blockdata");
+                            }
+
+                            boolean valid = lookup || !invalidRollbackActions.contains(resultAction);
+                            if (valid) {
+                                Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultX, resultY, resultZ, resultType, resultData, resultAction, resultRolledBack, resultWorldId, resultAmount, resultMeta, resultBlockData, resultTable, resultEntitySpawnId };
+                                list.add(dataArray);
+                            }
+                        }
                     }
                 }
             }
             if (!lookup && actionList.contains(LookupActions.SIGN)) {
-                results.close();
-                results = null;
                 SignStatement.loadRollbackStates(statement, list);
             }
         }
         catch (Exception e) {
             Database.reportDatabaseFailure(e);
             return null;
-        }
-        finally {
-            if (results != null) {
-                try {
-                    results.close();
-                }
-                catch (Exception e) {
-                    Database.reportDatabaseFailure(e);
-                }
-            }
         }
         return list;
     }
