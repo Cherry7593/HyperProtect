@@ -9,8 +9,11 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.logging.Logger;
 
 import net.coreprotect.database.DatabaseType;
@@ -128,8 +131,22 @@ public final class PostgresSchema {
 
         int executed = 0;
         boolean hypercoreSupported = false;
+        Set<String> compressedHypertables = Set.of();
+        if (effectiveMode.isTimescaleDB()) {
+            // Check shared lock capacity BEFORE running hypertable DDL so admins always see
+            // the Chinese warning even if max_locks_per_transaction is too low.
+            PostgresMaintenance.checkTimescaleLockCapacity(connection);
+            compressedHypertables = findCompressedHypertables(connection);
+        }
+
         try (Statement statement = connection.createStatement()) {
             for (String ddl : buildCoreDdlStatements(safePrefix, effectiveMode, options)) {
+                if (effectiveMode.isTimescaleDB() && ddl.startsWith("CREATE INDEX ")) {
+                    if (executeTimescaleSafeIndexDdl(connection, statement, ddl, compressedHypertables)) {
+                        executed++;
+                    }
+                    continue;
+                }
                 statement.execute(ddl);
                 executed++;
             }
@@ -150,7 +167,6 @@ public final class PostgresSchema {
                     statement.execute(policyDdl);
                     executed++;
                 }
-                PostgresMaintenance.checkTimescaleLockCapacity(connection);
             }
             else {
                 long nowSeconds = System.currentTimeMillis() / 1000L;
@@ -735,6 +751,118 @@ public final class PostgresSchema {
                 + ",COALESCE(rs.rolled_back,e.rolled_back) AS rolled_back FROM " + p + table + " e LEFT JOIN " + p
                 + "item_meta_map m ON m.id=e.meta_id LEFT JOIN " + p + "rollback_state rs ON rs.table_id="
                 + PostgresRollbackState.tableIdForTableName(table) + " AND rs.event_rowid=e.rowid";
+    }
+
+    private static boolean executeTimescaleSafeIndexDdl(
+            Connection connection,
+            Statement statement,
+            String ddl,
+            Set<String> compressedHypertables) throws SQLException {
+        if (!compressedHypertables.isEmpty()) {
+            IndexTarget target = parseCreateIndexTarget(ddl);
+            if (target != null && compressedHypertables.contains(target.tableName().toLowerCase(Locale.ROOT))) {
+                if (!indexExistsInCurrentSchema(connection, target.indexName())) {
+                    LOGGER.warning("[HyperProtect] 检测到超表 " + target.tableName()
+                            + " 已存在压缩数据块，启动阶段已跳过新建索引 " + target.indexName()
+                            + " 以避免阻塞启动或触发锁表限制。请在维护窗口确认 max_locks_per_transaction >= 4096 后手动执行：" + ddl);
+                }
+                return false;
+            }
+        }
+        return optionalDdl(connection, statement, ddl);
+    }
+
+    private record IndexTarget(String indexName, String tableName) {
+    }
+
+    static IndexTarget parseCreateIndexTarget(String ddl) {
+        if (ddl == null || !ddl.startsWith("CREATE INDEX ")) {
+            return null;
+        }
+        String rest = ddl.startsWith("CREATE INDEX IF NOT EXISTS ")
+                ? ddl.substring("CREATE INDEX IF NOT EXISTS ".length())
+                : ddl.substring("CREATE INDEX ".length());
+        int onPos = rest.indexOf(" ON ");
+        if (onPos <= 0) {
+            return null;
+        }
+        String indexName = rest.substring(0, onPos).trim();
+        String afterOn = rest.substring(onPos + 4).trim();
+        int parenPos = afterOn.indexOf('(');
+        int spacePos = afterOn.indexOf(' ');
+        int end = parenPos >= 0 && spacePos >= 0 ? Math.min(parenPos, spacePos) : Math.max(parenPos, spacePos);
+        if (end <= 0) {
+            return null;
+        }
+        String tableName = afterOn.substring(0, end).trim();
+        return new IndexTarget(indexName, tableName);
+    }
+
+    private static Set<String> findCompressedHypertables(Connection connection) {
+        String sql = "SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks "
+                + "WHERE hypertable_schema = current_schema() AND is_compressed";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            Set<String> compressed = new HashSet<>();
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                while (rs != null && rs.next()) {
+                    String name = rs.getString(1);
+                    if (name != null && !name.isBlank()) {
+                        compressed.add(name.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return compressed;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return Set.of();
+        }
+    }
+
+    private static boolean indexExistsInCurrentSchema(Connection connection, String indexName) {
+        String safeName = validatePrefix(indexName).toLowerCase(Locale.ROOT);
+        String sql = "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = '" + safeName + "' LIMIT 1";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            boolean exists;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                exists = rs != null && rs.next();
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return exists;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return false;
+        }
     }
 
     private static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {

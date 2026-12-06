@@ -259,4 +259,92 @@ class PostgresTuningAndSchemaTest {
             ConfigHandler.maximumPoolSize = prevPool;
         }
     }
+
+    @Test
+    void timescaleStartupChecksLocksFirstAndSkipsNewIndexesOnCompressedHypertables() throws SQLException {
+        Connection conn = mock(Connection.class);
+        Statement stmt = mock(Statement.class);
+        ResultSet extRs = mock(ResultSet.class);
+        ResultSet locksRs = mock(ResultSet.class);
+        ResultSet connsRs = mock(ResultSet.class);
+        ResultSet chunkCountRs = mock(ResultSet.class);
+        ResultSet compressedRs = mock(ResultSet.class);
+        ResultSet noIndexRs = mock(ResultSet.class);
+
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.createStatement()).thenReturn(stmt);
+
+        List<String> order = new ArrayList<>();
+        when(stmt.executeQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            order.add(sql);
+            if (sql.contains("FROM pg_extension")) {
+                return extRs;
+            }
+            if (sql.equals("SHOW max_locks_per_transaction")) {
+                return locksRs;
+            }
+            if (sql.equals("SHOW max_connections")) {
+                return connsRs;
+            }
+            if (sql.startsWith("SELECT COUNT(*) FROM timescaledb_information.chunks")) {
+                return chunkCountRs;
+            }
+            if (sql.startsWith("SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks")) {
+                return compressedRs;
+            }
+            if (sql.startsWith("SELECT 1 FROM pg_indexes")) {
+                return noIndexRs;
+            }
+            return null;
+        });
+        when(extRs.next()).thenReturn(true);
+        when(locksRs.next()).thenReturn(true);
+        when(locksRs.getString(1)).thenReturn("64");
+        when(connsRs.next()).thenReturn(true);
+        when(connsRs.getString(1)).thenReturn("100");
+        when(chunkCountRs.next()).thenReturn(true);
+        when(chunkCountRs.getLong(1)).thenReturn(1134L);
+        when(compressedRs.next()).thenReturn(true, false);
+        when(compressedRs.getString(1)).thenReturn("hp_block");
+        when(noIndexRs.next()).thenReturn(false);
+
+        List<String> executedDdl = new ArrayList<>();
+        when(stmt.execute(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            order.add(sql);
+            executedDdl.add(sql);
+            // Simulate a non-fatal index failure on another hypertable (e.g. lock exhaustion)
+            if (sql.contains("hp_container_grid_idx")) {
+                throw new SQLException("out of shared memory: You might need to increase max_locks_per_transaction");
+            }
+            return false;
+        });
+
+        PostgresSchema.InitializationResult result = PostgresSchema.initialize(
+                conn, "hp_", DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
+
+        assertEquals(DatabaseType.POSTGRESQL_TIMESCALEDB, result.effectiveMode());
+        // 1. Lock capacity check ran BEFORE any CREATE TABLE / CREATE INDEX DDL
+        int lockCheckIdx = order.indexOf("SHOW max_locks_per_transaction");
+        int firstCreateTableIdx = -1;
+        for (int i = 0; i < order.size(); i++) {
+            if (order.get(i).startsWith("CREATE TABLE ")) {
+                firstCreateTableIdx = i;
+                break;
+            }
+        }
+        assertTrue(lockCheckIdx >= 0 && firstCreateTableIdx > lockCheckIdx,
+                "max_locks_per_transaction check must execute before core DDL");
+
+        // 2. Compressed hypertable hp_block indexes were skipped safely (no blocking CREATE INDEX executed)
+        assertFalse(executedDdl.stream().anyMatch(s -> s.contains("hp_block_grid_idx")),
+                "Missing index on already-compressed hypertable must be skipped during startup");
+
+        // 3. Non-hypertable OLTP index (hp_entity_spawn_spatial_idx) still executed cleanly
+        assertTrue(executedDdl.stream().anyMatch(s -> s.contains("hp_entity_spawn_spatial_idx")));
+
+        // 4. Even when hp_container_grid_idx threw SQLException, optionalDdl caught it and initialize() succeeded
+        assertTrue(executedDdl.stream().anyMatch(s -> s.contains("hp_container_grid_idx")));
+    }
 }
