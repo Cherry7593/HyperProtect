@@ -62,6 +62,8 @@ postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
+**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.2:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
+
 ## Commands & Inspector
 
 Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full reference in [docs/commands.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/commands.md)).

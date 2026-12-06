@@ -62,6 +62,8 @@ postgresql-password: "" # 或通过环境变量 HYPERPROTECT_PG_PASSWORD 注入
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
+**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.2：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
+
 ## 常用命令与检查器
 
 所有命令均同时支持 `/hp`、`/hyperprotect`、`/co`、`/core`、`/coreprotect`（完整说明见 [docs/commands.md](docs/commands.md)）：
