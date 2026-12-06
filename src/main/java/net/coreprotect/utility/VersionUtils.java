@@ -76,12 +76,11 @@ public class VersionUtils {
         String pluginVersion = getPluginVersion();
         Integer[] parsed = parseVersionSegments(pluginVersion);
         if (parsed == null || parsed.length == 0) {
-            return new Integer[] { ConfigHandler.EDITION_VERSION, 0, 0 };
+            return new Integer[] { 0, 0, 0 };
         }
-        Integer[] result = new Integer[Math.max(3, parsed.length + 1)];
-        result[0] = ConfigHandler.EDITION_VERSION;
-        for (int i = 1; i < result.length; i++) {
-            result[i] = (i - 1 < parsed.length) ? parsed[i - 1] : 0;
+        Integer[] result = new Integer[Math.max(3, parsed.length)];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = (i < parsed.length) ? parsed[i] : 0;
         }
         return result;
     }

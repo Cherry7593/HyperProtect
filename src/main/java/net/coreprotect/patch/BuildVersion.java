@@ -35,13 +35,13 @@ public final class BuildVersion implements Comparable<BuildVersion> {
         String display = raw == null ? "" : raw.trim();
         Matcher matcher = VERSION_FORMAT.matcher(display);
         if (!matcher.matches()) {
-            throw new IllegalArgumentException("Invalid CoreProtect version");
+            throw new IllegalArgumentException("Invalid HyperProtect version");
         }
 
         String[] parts = matcher.group(1).split("[.,]");
         List<Integer> components = parseNumericComponents(parts, normalizeLegacyDatabaseFormat);
         if (components.isEmpty() || components.get(0) == 0) {
-            throw new IllegalArgumentException("Invalid CoreProtect version");
+            throw new IllegalArgumentException("Invalid HyperProtect version");
         }
 
         String suffix = matcher.group(2) == null ? "" : matcher.group(2).toLowerCase(Locale.ROOT);
@@ -63,32 +63,15 @@ public final class BuildVersion implements Comparable<BuildVersion> {
     }
 
     private static List<Integer> parseNumericComponents(String[] parts, boolean normalizeLegacyDatabaseFormat) {
-        if (normalizeLegacyDatabaseFormat && parts.length == 1) {
-            int compactVersion = Integer.parseInt(parts[0]);
-            if (compactVersion >= 200 && compactVersion <= 209) {
-                return List.of(compactVersion / 100, compactVersion % 10, 0);
-            }
-            return List.of(compactVersion);
-        }
-
-        if (normalizeLegacyDatabaseFormat && parts.length == 2) {
-            int major = Integer.parseInt(parts[0]);
-            String second = parts[1];
-            if (major == 2 && second.length() == 2 && second.charAt(0) == '0') {
-                return List.of(2, Integer.parseInt(second), 0);
-            }
-            return List.of(major, Integer.parseInt(second));
-        }
-
         List<Integer> components = new ArrayList<>(parts.length);
         for (String part : parts) {
             components.add(Integer.parseInt(part));
         }
 
-        if (normalizeLegacyDatabaseFormat && components.size() == 3
-                && components.get(0) == 2 && components.get(1) == 0
-                && components.get(2) > 0 && components.get(2) <= 9) {
-            return List.of(2, components.get(2), 0);
+        // Legacy CoreProtect databases stored an extra leading "2." edition prefix (e.g. "2.24.9", "2.26.12.1").
+        if (normalizeLegacyDatabaseFormat && components.size() >= 3
+                && components.get(0) == 2 && components.get(1) >= 19) {
+            return List.copyOf(components.subList(1, components.size()));
         }
 
         return components;

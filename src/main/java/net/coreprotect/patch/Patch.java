@@ -40,12 +40,12 @@ public class Patch {
     }
 
     static String formatDisplayVersion(Integer[] version) {
-        if (version == null) {
+        if (version == null || version.length == 0) {
             return "";
         }
         StringBuilder builder = new StringBuilder();
-        for (int i = 1; i < version.length; i++) {
-            if (i > 1) {
+        for (int i = 0; i < version.length; i++) {
+            if (i > 0) {
                 builder.append('.');
             }
             builder.append(version[i] != null ? version[i] : 0);
@@ -101,9 +101,7 @@ public class Patch {
         String preRelease = "";
         if (rawVersion != null) {
             String rawStripped = stripPreReleaseAndBuild(rawVersion);
-            if (strippedVersion != null
-                    && strippedVersion.trim().equals(rawStripped)
-                    && matchesEditionNumeric(rawStripped, internalVersion)) {
+            if (strippedVersion != null && strippedVersion.trim().equals(rawStripped)) {
                 preRelease = extractPreRelease(rawVersion);
             }
         }
@@ -147,43 +145,6 @@ public class Patch {
         String beforeMetadata = plusIndex >= 0 ? trimmed.substring(0, plusIndex) : trimmed;
         int dashIndex = beforeMetadata.indexOf('-');
         return dashIndex >= 0 ? beforeMetadata.substring(dashIndex) : "";
-    }
-
-    private static boolean matchesEditionNumeric(String strippedVersion, Integer[] internalVersion) {
-        if (strippedVersion == null || strippedVersion.isEmpty()
-                || internalVersion == null || internalVersion.length < 3
-                || internalVersion[0] == null || internalVersion[0] != ConfigHandler.EDITION_VERSION) {
-            return false;
-        }
-        String[] parts = strippedVersion.split("\\.");
-        int expectedLength = Math.max(3, parts.length + 1);
-        if (internalVersion.length != expectedLength) {
-            return false;
-        }
-        for (int i = 1; i < expectedLength; i++) {
-            int expectedSegment = 0;
-            if (i - 1 < parts.length) {
-                String part = parts[i - 1];
-                if (part.isEmpty()) {
-                    return false;
-                }
-                for (int c = 0; c < part.length(); c++) {
-                    if (part.charAt(c) < '0' || part.charAt(c) > '9') {
-                        return false;
-                    }
-                }
-                try {
-                    expectedSegment = Integer.parseInt(part);
-                }
-                catch (NumberFormatException exception) {
-                    return false;
-                }
-            }
-            if (internalVersion[i] == null || internalVersion[i] != expectedSegment) {
-                return false;
-            }
-        }
-        return true;
     }
 
     public static synchronized boolean versionCheck(boolean startup) {

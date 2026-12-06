@@ -222,9 +222,10 @@ class CommandPolishAndLocalizationTest {
         when(conn.createStatement()).thenReturn(selectStmt);
         when(conn.prepareStatement("INSERT INTO hp_version (time,version) VALUES (?,?)")).thenReturn(insertStmt);
 
-        BuildVersion current = BuildVersion.parse("2.26.12.1");
+        BuildVersion current = BuildVersion.parse("26.12.1");
+        assertEquals("26.12.1", Patch.currentPluginBuildVersion().display());
         assertTrue(Patch.verifyAndRecordVersion(conn, "hp_", current));
-        verify(insertStmt).setString(2, current.display());
+        verify(insertStmt).setString(2, "26.12.1");
         verify(insertStmt).executeUpdate();
         assertEquals("26.12.1", Patch.getFirstVersion());
 
@@ -233,9 +234,13 @@ class CommandPolishAndLocalizationTest {
         Statement matchStmt = mock(Statement.class);
         ResultSet matchRs = mock(ResultSet.class);
         when(matchRs.next()).thenReturn(true);
-        when(matchRs.getString("version")).thenReturn("2.26.12.1");
+        when(matchRs.getString("version")).thenReturn("26.12.1");
         when(matchStmt.executeQuery(anyString())).thenReturn(matchRs);
         when(conn2.createStatement()).thenReturn(matchStmt);
         assertTrue(Patch.verifyAndRecordVersion(conn2, "hp_", current));
+
+        // Legacy 2.x prefixed database row (e.g. 2.26.12.1) is also normalized cleanly
+        assertEquals(current, BuildVersion.parseDatabaseVersion("2.26.12.1"));
+        assertEquals(BuildVersion.parse("24.9"), BuildVersion.parseDatabaseVersion("2.24.9"));
     }
 }
