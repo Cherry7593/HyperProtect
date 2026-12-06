@@ -53,6 +53,18 @@
 - **LZ4 二进制编码 + SHA-256 去重字典**：物品 NBT 元数据与玩家头颅 Profile 经 LZ4 压缩并按 SHA-256 存入 `hp_item_meta_map` / `hp_skull_profile_map` 字典表，成千上万个相同的附魔物品、自定义物品或头颅在事件表中仅存 8 字节引用 ID。
 - **机器容器 `x9999` 合并与合理默认配置**：漏斗、投掷器、合成器、铜傀儡等刷石机/生电机器的高频批量传输自动合并压缩，同时保证贵重物品、带 NBT 物品与 CraftEngine 自定义物品逐条精确留痕。
 
+### 后端架构对比：MySQL vs 原生 PostgreSQL 17 vs TimescaleDB
+
+| 对比维度 | MySQL 8+（传统模式） | 原生 PostgreSQL 17 | PostgreSQL 17 + TimescaleDB |
+| :--- | :--- | :--- | :--- |
+| **表结构** | 单张大表随时间无限膨胀 | 声明式时间分区表（12h / 3d / 7d） | 自动时间超表分片（12h / 3d / 7d） |
+| **冷数据压缩** | 仅 InnoDB 行存 | 行存 + LZ4 载荷编码 | **Hypercore 列式压缩** + Bloom/MinMax 稀疏索引 |
+| **时空索引裁剪** | `(wid, x, z, time)` B-Tree | 128×128 `grid_x`/`grid_z` + 分区裁剪 | 128×128 `segmentby` + Chunk Skipping（免解压跳过无关块） |
+| **写入管线** | 批量 `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 |
+| **回滚状态更新** | 原地 `UPDATE` 事件表 | 事件表纯追加 + 独立 `hp_rollback_state` | 事件表纯追加 + 独立 `hp_rollback_state`（不触发解压重写） |
+| **NBT / 头颅存储** | 每行重复存储 | LZ4 压缩 + SHA-256 字典去重 | LZ4 压缩 + SHA-256 字典去重 |
+| **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 秒级 `DETACH PARTITION CONCURRENTLY` | 按块安全秒级 `drop_chunks` |
+
 ### 本机实测参考（1,000,000 条方块事件）
 
 在 PostgreSQL 17.12 与 TimescaleDB 上基于 100 万条合成方块事件实测（完整环境与复现脚本见 [docs/second-review.md](docs/second-review.md)）：

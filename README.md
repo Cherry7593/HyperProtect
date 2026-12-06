@@ -53,6 +53,18 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 - **LZ4 Codecs & SHA-256 Deduplication**: Item NBT metadata and skull profiles are LZ4-compressed and content-deduplicated into `hp_item_meta_map` and `hp_skull_profile_map`; repeated enchanted/custom items or skulls store only an 8-byte reference instead of duplicating kilobytes of binary data per row.
 - **`x9999` Machine Coalescing & Clean Defaults**: High-frequency farm containers (`#hopper`, `#dropper`, `#crafter`, `#copper_golem`) coalesce bulk transfers into compact records while keeping valuable/NBT/CraftEngine items logged individually.
 
+### Backend Comparison: MySQL vs PostgreSQL 17 vs TimescaleDB
+
+| Aspect | MySQL 8+ (Classic) | Native PostgreSQL 17 | PostgreSQL 17 + TimescaleDB |
+| :--- | :--- | :--- | :--- |
+| **Table Layout** | Monolithic single table | Declarative time partitions (12h / 3d / 7d) | Automatic time hypertables (12h / 3d / 7d) |
+| **Cold Storage Compression** | Row-based InnoDB only | Row-based + LZ4 payload codecs | **Hypercore columnar compression** + Bloom/MinMax sparse indexes |
+| **Spatial & Time Pruning** | `(wid, x, z, time)` B-tree | 128×128 `grid_x`/`grid_z` + partition pruning | 128×128 `segmentby` + Chunk Skipping (skips compressed chunks) |
+| **Write Pipeline** | Batched `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs |
+| **Rollback Writes** | In-place `UPDATE` on event rows | Append-only events + `hp_rollback_state` | Append-only events + `hp_rollback_state` (zero chunk rewrites) |
+| **NBT & Skull Storage** | Duplicated per row | LZ4 + SHA-256 deduplication dictionaries | LZ4 + SHA-256 deduplication dictionaries |
+| **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Instant `DETACH PARTITION CONCURRENTLY` | Instant per-chunk `drop_chunks` |
+
 ### Local Benchmark Reference (1,000,000 Block Events)
 
 Measured against PostgreSQL 17.12 & TimescaleDB with 1M synthetic block rows (full methodology & reproduction in [docs/second-review.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/second-review.md)):
