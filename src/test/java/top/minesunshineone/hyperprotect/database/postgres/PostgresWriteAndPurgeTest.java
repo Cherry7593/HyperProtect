@@ -320,4 +320,54 @@ class PostgresWriteAndPurgeTest {
         assertEquals(-32768, PostgresCopyWriteBatch.smallint(-32768));
     }
 
+    @Test
+    void clampYPreservesNormalHeightsAndClampsOutOfRangeValues() {
+        assertEquals((short) -64, PostgresCopyWriteBatch.clampY(-64));
+        assertEquals((short) 0, PostgresCopyWriteBatch.clampY(0));
+        assertEquals((short) 320, PostgresCopyWriteBatch.clampY(320));
+        assertEquals(Short.MIN_VALUE, PostgresCopyWriteBatch.clampY(Short.MIN_VALUE));
+        assertEquals(Short.MAX_VALUE, PostgresCopyWriteBatch.clampY(Short.MAX_VALUE));
+
+        assertEquals(Short.MAX_VALUE, PostgresCopyWriteBatch.clampY(32768));
+        assertEquals(Short.MAX_VALUE, PostgresCopyWriteBatch.clampY(188946));
+        assertEquals(Short.MAX_VALUE, PostgresCopyWriteBatch.clampY(Integer.MAX_VALUE));
+        assertEquals(Short.MAX_VALUE, PostgresCopyWriteBatch.clampY(Long.MAX_VALUE));
+
+        assertEquals(Short.MIN_VALUE, PostgresCopyWriteBatch.clampY(-32769));
+        assertEquals(Short.MIN_VALUE, PostgresCopyWriteBatch.clampY(-100000));
+        assertEquals(Short.MIN_VALUE, PostgresCopyWriteBatch.clampY(Integer.MIN_VALUE));
+        assertEquals(Short.MIN_VALUE, PostgresCopyWriteBatch.clampY(Long.MIN_VALUE));
+
+        assertThrows(SQLException.class, () -> PostgresCopyWriteBatch.smallint(-32769));
+    }
+
+    @Test
+    void runtimeEventWritesClampOutOfRangeYWithoutThrowing() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement sessionPs = mock(PreparedStatement.class);
+        PreparedStatement chatPs = mock(PreparedStatement.class);
+        PreparedStatement commandPs = mock(PreparedStatement.class);
+        PreparedStatement signPs = mock(PreparedStatement.class);
+        PreparedStatement interactionPs = mock(PreparedStatement.class);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("co_session"))).thenReturn(sessionPs);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("co_chat"))).thenReturn(chatPs);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("co_command"))).thenReturn(commandPs);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("co_sign"))).thenReturn(signPs);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("co_entity_interaction"))).thenReturn(interactionPs);
+        when(interactionPs.executeUpdate()).thenReturn(1);
+
+        var batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64);
+        batch.addSession(0, 1700000000, 1, 1, 10, 188946, 20, 1);
+        batch.addChat(0, 1700000001L, 1, 1, 10, -50000, 20, "hi");
+        batch.addCommand(0, 1700000002L, 1, 1, 10, 99999, 20, "/spawn");
+        batch.addSign(0, 1700000003, 1, 1, 10, 40000, 20, 1, 0, 0, 0, 0, 0, new String[]{"a", "", "", "", "", "", "", ""});
+        batch.addEntityInteraction(1700000004, 1, 7, 1, 10, -99999, 20, 2, 1, null, 0);
+
+        verify(sessionPs).setInt(5, Short.MAX_VALUE);
+        verify(chatPs).setInt(5, Short.MIN_VALUE);
+        verify(commandPs).setInt(5, Short.MAX_VALUE);
+        verify(signPs).setInt(5, Short.MAX_VALUE);
+        verify(interactionPs).setInt(6, Short.MIN_VALUE);
+    }
+
 }

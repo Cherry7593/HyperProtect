@@ -611,7 +611,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(readClampedY(rs, 6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
@@ -710,7 +710,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(readClampedY(rs, 6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
@@ -811,7 +811,7 @@ public final class MysqlToPostgresMigrator {
                         spawnIds.add(rs.getInt(4));
                         wids.add(rs.getShort(5));
                         xs.add(rs.getInt(6));
-                        ys.add(rs.getShort(7));
+                        ys.add(readClampedY(rs, 7));
                         zs.add(rs.getInt(8));
                         types.add(rs.getInt(9));
                         datas.add(rs.getInt(10));
@@ -910,7 +910,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(readClampedY(rs, 6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         metaIds.add(metaId);
@@ -998,7 +998,7 @@ public final class MysqlToPostgresMigrator {
                         spawnIds.add(rs.getInt(4));
                         wids.add(rs.getShort(5));
                         xs.add(rs.getInt(6));
-                        ys.add(rs.getShort(7));
+                        ys.add(readClampedY(rs, 7));
                         zs.add(rs.getInt(8));
                         types.add(rs.getInt(9));
                         actions.add(rs.getShort(10));
@@ -1078,7 +1078,7 @@ public final class MysqlToPostgresMigrator {
                         row[2] = rs.getInt(3);
                         row[3] = rs.getShort(4);
                         row[4] = rs.getInt(5);
-                        row[5] = rs.getShort(6);
+                        row[5] = readClampedY(rs, 6);
                         row[6] = rs.getInt(7);
                         row[7] = rs.getShort(8);
                         row[8] = rs.getInt(9);
@@ -1174,7 +1174,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(rs.getInt(3));
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(readClampedY(rs, 6));
                         zs.add(rs.getInt(7));
                         msgs.add(m == null ? "" : m);
                     }
@@ -1247,7 +1247,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(rs.getInt(3));
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(readClampedY(rs, 6));
                         zs.add(rs.getInt(7));
                         actions.add(rs.getShort(8));
                     }
@@ -1324,6 +1324,10 @@ public final class MysqlToPostgresMigrator {
                 return rs.next();
             }
         }
+    }
+
+    static short readClampedY(ResultSet rs, int columnIndex) throws SQLException {
+        return PostgresCopyWriteBatch.clampY(rs.getLong(columnIndex));
     }
 
     private static UUID parseUuidQuietly(String raw) {

@@ -204,11 +204,26 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         return (short) value;
     }
 
+    /**
+     * Clamps a Minecraft Y coordinate into PostgreSQL {@code SMALLINT} bounds ({@code [-32768, 32767]}).
+     * Players/entities can occasionally exceed short bounds (e.g., high-altitude launchers or deep void),
+     * while normal world heights ({@code -64..320}) are preserved verbatim.
+     */
+    static short clampY(long value) {
+        if (value > Short.MAX_VALUE) {
+            return Short.MAX_VALUE;
+        }
+        if (value < Short.MIN_VALUE) {
+            return Short.MIN_VALUE;
+        }
+        return (short) value;
+    }
+
     @Override
     public void addBlock(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, clampY(y), z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         if (blockBuffer.size() >= flushThreshold) {
             flushBlocks();
@@ -219,7 +234,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public long addBlockReturningId(int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, clampY(y), z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         flushBlocks();
         return rowId;
@@ -247,7 +262,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "container"));
         containerBuffer.add(new ContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, clampY(y), z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (containerBuffer.size() >= flushThreshold) {
             flushContainers();
@@ -258,7 +273,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addEntityContainer(int batchCount, int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "entity_container"));
         entityContainerBuffer.add(new EntityContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, clampY(y), z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (entityContainerBuffer.size() >= flushThreshold) {
             flushEntityContainers();
@@ -269,7 +284,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addItem(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, byte[] data, int amount, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "item"));
         itemBuffer.add(new ItemRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, clampY(y), z,
                 type, data, amount, smallint(action), smallint(rolledBack)));
         if (itemBuffer.size() >= flushThreshold) {
             flushItems();
@@ -278,17 +293,17 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addChat(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
-        delegate.addChat(batchCount, time, userId, worldId, x, y, z, BinaryCodecSupport.sanitizePostgresText(message));
+        delegate.addChat(batchCount, time, userId, worldId, x, clampY(y), z, BinaryCodecSupport.sanitizePostgresText(message));
     }
 
     @Override
     public void addCommand(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
-        delegate.addCommand(batchCount, time, userId, worldId, x, y, z, BinaryCodecSupport.sanitizePostgresText(message));
+        delegate.addCommand(batchCount, time, userId, worldId, x, clampY(y), z, BinaryCodecSupport.sanitizePostgresText(message));
     }
 
     @Override
     public void addSession(int batchCount, int time, int userId, int worldId, int x, int y, int z, int action) throws Exception {
-        delegate.addSession(batchCount, time, userId, worldId, x, y, z, action);
+        delegate.addSession(batchCount, time, userId, worldId, x, clampY(y), z, action);
     }
 
     @Override
@@ -297,7 +312,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         for (int i = 0; i < lines.length; i++) {
             clean[i] = BinaryCodecSupport.sanitizePostgresText(lines[i]);
         }
-        delegate.addSign(batchCount, time, userId, worldId, x, y, z, action, color, colorSecondary, data, waxed, face, clean);
+        delegate.addSign(batchCount, time, userId, worldId, x, clampY(y), z, action, color, colorSecondary, data, waxed, face, clean);
     }
 
     @Override
@@ -327,7 +342,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addEntityInteraction(int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int action, byte[] metadata, int rolledBack) throws Exception {
-        delegate.addEntityInteraction(time, userId, entitySpawnRowId, worldId, x, y, z, type, action, metadata, rolledBack);
+        delegate.addEntityInteraction(time, userId, entitySpawnRowId, worldId, x, clampY(y), z, type, action, metadata, rolledBack);
     }
 
     @Override
