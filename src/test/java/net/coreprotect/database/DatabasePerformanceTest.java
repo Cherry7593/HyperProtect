@@ -103,6 +103,7 @@ class DatabasePerformanceTest {
                     assertTrue(selective<50_000 && broad<50_000 && visible[23]<200_000,"Database p95 SLO");
                 }
                 if (type.isTimescaleDB()) verifyFullHistoryPage(db, st, now);
+                verifyNear(db, reader, st, type, now);
             } finally {
                 if (!db.getAutoCommit()) { db.rollback(); db.setAutoCommit(true); }
                 st.execute("DROP SCHEMA " + schema + " CASCADE");
@@ -119,6 +120,100 @@ class DatabasePerformanceTest {
             List<EventKey> rows = new ArrayList<>();
             while (rs.next()) rows.add(new EventKey(rs.getLong("time"), rs.getInt("tbl"), rs.getLong("id"), rs.getInt("effective_rolled_back")));
             return rows;
+        }
+    }
+
+    private static LookupRaw.BoundSql near(Connection db, DatabaseType type, EntityLookupContext context, long start,
+            LookupRaw.QueryMode mode, LookupCursor cursor) throws Exception {
+        return LookupRaw.buildLookupSql(db, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(), List.of(),
+                EntityActionFilter.DEFAULT, List.of(), context, null, new Integer[]{5, 3995, 4005, 60, 70, 3995, 4005}, start, 0,
+                LookupRaw.QueryOptions.rows(mode, 0, 21, true, true, null, LookupRollbackState.ANY, cursor, 1), TablePrefix.of("co_"), type);
+    }
+
+    private static void verifyNear(Connection db, Connection reader, Statement st, DatabaseType type, long now) throws Exception {
+        var empty = EntityLookupContext.legacy(Set.of(), Set.of());
+        var preResolvedEmpty = near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, null);
+        assertFalse(preResolvedEmpty.sql().contains("FROM co_entity_spawn"), "0-entity pre-resolve skips entity_spawn");
+        assertEquals(2, preResolvedEmpty.sql().split("FROM co_block_read", -1).length, "0-entity pre-resolve emits single block arm");
+        var cteFallback = near(null, type, empty, 0, LookupRaw.QueryMode.ROWS, null);
+        assertTrue(cteFallback.sql().startsWith("WITH hp_near_candidates AS MATERIALIZED ("), "Null-connection fallback uses single materialized CTE");
+        st.execute("INSERT INTO co_block(rowid,time,\"user\",wid,x,y,z,type,action) VALUES (40000001," + now + ",1,1,4000,64,4000,1,1), (40000002," + now + ",1,1,2000,64,2000,1," + LookupActions.ENTITY_SPAWN + ")");
+        assertEquals(1, pageKeys(preResolvedEmpty.prepare(reader, 30)).size());
+        assertEquals(1, pageKeys(cteFallback.prepare(reader, 30)).size());
+        if (type.isTimescaleDB()) {
+            for (String table : List.of("entity_container", "entity_interaction")) {
+                String amount = table.equals("entity_container") ? ",amount" : "";
+                st.execute("INSERT INTO co_" + table + "(time,\"user\",wid,x,y,z,type,action,entity_spawn_rowid" + amount + ") SELECT "
+                        + (now - 30 * 86400L) + ",1,1,g,64,g,1,1,99" + (amount.isEmpty() ? "" : ",1") + " FROM generate_series(1,3000) g");
+                st.execute("SELECT compress_chunk(c) FROM show_chunks('co_" + table + "') c");
+            }
+        }
+        long nearMicros = measure(reader, preResolvedEmpty, "near-empty-candidates", type);
+        if (Boolean.getBoolean("hyperprotect.enforcePerf")) assertTrue(nearMicros < 50000, "Sparse near page p95 >=50ms");
+        UUID uuid = UUID.randomUUID();
+        db.setAutoCommit(false);
+        try {
+            st.execute("INSERT INTO co_entity_spawn(rowid,time,block_rowid,uuid,wid,current_wid,origin_x,origin_y,origin_z,x,y,z,yaw,pitch) VALUES (1," + now + ",40000002,'" + uuid + "',1,1,2000,64,2000,4000,64,4000,0,0)");
+            for (String table : List.of("entity_container", "entity_interaction")) {
+                String amount = table.equals("entity_container") ? ",amount" : "";
+                st.execute("INSERT INTO co_" + table + "(rowid,time,\"user\",wid,x,y,z,type,action,entity_spawn_rowid" + amount + ") SELECT 40000000+x," + (now + 1) + ",1,1,x,64,x,1,1,1" + (amount.isEmpty() ? "" : ",1") + " FROM (VALUES (2000),(4000)) e(x)");
+            }
+            assertEquals(1, pageKeys(near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size(), "Uncommitted histories must stay invisible");
+            assertEquals(1, pageKeys(cteFallback.prepare(reader, 30)).size(), "Uncommitted histories must stay invisible on CTE fallback");
+            db.commit();
+        } finally { db.rollback(); db.setAutoCommit(true); }
+        assertEquals(6, pageKeys(near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size(), "Committed moved events visible on fresh pre-resolve");
+        assertEquals(6, pageKeys(cteFallback.prepare(reader, 30)).size(), "Committed moved events visible on CTE fallback");
+        var inside = Set.of(uuid);
+        var loaded = Set.of(uuid, UUID.randomUUID());
+        var liveInside = EntityLookupContext.legacy(inside, loaded);
+        var liveOutside = EntityLookupContext.legacy(Set.of(), loaded);
+        for (long start : new long[]{0, now}) {
+            var fast = near(reader, type, liveInside, start, LookupRaw.QueryMode.ROWS, null);
+            var keys = pageKeys(fast.prepare(reader, 30));
+            assertEquals(start == 0 ? 6 : 4, keys.size(), "Original and moved hits exactly once; old spawn can have recent events");
+            assertEquals(keys.size(), new HashSet<>(keys).size());
+            var fallback = near(null, type, liveInside, start, LookupRaw.QueryMode.ROWS, null);
+            assertEquals(keys, pageKeys(fallback.prepare(reader, 30)), "Pre-resolved and CTE fallback must return identical keys");
+            assertEquals(start == 0 ? 3 : 2, pageKeys(near(reader, type, liveOutside, start, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size(), "Live entity outside overrides stale stored position");
+            assertEquals(start == 0 ? 3 : 2, pageKeys(near(null, type, liveOutside, start, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size());
+            var next = keys.get(1);
+            var cursor = new LookupCursor(2, 2, next.time(), next.source(), next.id(), true);
+            for (Connection queryConn : new Connection[]{reader, null}) {
+                assertEquals(keys.subList(2, keys.size()), pageKeys(near(queryConn, type, liveInside, start, LookupRaw.QueryMode.ROWS, cursor).prepare(reader, 30)));
+                try (var ps = near(queryConn, type, liveInside, start, LookupRaw.QueryMode.COUNT, null).prepare(reader, 30); var rs = ps.executeQuery()) {
+                    int count = 0; while (rs.next()) count += rs.getInt("count"); assertEquals(keys.size(), count);
+                }
+            }
+        }
+        // Current-position bounds are half-open and include world/Y. A live override still wins.
+        for (String position : List.of("x=4006", "current_wid=2", "y=71")) {
+            st.execute("UPDATE co_entity_spawn SET x=4000,current_wid=1,y=64 WHERE rowid=1");
+            st.execute("UPDATE co_entity_spawn SET " + position + " WHERE rowid=1");
+            assertEquals(3, pageKeys(near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size());
+            assertEquals(6, pageKeys(near(reader, type, liveInside, 0, LookupRaw.QueryMode.ROWS, null).prepare(reader, 30)).size());
+        }
+        st.execute("UPDATE co_entity_spawn SET x=4000,current_wid=1,y=64 WHERE rowid=1");
+        var spawnQuery = LookupRaw.buildLookupSql(reader, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(), List.of(LookupActions.ENTITY_SPAWN),
+                EntityActionFilter.DEFAULT, List.of(), empty, null, new Integer[]{5, 3995, 4005, 60, 70, 3995, 4005}, 0, 0,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 21, true, true, null, LookupRollbackState.ANY,
+                        new LookupCursor(2, 20, now + 2, 0, 40000003, true), 1), TablePrefix.of("co_"), type);
+        assertEquals(List.of(40000002L), pageKeys(spawnQuery.prepare(reader, 30)).stream().map(EventKey::id).toList());
+        if (type.isTimescaleDB()) {
+            st.execute("INSERT INTO co_block(rowid,time,\"user\",wid,x,y,z,type,action) SELECT 50000000+g,"
+                    + now + "+g/20,1,1,4000+g%3,64,4000+g%3,1,1 FROM generate_series(1,500000) g");
+            st.execute("ANALYZE co_block");
+            var dense = near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, null);
+            var keys = pageKeys(dense.prepare(reader, 30));
+            assertEquals(21, keys.size());
+            for (int i = 0; i < 21; i++) assertEquals(50500000L - i, keys.get(i).id());
+            var tail = keys.get(19); // keyset ends inside the same-second tie
+            var cursor = new LookupCursor(2, 20, tail.time(), tail.source(), tail.id(), true);
+            var second = pageKeys(near(reader, type, empty, 0, LookupRaw.QueryMode.ROWS, cursor).prepare(reader, 30));
+            assertEquals(21, second.size());
+            for (int i = 0; i < 21; i++) assertEquals(50500000L - 20 - i, second.get(i).id());
+            long p95 = measure(reader, dense, "near-dense-500k", type);
+            if (Boolean.getBoolean("hyperprotect.enforcePerf")) assertTrue(p95 < 50000, "Dense near page p95 >=50ms");
         }
     }
 

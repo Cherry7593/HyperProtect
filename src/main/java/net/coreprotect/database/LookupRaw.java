@@ -1594,14 +1594,16 @@ public class LookupRaw extends Queue {
         }
 
         if (summary) {
-            return buildSummarySql(assembled.build(), inventoryQuery, countGroups, includeGroupCount, limitOffset, limitCount, type);
+            return prependNearCandidateCte(
+                    buildSummarySql(assembled.build(), inventoryQuery, countGroups, includeGroupCount, limitOffset, limitCount, type),
+                    ctx);
         }
 
         if (count) {
             SqlBuilder bounded = new SqlBuilder();
             bounded.append("SELECT tbl, COUNT(*) AS count FROM (SELECT tbl FROM (").append(assembled)
                     .append(") AS candidates LIMIT ? ) AS capped GROUP BY tbl").addInt(COUNT_CAP + 1);
-            return bounded.build();
+            return prependNearCandidateCte(bounded.build(), ctx);
         }
 
         // UNION arms apply their full cursor before their local LIMIT. Single-table
@@ -1624,9 +1626,21 @@ public class LookupRaw extends Queue {
         BoundSql finalSql = assembled.build();
         if (pgRollbackState && hasRollbackStatusOutput) {
             String outerOrder = useUnion ? " ORDER BY q.time DESC, q.tbl DESC, q.id DESC" : qualifyOuterOrder(queryOrder);
-            return wrapWithRollbackStateJoin(finalSql, useUnion ? (short) -1 : singleRollbackTableId, outerOrder, prefix, type);
+            finalSql = wrapWithRollbackStateJoin(finalSql, useUnion ? (short) -1 : singleRollbackTableId, outerOrder, prefix, type);
         }
-        return finalSql;
+        return prependNearCandidateCte(finalSql, ctx);
+    }
+
+    private static BoundSql prependNearCandidateCte(BoundSql query, FilterContext ctx) {
+        if (!ctx.needsCandidateCte) {
+            return query;
+        }
+        SqlBuilder with = new SqlBuilder();
+        with.append("WITH hp_near_candidates AS MATERIALIZED (SELECT rowid,block_rowid,time FROM ")
+                .append(ctx.prefix.table("entity_spawn")).append(" WHERE (");
+        appendEntitySpawnDatabaseLocation(with, ctx);
+        with.append(")) ").append(query);
+        return with.build();
     }
 
     private static String rolledBackExprForSign(String column, boolean lookup) {
@@ -2154,28 +2168,57 @@ public class LookupRaw extends Queue {
     }
 
     private static void appendResolvedOrSubqueryBlockSpawn(SqlBuilder sb, FilterContext ctx) {
-        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
-            if (!ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
-                sb.append("1=0");
+        if (ctx.type.isPostgreSQL()) {
+            if (ctx.resolvedEntitySpawns.isResolved()) {
+                if (!ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
+                    sb.append("1=0");
+                    return;
+                }
+                sb.appendLongList("rowid", ctx.resolvedEntitySpawns.spawnBlockRowIds, false, ctx.type);
+                if (ctx.resolvedEntitySpawns.hasBlockTimeBounds) {
+                    sb.append(" AND time BETWEEN ? AND ?")
+                            .addLong(ctx.resolvedEntitySpawns.minBlockTime)
+                            .addLong(ctx.resolvedEntitySpawns.maxBlockTime);
+                }
                 return;
             }
-            sb.appendLongList("rowid", ctx.resolvedEntitySpawns.spawnBlockRowIds, false, ctx.type);
-            if (ctx.resolvedEntitySpawns.hasBlockTimeBounds) {
-                sb.append(" AND time BETWEEN ? AND ?")
-                        .addLong(ctx.resolvedEntitySpawns.minBlockTime)
-                        .addLong(ctx.resolvedEntitySpawns.maxBlockTime);
-            }
+            appendNearCandidatePredicate(sb, ctx, true);
             return;
         }
         appendEntitySpawnRowIdIn(sb, ctx);
     }
 
     private static void appendResolvedOrSubqueryEntitySpawnId(SqlBuilder sb, FilterContext ctx) {
-        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
-            sb.appendIntList("entity_spawn_rowid", ctx.resolvedEntitySpawns.entitySpawnRowIds, false, ctx.type);
+        if (ctx.type.isPostgreSQL()) {
+            if (ctx.resolvedEntitySpawns.isResolved()) {
+                sb.appendIntList("entity_spawn_rowid", ctx.resolvedEntitySpawns.entitySpawnRowIds, false, ctx.type);
+                return;
+            }
+            appendNearCandidatePredicate(sb, ctx, false);
             return;
         }
         appendEntitySpawnContainerRowIdIn(sb, ctx);
+    }
+
+    /**
+     * Fallback PostgreSQL predicate (when {@code connection == null} or more than
+     * {@link #ENTITY_SPAWN_PRERESOLVE_LIMIT} entities match): materializes {@code hp_entity_spawn}
+     * once in {@code hp_near_candidates} and adds an {@code EXISTS} executor gate so zero-candidate
+     * arms short-circuit without probing event chunks.
+     */
+    private static void appendNearCandidatePredicate(SqlBuilder sb, FilterContext ctx, boolean block) {
+        ctx.needsCandidateCte = true;
+        String key = block ? "rowid" : "entity_spawn_rowid";
+        String column = block ? "block_rowid" : "rowid";
+        SqlBuilder eligible = new SqlBuilder().append(" FROM hp_near_candidates WHERE ").append(column).append(" IS NOT NULL");
+        if (block && ctx.startTime > 0L) {
+            eligible.append(" AND time > ?").addLong(ctx.startTime);
+        }
+        if (block && ctx.endTime > 0L) {
+            eligible.append(" AND time <= ?").addLong(ctx.endTime);
+        }
+        sb.append("(EXISTS (SELECT 1").append(eligible).append(") AND ")
+                .append(key).append(" IN (SELECT ").append(column).append(eligible).append("))");
     }
 
     private static void appendEntitySpawnRowIdIn(SqlBuilder sb, FilterContext ctx) {
@@ -2851,6 +2894,7 @@ public class LookupRaw extends Queue {
     }
 
     private static final class FilterContext {
+        boolean needsCandidateCte;
         final TablePrefix prefix;
         final DatabaseType type;
         final boolean lookup;
