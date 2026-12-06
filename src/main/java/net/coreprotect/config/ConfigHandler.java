@@ -1729,6 +1729,8 @@ public class ConfigHandler {
     public static final int READ_STATEMENT_TIMEOUT_MS = 15_000;
     public static final int READ_LOCK_TIMEOUT_MS = 5_000;
     public static final int READ_IDLE_IN_TX_TIMEOUT_MS = 30_000;
+    /** PG read socketTimeout (seconds): strictly greater than statement_timeout (+10s headroom) so PG aborts cleanly server-side. */
+    public static final int READ_SOCKET_TIMEOUT_SECONDS = ((READ_STATEMENT_TIMEOUT_MS + 999) / 1000) + 10;
     public static final int WRITE_IDLE_IN_TX_TIMEOUT_MS = 60_000;
     public static final int PG_PREPARED_STATEMENT_CACHE_QUERIES = 512;
     public static final int PG_PREPARED_STATEMENT_CACHE_SIZE_MIB = 16;
@@ -1884,7 +1886,8 @@ public class ConfigHandler {
         props.remove("user");
         props.remove("password");
         props.setProperty("ApplicationName", "HyperProtect-Read");
-        props.setProperty("socketTimeout", "20");
+        props.setProperty("socketTimeout", Integer.toString(READ_SOCKET_TIMEOUT_SECONDS));
+        props.setProperty("cancelSignalTimeout", "5");
         props.setProperty("options",
                 "-c statement_timeout=" + READ_STATEMENT_TIMEOUT_MS
                         + " -c lock_timeout=" + READ_LOCK_TIMEOUT_MS

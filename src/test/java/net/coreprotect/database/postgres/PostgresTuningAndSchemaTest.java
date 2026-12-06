@@ -244,7 +244,11 @@ class PostgresTuningAndSchemaTest {
 
             HikariConfig readCfg = ConfigHandler.createPostgresReadOnlyHikariConfig();
             assertEquals("true", readCfg.getDataSourceProperties().getProperty("tcpKeepAlive"));
-            assertEquals("20", readCfg.getDataSourceProperties().getProperty("socketTimeout"));
+            int readSocketTimeout = Integer.parseInt(readCfg.getDataSourceProperties().getProperty("socketTimeout"));
+            assertEquals(ConfigHandler.READ_SOCKET_TIMEOUT_SECONDS, readSocketTimeout);
+            assertTrue(readSocketTimeout >= ((ConfigHandler.READ_STATEMENT_TIMEOUT_MS + 999) / 1000) + 10,
+                    "Read socketTimeout must have >=10s headroom above PG statement_timeout to prevent orphaned backend queries");
+            assertEquals("5", readCfg.getDataSourceProperties().getProperty("cancelSignalTimeout"));
             assertEquals("512", readCfg.getDataSourceProperties().getProperty("preparedStatementCacheQueries"));
             String readOpts = readCfg.getDataSourceProperties().getProperty("options");
             assertTrue(readOpts.contains("statement_timeout=15000"));
