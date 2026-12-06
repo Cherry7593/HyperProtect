@@ -2,6 +2,8 @@ name: Release & Modrinth Publish
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -20,13 +22,22 @@ on:
         required: false
         default: true
         type: boolean
+      force_release:
+        description: 'Update/re-upload even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
   release:
-    name: Build, Release & Publish to Modrinth
+    name: Auto Release & Modrinth Publish
     runs-on: ubuntu-latest
     env:
       MODRINTH_PROJECT_ID: 6QK7S0oH
@@ -36,23 +47,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up JDK 25
-        uses: actions/setup-java@v4
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: 'maven'
-
-      - name: Resolve version metadata
+      - name: Resolve version and check if release is needed
         id: meta
         run: |
-          POM_VERSION=$(mvn -B help:evaluate -Dexpression=project.version -q -DforceStdout)
+          POM_VERSION=$(python3 -c 'import xml.etree.ElementTree as ET; root = ET.parse("pom.xml").getroot(); ns = {"m": "http://maven.apache.org/POM/4.0.0"}; print(root.find("m:version", ns).text.strip())')
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG_NAME="${GITHUB_REF_NAME}"
             VERSION="${TAG_NAME#v}"
           else
             VERSION="${POM_VERSION}"
             TAG_NAME="v${POM_VERSION}"
+          fi
+
+          SHOULD_RELEASE="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+            if git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              SHOULD_RELEASE="false"
+              echo "Tag ${TAG_NAME} already exists; skipping auto-release on branch push. Bump <version> in pom.xml to trigger a new automatic release."
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.force_release }}" != "true" ]]; then
+            if git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              echo "Tag ${TAG_NAME} exists; updating release assets via workflow_dispatch."
+            fi
           fi
 
           VERSION_TYPE="${{ inputs.version_type }}"
@@ -66,15 +82,26 @@ jobs:
             fi
           fi
 
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "pom_version=${POM_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_type=${VERSION_TYPE}" >> "$GITHUB_OUTPUT"
 
+      - name: Set up JDK 25
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
       - name: Build and run unit tests
+        if: steps.meta.outputs.should_release == 'true'
         run: mvn -B package
 
       - name: Generate release changelog
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
           if [[ -n "${PREV_TAG}" ]]; then
@@ -88,17 +115,20 @@ jobs:
           fi
           cat changelog.md
 
-      - name: Create GitHub Release
-        if: github.ref_type == 'tag'
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: HyperProtect ${{ steps.meta.outputs.version }}
           body_path: changelog.md
           prerelease: ${{ steps.meta.outputs.version_type != 'release' }}
+          make_latest: ${{ steps.meta.outputs.version_type == 'release' && 'true' || 'false' }}
           files: target/HyperProtect-${{ steps.meta.outputs.pom_version }}.jar
 
       - name: Check Modrinth token availability
+        if: steps.meta.outputs.should_release == 'true'
         id: modrinth_auth
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
@@ -110,7 +140,7 @@ jobs:
           fi
 
       - name: Publish to Modrinth
-        if: steps.modrinth_auth.outputs.has_token == 'true'
+        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token == 'true'
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           modrinth-id: ${{ env.MODRINTH_PROJECT_ID }}
@@ -144,7 +174,7 @@ jobs:
             26.3
 
       - name: Sync README.md to Modrinth project description
-        if: steps.modrinth_auth.outputs.has_token == 'true' && (github.ref_type == 'tag' || inputs.sync_modrinth_readme)
+        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token == 'true' && (github.event_name == 'push' || inputs.sync_modrinth_readme)
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
         run: |
@@ -168,6 +198,6 @@ jobs:
           PY
 
       - name: Notice if MODRINTH_TOKEN is not configured
-        if: steps.modrinth_auth.outputs.has_token != 'true'
+        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token != 'true'
         run: |
-          echo "::warning::MODRINTH_TOKEN secret is not set. Skipped Modrinth publishing. Add MODRINTH_TOKEN in Repository Settings -> Secrets and variables -> Actions to enable automatic Modrinth releases."
+          echo "::warning::MODRINTH_TOKEN secret is not set. GitHub Release was created, and Modrinth publishing was skipped. Add MODRINTH_TOKEN in Repository Settings -> Secrets and variables -> Actions to enable automatic Modrinth uploads."
