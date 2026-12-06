@@ -38,8 +38,9 @@ public final class PostgresSchema {
 
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
 
-    public static final long DEFAULT_LARGE_CHUNK_SECONDS = 43_200L; // 12 hours
-    public static final long DEFAULT_SMALL_CHUNK_SECONDS = 604_800L; // 7 days
+    public static final long DEFAULT_LARGE_CHUNK_SECONDS = 43_200L; // 12 hours (block)
+    public static final long DEFAULT_MEDIUM_CHUNK_SECONDS = 259_200L; // 3 days (container, item)
+    public static final long DEFAULT_SMALL_CHUNK_SECONDS = 604_800L; // 7 days (entity_container & low-volume tables)
     public static final long DEFAULT_COMPRESS_AFTER_SECONDS = 43_200L; // 12 hours
     public static final int DEFAULT_PARTITION_PRECREATE_DAYS = 7;
 
@@ -149,6 +150,7 @@ public final class PostgresSchema {
                     statement.execute(policyDdl);
                     executed++;
                 }
+                PostgresMaintenance.checkTimescaleLockCapacity(connection);
             }
             else {
                 long nowSeconds = System.currentTimeMillis() / 1000L;
@@ -508,25 +510,30 @@ public final class PostgresSchema {
         for (String table : List.of("block", "container", "entity_container", "item", "sign", "entity_interaction")) {
             idx.add("CREATE INDEX IF NOT EXISTS " + p + table + "_rowid_idx ON " + p + table + " (rowid)");
         }
-        // co_block: spatial (wid, x, z, y, time DESC), user, type, time (NO full rolled_back index)
+        // co_block: spatial (wid, x, z, y, time DESC) for point inspector, grid (wid, grid_x, grid_z, time DESC, rowid DESC)
+        // for zero-sort hot-chunk radius scans, plus user and type. Redundant (time DESC) index omitted because
+        // PRIMARY KEY (time, rowid) already serves backward time scans without extra disk/lock overhead.
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_spatial_idx ON " + p + "block (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_grid_idx ON " + p + "block (wid, grid_x, grid_z, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_user_idx ON " + p + "block (\"user\", time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_type_idx ON " + p + "block (type, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_time_idx ON " + p + "block (time DESC)");
 
         // co_container
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_spatial_idx ON " + p + "container (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_grid_idx ON " + p + "container (wid, grid_x, grid_z, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_user_idx ON " + p + "container (\"user\", time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_type_idx ON " + p + "container (type, time DESC)");
 
         // co_entity_container
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spatial_idx ON " + p + "entity_container (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_grid_idx ON " + p + "entity_container (wid, grid_x, grid_z, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spawn_idx ON " + p + "entity_container (entity_spawn_rowid, time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_user_idx ON " + p + "entity_container (\"user\", time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_type_idx ON " + p + "entity_container (type, time DESC)");
 
         // co_item
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_spatial_idx ON " + p + "item (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_grid_idx ON " + p + "item (wid, grid_x, grid_z, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_user_idx ON " + p + "item (\"user\", time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_type_idx ON " + p + "item (type, time DESC)");
 
@@ -550,10 +557,12 @@ public final class PostgresSchema {
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_spatial_idx ON " + p + "sign (wid, x, z, y, time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_user_idx ON " + p + "sign (\"user\", time DESC)");
 
-        // co_rollback_state
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "rollback_state_time_idx ON " + p + "rollback_state (table_id, event_time DESC)");
+        // co_rollback_state: (table_id, event_time DESC, event_rowid DESC) supports sort-free /co restore reverse lookups
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "rollback_state_time_idx ON " + p + "rollback_state (table_id, event_time DESC, event_rowid DESC)");
 
-        // co_entity_spawn: partial indexes WHERE removed = 0 for active tracked entities
+        // co_entity_spawn: full spatial index serves /co near & radius lookups (which include removed=1 entities),
+        // while partial indexes WHERE removed = 0 accelerate active-entity tracking and purge checks.
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_spatial_idx ON " + p + "entity_spawn (current_wid, x, z)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_spatial_idx ON " + p + "entity_spawn (current_wid, x, z) WHERE removed = 0");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_block_idx ON " + p + "entity_spawn (block_rowid) WHERE removed = 0 AND block_rowid IS NOT NULL");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_kill_idx ON " + p + "entity_spawn (kill_rowid) WHERE removed = 0 AND kill_rowid IS NOT NULL");
@@ -569,6 +578,27 @@ public final class PostgresSchema {
     }
 
     /**
+     * Returns the optimal chunk / partition time interval (in seconds) for each event table:
+     * <ul>
+     *   <li>{@code block}: {@code options.largeChunkSeconds()} (default 12h) to keep high-volume hot chunks compact in {@code shared_buffers}.</li>
+     *   <li>{@code container}, {@code item}: 3 days (clamped to {@code [largeChunkSeconds, smallChunkSeconds]}) to reduce chunk/lock count 6x and improve Hypercore segment density.</li>
+     *   <li>{@code entity_container} and all low-volume tables: {@code options.smallChunkSeconds()} (default 7d).</li>
+     * </ul>
+     */
+    public static long chunkIntervalSecondsForTable(String table, SchemaOptions options) {
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(options, "options");
+        if ("block".equals(table)) {
+            return options.largeChunkSeconds();
+        }
+        if ("container".equals(table) || "item".equals(table)) {
+            long target = Math.max(options.largeChunkSeconds(), DEFAULT_MEDIUM_CHUNK_SECONDS);
+            return Math.min(options.smallChunkSeconds(), target);
+        }
+        return options.smallChunkSeconds();
+    }
+
+    /**
      * Generates TimescaleDB hypertable creation and Hypercore columnstore compression configuration statements.
      */
     public static List<String> buildTimescaleHypertableStatements(String prefix, SchemaOptions options) {
@@ -577,7 +607,8 @@ public final class PostgresSchema {
 
         for (String table : LARGE_EVENT_TABLES) {
             String full = p + table;
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + options.largeChunkSeconds() + "), if_not_exists => TRUE)");
+            long chunkInterval = chunkIntervalSecondsForTable(table, options);
+            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
             sql.add("ALTER TABLE " + full + " SET ("
                     + "timescaledb.compress, "
                     + "timescaledb.compress_segmentby = 'wid, grid_x, grid_z', "
@@ -587,7 +618,8 @@ public final class PostgresSchema {
 
         for (String table : SMALL_EVENT_TABLES) {
             String full = p + table;
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + options.smallChunkSeconds() + "), if_not_exists => TRUE)");
+            long chunkInterval = chunkIntervalSecondsForTable(table, options);
+            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
             sql.add("ALTER TABLE " + full + " SET ("
                     + "timescaledb.compress, "
                     + "timescaledb.compress_segmentby = 'wid', "
@@ -754,11 +786,9 @@ public final class PostgresSchema {
         List<String> sql = new ArrayList<>();
         long horizonSeconds = options.nativePartitionPrecreateDays() * 86_400L;
 
-        for (String table : LARGE_EVENT_TABLES) {
-            appendPartitionsForTable(sql, p + table, nowEpochSeconds, options.largeChunkSeconds(), horizonSeconds);
-        }
-        for (String table : SMALL_EVENT_TABLES) {
-            appendPartitionsForTable(sql, p + table, nowEpochSeconds, options.smallChunkSeconds(), Math.max(horizonSeconds, options.smallChunkSeconds() * 2L));
+        for (String table : ALL_EVENT_TABLES) {
+            long step = chunkIntervalSecondsForTable(table, options);
+            appendPartitionsForTable(sql, p + table, nowEpochSeconds, step, Math.max(horizonSeconds, step * 2L));
         }
         return sql;
     }

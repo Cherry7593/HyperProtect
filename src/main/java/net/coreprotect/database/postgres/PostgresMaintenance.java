@@ -1,0 +1,217 @@
+package net.coreprotect.database.postgres;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.sql.Statement;
+import java.util.Objects;
+import java.util.logging.Logger;
+
+/**
+ * Runtime diagnostics and maintenance helpers for PostgreSQL 17 and TimescaleDB deployments.
+ *
+ * <p>On TimescaleDB startup, inspects {@code max_locks_per_transaction}, {@code max_connections},
+ * and the current hypertable chunk count to warn administrators before cross-chunk queries
+ * (e.g. {@code /co near}, {@code /co l}) exhaust PostgreSQL's shared lock table.
+ */
+public final class PostgresMaintenance {
+
+    private static final Logger LOGGER = Logger.getLogger("HyperProtect");
+
+    /** Absolute minimum safe {@code max_locks_per_transaction} on TimescaleDB hypertables. */
+    public static final int MIN_SAFE_MAX_LOCKS_PER_TRANSACTION = 512;
+
+    /** Default production recommendation for TimescaleDB deployments (<= 1024 chunks). */
+    public static final int DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION = 4096;
+
+    /**
+     * Conservative shared memory bytes per lock slot in PostgreSQL 17 (64-bit):
+     * {@code LOCK} (~136 B) + 2×{@code PROCLOCK} (~128 B) + hash entries &amp; overhead (~86 B) ≈ 350 B.
+     */
+    public static final long ESTIMATED_BYTES_PER_LOCK_SLOT = 350L;
+
+    /**
+     * Diagnostic snapshot of PostgreSQL's shared lock table capacity relative to TimescaleDB chunks.
+     */
+    public record LockCapacityDiagnostic(
+            int maxLocksPerTransaction,
+            int maxConnections,
+            long chunkCount,
+            int requiredMinimum,
+            int recommendedMaxLocks,
+            long estimatedRecommendedShmemMiB,
+            boolean insufficient) {
+
+        public String toChineseWarning() {
+            return String.format(
+                    "[HyperProtect] 警告：PostgreSQL 当前 max_locks_per_transaction = %d 偏低"
+                            + "（当前 TimescaleDB 已有 %d 个数据块，安全下限至少 %d）。"
+                            + "执行跨时间段查询（如 /co near、/co l）时极易触发「共享内存不足: 可能需要增大 max_locks_per_transaction」错误！"
+                            + "建议在 postgresql.conf（或 conf.d/99-hyperprotect.conf）中设置 max_locks_per_transaction = %d"
+                            + "（按 max_connections = %d 估算约占共享内存 ~%d MB）并重启 PostgreSQL。",
+                    maxLocksPerTransaction,
+                    chunkCount,
+                    requiredMinimum,
+                    recommendedMaxLocks,
+                    maxConnections,
+                    estimatedRecommendedShmemMiB);
+        }
+    }
+
+    private PostgresMaintenance() {
+        throw new IllegalStateException("Maintenance utility class");
+    }
+
+    /**
+     * Evaluates whether {@code max_locks_per_transaction} is sufficient for the given chunk count.
+     *
+     * <p>Triggers a warning if {@code maxLocksPerTransaction < 512} or
+     * {@code maxLocksPerTransaction < 2 * chunkCount}.
+     */
+    public static LockCapacityDiagnostic evaluateLockCapacity(
+            int maxLocksPerTransaction,
+            int maxConnections,
+            long chunkCount) {
+        long safeChunks = Math.max(0L, chunkCount);
+        int safeConnections = Math.max(1, maxConnections);
+        int requiredMin = (int) Math.min(
+                Integer.MAX_VALUE,
+                Math.max(MIN_SAFE_MAX_LOCKS_PER_TRANSACTION, safeChunks * 2L));
+        int recommended = recommendedMaxLocksPerTransaction(safeChunks);
+        long shmemMiB = estimateLockTableShmemMiB(recommended, safeConnections);
+        boolean insufficient = maxLocksPerTransaction < requiredMin;
+        return new LockCapacityDiagnostic(
+                maxLocksPerTransaction,
+                safeConnections,
+                safeChunks,
+                requiredMin,
+                recommended,
+                shmemMiB,
+                insufficient);
+    }
+
+    /**
+     * Returns the recommended {@code max_locks_per_transaction} setting for a TimescaleDB server
+     * holding {@code chunkCount} hypertable chunks (minimum {@value #DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION};
+     * steps up to 8192+ once {@code chunkCount > 2048}).
+     */
+    public static int recommendedMaxLocksPerTransaction(long chunkCount) {
+        long safeChunks = Math.max(0L, chunkCount);
+        long target = Math.max(DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION, safeChunks * 2L);
+        int tier = DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION;
+        while (tier < target && tier < 65_536) {
+            tier <<= 1;
+        }
+        return tier;
+    }
+
+    /**
+     * Estimates PostgreSQL 17 shared lock table memory footprint in MiB using nominal
+     * {@code max_locks_per_transaction * max_connections} slots (plus typical ~38 background worker slots).
+     */
+    public static long estimateLockTableShmemMiB(int maxLocksPerTransaction, int maxConnections) {
+        long effectiveBackends = Math.max(1L, maxConnections) + 38L;
+        long totalBytes = (long) Math.max(1, maxLocksPerTransaction) * effectiveBackends * ESTIMATED_BYTES_PER_LOCK_SLOT;
+        return Math.max(1L, (totalBytes + (1024L * 1024L - 1L)) / (1024L * 1024L));
+    }
+
+    /**
+     * Queries the live PostgreSQL/TimescaleDB server for {@code max_locks_per_transaction},
+     * {@code max_connections}, and total chunks in {@code current_schema()}, logging a clear
+     * Chinese warning if lock capacity is insufficient.
+     *
+     * <p>Never throws on missing permissions or mocked connections; uses a {@code SAVEPOINT}
+     * when {@code autoCommit == false} so diagnostic errors never poison an active transaction.
+     *
+     * @return the diagnostic result, or {@code null} if {@code SHOW max_locks_per_transaction} could not be read
+     */
+    public static LockCapacityDiagnostic checkTimescaleLockCapacity(Connection connection) {
+        return checkTimescaleLockCapacity(connection, LOGGER);
+    }
+
+    static LockCapacityDiagnostic checkTimescaleLockCapacity(Connection connection, Logger logger) {
+        Objects.requireNonNull(connection, "connection");
+        Logger targetLogger = logger != null ? logger : LOGGER;
+
+        Integer maxLocks = queryIntSetting(connection, "SHOW max_locks_per_transaction");
+        if (maxLocks == null || maxLocks <= 0) {
+            return null;
+        }
+        Integer maxConnections = queryIntSetting(connection, "SHOW max_connections");
+        int resolvedConnections = (maxConnections != null && maxConnections > 0) ? maxConnections : 100;
+        long chunkCount = queryChunkCount(connection);
+
+        LockCapacityDiagnostic diagnostic = evaluateLockCapacity(maxLocks, resolvedConnections, chunkCount);
+        if (diagnostic.insufficient()) {
+            targetLogger.warning(diagnostic.toChineseWarning());
+        }
+        return diagnostic;
+    }
+
+    private static Integer queryIntSetting(Connection connection, String sql) {
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                Integer value = null;
+                if (rs != null && rs.next()) {
+                    String raw = rs.getString(1);
+                    if (raw != null && !raw.isBlank()) {
+                        value = Integer.parseInt(raw.trim());
+                    }
+                }
+                releaseQuietly(connection, savepoint);
+                return value;
+            }
+        }
+        catch (SQLException | NumberFormatException ignored) {
+            rollbackAndReleaseQuietly(connection, savepoint);
+        }
+        return null;
+    }
+
+    private static long queryChunkCount(Connection connection) {
+        String sql = "SELECT COUNT(*) FROM timescaledb_information.chunks WHERE hypertable_schema = current_schema()";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                long count = (rs != null && rs.next()) ? Math.max(0L, rs.getLong(1)) : 0L;
+                releaseQuietly(connection, savepoint);
+                return count;
+            }
+        }
+        catch (SQLException ignored) {
+            rollbackAndReleaseQuietly(connection, savepoint);
+        }
+        return 0L;
+    }
+
+    private static void releaseQuietly(Connection connection, Savepoint savepoint) {
+        if (savepoint != null) {
+            try {
+                connection.releaseSavepoint(savepoint);
+            }
+            catch (SQLException ignored) {
+            }
+        }
+    }
+
+    private static void rollbackAndReleaseQuietly(Connection connection, Savepoint savepoint) {
+        if (savepoint != null) {
+            try {
+                connection.rollback(savepoint);
+                connection.releaseSavepoint(savepoint);
+            }
+            catch (SQLException ignored) {
+            }
+        }
+    }
+}

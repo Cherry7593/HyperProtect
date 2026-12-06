@@ -1729,6 +1729,9 @@ public class ConfigHandler {
     public static final int READ_STATEMENT_TIMEOUT_MS = 15_000;
     public static final int READ_LOCK_TIMEOUT_MS = 5_000;
     public static final int READ_IDLE_IN_TX_TIMEOUT_MS = 30_000;
+    public static final int WRITE_IDLE_IN_TX_TIMEOUT_MS = 60_000;
+    public static final int PG_PREPARED_STATEMENT_CACHE_QUERIES = 512;
+    public static final int PG_PREPARED_STATEMENT_CACHE_SIZE_MIB = 16;
 
     public static int writePoolMaximumSize() {
         int configured = Math.max(1, ConfigHandler.maximumPoolSize);
@@ -1830,7 +1833,10 @@ public class ConfigHandler {
         }
         properties.setProperty("connectTimeout", "10");
         properties.setProperty("socketTimeout", "60");
+        properties.setProperty("tcpKeepAlive", "true");
         properties.setProperty("reWriteBatchedInserts", "true");
+        properties.setProperty("preparedStatementCacheQueries", Integer.toString(PG_PREPARED_STATEMENT_CACHE_QUERIES));
+        properties.setProperty("preparedStatementCacheSizeMiB", Integer.toString(PG_PREPARED_STATEMENT_CACHE_SIZE_MIB));
         properties.setProperty("ApplicationName", "HyperProtect");
         if (postgresSslMode != null && !postgresSslMode.isBlank()) {
             properties.setProperty("sslmode", postgresSslMode.strip());
@@ -1856,6 +1862,8 @@ public class ConfigHandler {
         props.remove("user");
         props.remove("password");
         props.setProperty("ApplicationName", "HyperProtect-Write");
+        props.setProperty("options",
+                "-c idle_in_transaction_session_timeout=" + WRITE_IDLE_IN_TX_TIMEOUT_MS);
         config.setDataSourceProperties(props);
         return config;
     }

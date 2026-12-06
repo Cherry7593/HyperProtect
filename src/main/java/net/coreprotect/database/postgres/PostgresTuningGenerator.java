@@ -43,6 +43,12 @@ public final class PostgresTuningGenerator {
             long recommendedHotWindowSeconds,
             String recommendedHotWindowLabel) {
 
+        public int recommendedMaxLocksPerTransaction() {
+            return backendMode.isTimescaleDB()
+                    ? PostgresMaintenance.DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION
+                    : PostgresMaintenance.MIN_SAFE_MAX_LOCKS_PER_TRANSACTION;
+        }
+
         public String toPostgresqlConfSnippet() {
             StringBuilder conf = new StringBuilder(1024);
             conf.append("# HyperProtect Auto-Generated PostgreSQL Configuration\n");
@@ -54,6 +60,7 @@ public final class PostgresTuningGenerator {
             conf.append("work_mem = ").append(formatPostgresSize(workMemBytes)).append('\n');
             conf.append("maintenance_work_mem = ").append(formatPostgresSize(maintenanceWorkMemBytes)).append('\n');
             conf.append("max_connections = ").append(maxConnections).append('\n');
+            conf.append("max_locks_per_transaction = ").append(recommendedMaxLocksPerTransaction()).append('\n');
             conf.append("max_parallel_workers_per_gather = ").append(maxParallelWorkersPerGather).append('\n');
             conf.append("default_toast_compression = 'lz4'\n");
             conf.append("wal_compression = 'lz4'\n");
