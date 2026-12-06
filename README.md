@@ -18,7 +18,7 @@
 
 ---
 
-**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) (v25.0) built for modern **Paper / Purpur / Folia 1.21–26.3** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
+**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.3** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
 
 > **100% Feature Parity with CoreProtect**: HyperProtect retains **every** CoreProtect logging, inspection, lookup, rollback, restore, preview, purge, WorldEdit/FAWE integration, command (`/co`, `/core`, `/coreprotect`, `/hp`), permission (`coreprotect.*` & `hyperprotect.*`), and `CoreProtectAPI` feature — **no gameplay or logging features are removed**. High-noise loggers (such as hopper transfers, chat, commands, sessions, leaf decay, growth, and liquid flow) remain fully built-in and are simply toggled off by default in `config.yml` for cleaner out-of-the-box performance; you can re-enable any of them at any time. *(Only legacy embedded SQLite is retired in favor of production-grade PostgreSQL / TimescaleDB / MySQL.)*
 >

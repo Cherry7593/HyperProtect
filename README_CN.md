@@ -18,7 +18,7 @@
 
 ---
 
-**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.3** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) (v25.0) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
+**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.3** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
 > **与 CoreProtect 功能 100% 完全一致（只增不减）**：HyperProtect 完整保留了 CoreProtect 的**全部**日志记录、检查器、查询、回滚、还原、预览、清理、WorldEdit/FAWE 联动、命令（`/co`、`/core`、`/coreprotect`、`/hp`）、权限节点（同时兼容 `coreprotect.*` 与 `hyperprotect.*`）以及 `CoreProtectAPI` 接口——**没有任何功能缺失**。为了开箱即用的生产性能，部分高噪声记录项（如漏斗传输、聊天、命令、进退服、树叶腐烂、植物生长、水流等）仅在默认配置中设为关闭，相关功能均完整保留，随时可在 `config.yml` 中一键重新开启。*（仅移除了不适合生产环境的旧版嵌入式 SQLite，统一采用 PostgreSQL / TimescaleDB / MySQL。）*
 >
