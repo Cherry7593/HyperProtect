@@ -8,4 +8,4 @@ The CoreProtect API enables you to log your own block changes, perform lookups, 
 | **Plugin Version:** | v25.0+ |
 | **Maven:** | [maven.playpro.com](https://maven.playpro.com) |
 
-*Documentation for the API version 13 can be found [here](/api/version/v13/).*
+*Documentation for the API version 13 can be found [here](version/v13.md).*

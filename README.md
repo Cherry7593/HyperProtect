@@ -67,7 +67,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 ### Local Benchmark Reference (1,000,000 Block Events)
 
-Measured against PostgreSQL 17.12 & TimescaleDB with 1M synthetic block rows (full methodology & reproduction in [docs/second-review.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/second-review.md)):
+Measured against PostgreSQL 17.12 & TimescaleDB with 1M synthetic block rows (reproducible via [DatabasePerformanceTest.java](https://github.com/MineSunshineone/HyperProtect/blob/main/src/test/java/net/coreprotect/database/DatabasePerformanceTest.java)):
 
 | Operation | Native PG 17 | TimescaleDB (Hypercore) |
 | :--- | ---: | ---: |
@@ -120,8 +120,6 @@ Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full 
 | `/hp status` (`/co status`) | Show database backend, queue watermark, connection pools, memory budget, and CraftEngine/WorldEdit status. |
 | `/hp purge t:<time>` (`/co purge`) | Online purge of old history (`drop_chunks` on TimescaleDB, `DETACH PARTITION` on PG17). |
 | `/hp migrate` | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB: `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` (`status` / `stop` / `reset` supported). |
-
-See [docs/database-migration.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/database-migration.md) for the complete migration guide.
 
 ## Metrics (bStats)
 

@@ -67,7 +67,7 @@
 
 ### 本机实测参考（1,000,000 条方块事件）
 
-在 PostgreSQL 17.12 与 TimescaleDB 上基于 100 万条合成方块事件实测（完整环境与复现脚本见 [docs/second-review.md](docs/second-review.md)）：
+在 PostgreSQL 17.12 与 TimescaleDB 上基于 100 万条合成方块事件实测（可通过 [DatabasePerformanceTest.java](src/test/java/net/coreprotect/database/DatabasePerformanceTest.java) 复现）：
 
 | 测试项 | 原生 PG 17 | TimescaleDB (Hypercore) |
 | :--- | ---: | ---: |
@@ -120,8 +120,6 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
 | `/hp status`（`/co status`） | 查看数据库后端、写入队列水位、读写连接池、内存预算及 CraftEngine / WorldEdit 联动状态。 |
 | `/hp purge t:<时间>`（`/co purge`） | 在线清理历史数据（TimescaleDB 使用 `drop_chunks`，PG17 使用 `DETACH PARTITION`）。 |
 | `/hp migrate` | 将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB：`/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]`（支持 `status` / `stop` / `reset`）。 |
-
-完整迁移步骤请参阅 [docs/database-migration.md](docs/database-migration.md)。
 
 ## 统计信息 (bStats)
 

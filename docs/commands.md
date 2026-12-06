@@ -149,20 +149,15 @@ ___
 Console command to pause or resume consumer queue processing.
 ___
 
-### /co migrate-db
-Migrate data from the active database backend to a different backend. This is a console-only command.
+### /hp migrate
+Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with checkpoint resume and optional noise filtering.
 
 | Command | Parameters |
 | --- | --- |
-| /co migrate-db | `<sqlite|mysql|duckdb|clickhouse> [--full-validation]` |
-
-By default, migration validates all table statistics and compares approximately 1% of each large history table, with full comparisons for small and reference tables. Add `--full-validation` to compare every copied row.
-
-The target namespace must contain no CoreProtect data; a DuckDB target must use a new database file, and `database-lock` must remain enabled. After a successful migration, CoreProtect automatically updates `database-type` in `config.yml` before queued writes resume.
-
-> **Note:** Migrations between SQLite and MySQL require a CoreProtect 23.0+ Patreon build. Any migration involving DuckDB or ClickHouse requires CoreProtect 25.0+.
-
-For complete migration instructions, safety guidelines, and troubleshooting information, see the [Database Migration documentation](/database-migration/).
+| `/hp migrate start` | `[prefix:co_] [t:90d] [filter:clean\|none]` |
+| `/hp migrate status` | Show live migration progress and table watermark |
+| `/hp migrate stop` | Pause migration cleanly at the current checkpoint |
+| `/hp migrate reset` | Clear saved migration checkpoints |
 
 ___
 
