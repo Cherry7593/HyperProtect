@@ -10,8 +10,12 @@ import java.util.Set;
 
 import net.coreprotect.api.result.UsernameResult;
 import net.coreprotect.config.Config;
-import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.LookupRaw;
+import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
+import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.DatabaseUtils;
@@ -46,22 +50,26 @@ public class UsernameAPI {
             return result;
         }
 
-        try (Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
             if (connection == null) {
                 return result;
             }
 
-            Set<String> uuids = getUuids(connection, options.getUser());
+            DatabaseType type = LookupFilter.activeType();
+            TablePrefix prefix = TablePrefix.current();
+
+            Set<String> uuids = getUuids(connection, options.getUser(), prefix, type);
             if (uuids == null) {
                 return result;
             }
 
-            Set<String> includedUuids = getUuids(connection, options.getUsers());
+            Set<String> includedUuids = getUuids(connection, options.getUsers(), prefix, type);
             if (includedUuids != null && includedUuids.isEmpty() && !options.getUsers().isEmpty()) {
                 return result;
             }
 
-            Set<String> excludedUuids = getUuids(connection, options.getExcludeUsers());
+            Set<String> excludedUuids = getUuids(connection, options.getExcludeUsers(), prefix, type);
             if (excludedUuids == null) {
                 return result;
             }
@@ -76,41 +84,14 @@ public class UsernameAPI {
                 checkEndTime = Integer.valueOf(LookupFilter.clampToInt(Math.max(0L, nowSeconds - options.getEndTime())));
             }
 
-            StringBuilder query = new StringBuilder("SELECT time,uuid," + ConfigHandler.databaseType.getUserColumn() + " FROM ");
-            query.append(ConfigHandler.prefix).append("username_log WHERE time > ?");
-            if (checkEndTime != null) {
-                query.append(" AND time <= ?");
-            }
-            appendUuidFilter(query, uuids, false);
-            appendUuidFilter(query, includedUuids, false);
-            appendUuidFilter(query, excludedUuids, true);
-            query.append(" ORDER BY ").append(ConfigHandler.getDescendingEventOrder());
-            if (options.hasLimit()) {
-                query.append(" LIMIT ").append(options.getLimitCount()).append(" OFFSET ").append(options.getLimitOffset());
-            }
+            LookupRaw.BoundSql bound = buildUsernameLookupQuery(checkTime, checkEndTime, uuids, includedUuids, excludedUuids,
+                    options.hasLimit(), options.getLimitOffset(), options.getLimitCount(), prefix, type);
 
-            try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
-                int parameterIndex = 1;
-                statement.setInt(parameterIndex++, checkTime);
-                if (checkEndTime != null) {
-                    statement.setInt(parameterIndex++, checkEndTime);
-                }
-                for (String uuid : uuids) {
-                    statement.setString(parameterIndex++, uuid);
-                }
-                if (includedUuids != null) {
-                    for (String uuid : includedUuids) {
-                        statement.setString(parameterIndex++, uuid);
-                    }
-                }
-                for (String uuid : excludedUuids) {
-                    statement.setString(parameterIndex++, uuid);
-                }
-
-                try (ResultSet results = statement.executeQuery()) {
-                    while (results.next()) {
-                        result.add(parseUsernameResult(connection, results));
-                    }
+            try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
+                    ResultSet results = statement.executeQuery()) {
+                QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
+                while (results.next() && budget.tryConsumeRow(192)) {
+                    result.add(parseUsernameResult(connection, results));
                 }
             }
         }
@@ -121,21 +102,47 @@ public class UsernameAPI {
         return result;
     }
 
-    private static void appendUuidFilter(StringBuilder query, Set<String> uuids, boolean excluded) {
+    public static LookupRaw.BoundSql buildUsernameLookupQuery(int checkTime, Integer checkEndTime,
+            Set<String> uuids, Set<String> includedUuids, Set<String> excludedUuids,
+            boolean hasLimit, int limitOffset, int limitCount, TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT time,uuid,").append(resolvedType.getUserColumn()).append(" FROM ")
+                .append(prefix.table("username_log")).append(" WHERE time > ?").addInt(checkTime);
+        if (checkEndTime != null) {
+            sb.append(" AND time <= ?").addInt(checkEndTime.intValue());
+        }
+        appendUuidFilter(sb, uuids, false);
+        appendUuidFilter(sb, includedUuids, false);
+        appendUuidFilter(sb, excludedUuids, true);
+        sb.append(" ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType));
+        if (hasLimit && limitOffset >= 0 && limitCount >= 0) {
+            int safeLimit = Math.min(limitCount, QueryGuard.DEFAULT_API_MAX_ROWS);
+            sb.append(" LIMIT ? OFFSET ?").addInt(safeLimit).addInt(limitOffset);
+        }
+        else {
+            sb.append(" LIMIT ?").addInt(QueryGuard.DEFAULT_API_MAX_ROWS);
+        }
+        return sb.build();
+    }
+
+    private static void appendUuidFilter(LookupRaw.SqlBuilder sb, Set<String> uuids, boolean excluded) {
         if (uuids == null || uuids.isEmpty()) {
             return;
         }
-        query.append(excluded ? " AND uuid NOT IN (" : " AND uuid IN (");
-        for (int index = 0; index < uuids.size(); index++) {
+        sb.append(excluded ? " AND uuid NOT IN (" : " AND uuid IN (");
+        int index = 0;
+        for (String uuid : uuids) {
             if (index > 0) {
-                query.append(",");
+                sb.append(',');
             }
-            query.append("?");
+            sb.append('?').addString(uuid);
+            index++;
         }
-        query.append(")");
+        sb.append(')');
     }
 
-    private static Set<String> getUuids(Connection connection, String user) throws Exception {
+    private static Set<String> getUuids(Connection connection, String user, TablePrefix prefix, DatabaseType type) throws Exception {
         Set<String> result = new LinkedHashSet<>();
 
         if (user == null || user.isEmpty() || user.equalsIgnoreCase("#global")) {
@@ -143,9 +150,9 @@ public class UsernameAPI {
         }
 
         String normalizedUser = StringUtils.normalizeUsername(user);
-        String userMatch = DatabaseUtils.caseInsensitiveEquals(ConfigHandler.databaseType.getUserColumn());
+        String userMatch = DatabaseUtils.caseInsensitiveEquals(type.getUserColumn());
         for (String table : List.of("user", "username_log")) {
-            try (PreparedStatement statement = connection.prepareStatement("SELECT uuid FROM " + ConfigHandler.prefix + table + " WHERE " + userMatch)) {
+            try (PreparedStatement statement = QueryGuard.prepareRead(connection, "SELECT uuid FROM " + prefix.table(table) + " WHERE " + userMatch)) {
                 statement.setString(1, normalizedUser);
                 try (ResultSet results = statement.executeQuery()) {
                     while (results.next()) {
@@ -165,10 +172,10 @@ public class UsernameAPI {
         return result.isEmpty() ? null : result;
     }
 
-    private static Set<String> getUuids(Connection connection, List<String> users) throws Exception {
+    private static Set<String> getUuids(Connection connection, List<String> users, TablePrefix prefix, DatabaseType type) throws Exception {
         Set<String> result = new LinkedHashSet<>();
         for (String user : users) {
-            Set<String> matches = getUuids(connection, user);
+            Set<String> matches = getUuids(connection, user, prefix, type);
             if (matches != null) {
                 if (matches.isEmpty()) {
                     // An empty name or #global matches every user.

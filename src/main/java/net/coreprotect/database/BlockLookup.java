@@ -3,15 +3,24 @@ package net.coreprotect.database;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
+import org.bukkit.command.CommandSender;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.statement.UserStatement;
+import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.lookup.EntityLookupContext;
+import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.WorldUtils;
@@ -34,21 +43,10 @@ public class BlockLookup {
             int worldId = WorldUtils.getWorldId(block.getWorld().getName());
             DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
             TablePrefix prefix = TablePrefix.current();
-            String table = prefix.table("block");
-            String index = WorldUtils.getWidIndex("block");
-            LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
-            sb.append("SELECT ").append(type.getUserColumn()).append(",type FROM ").append(table).append(' ').append(index)
-                    .append("WHERE wid = ? AND x = ? AND z = ? AND y = ? AND ")
-                    .addInt(worldId).addInt(x).addInt(z).addInt(y);
-            if (LookupRaw.supportsGridPruning(type, "block")) {
-                sb.append("grid_x = ? AND grid_z = ? AND ").addInt(x >> 7).addInt(z >> 7);
-            }
-            LookupRaw.appendRollbackStatePredicate(sb, "block", "", net.coreprotect.model.lookup.LookupRollbackState.NOT_ROLLED_BACK, false, prefix, type);
-            sb.append(" AND action = ? ORDER BY ").append(ConfigHandler.getDescendingEventOrder()).append(" LIMIT 1 OFFSET 0")
-                    .addInt(LookupActions.BLOCK_PLACE);
+            LookupRaw.BoundSql query = buildWhoPlacedSql(worldId, x, y, z, prefix, type);
 
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement prepared = sb.build().prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                    PreparedStatement prepared = query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = prepared.executeQuery()) {
                 while (results.next()) {
                     int resultUserId = results.getInt("user");
@@ -67,6 +65,35 @@ public class BlockLookup {
         }
 
         return result;
+    }
+
+    public static LookupRaw.BoundSql buildWhoPlacedSql(int worldId, int x, int y, int z, TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        String table = prefix.table("block");
+        String index = resolvedType.isPostgreSQL() ? "" : WorldUtils.getWidIndex("block");
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT ").append(resolvedType.getUserColumn()).append(",type FROM ").append(table).append(' ').append(index)
+                .append("WHERE wid = ? AND x = ? AND z = ? AND y = ? AND ")
+                .addInt(worldId).addInt(x).addInt(z).addInt(y);
+        if (LookupRaw.supportsGridPruning(resolvedType, "block")) {
+            sb.append("grid_x = ? AND grid_z = ? AND ").addInt(x >> 7).addInt(z >> 7);
+        }
+        LookupRaw.appendRollbackStatePredicate(sb, "block", "", LookupRollbackState.NOT_ROLLED_BACK, false, prefix, resolvedType);
+        sb.append(" AND action = ? ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType)).append(" LIMIT 1 OFFSET 0")
+                .addInt(LookupActions.BLOCK_PLACE);
+        return sb.build();
+    }
+
+    public static List<Object[]> performRollbackLookupRaw(Statement statement, CommandSender user, List<String> checkUuids,
+            List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList,
+            List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter,
+            EntityLookupContext entityContext, Location location, Integer[] radius, Long[] rowData,
+            long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld,
+            boolean lookup, Integer entityContainerId, LookupRollbackState rollbackState) {
+        return LookupRaw.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList,
+                excludeUserList, actionList, entityActionFilter, Collections.emptyList(), entityContext,
+                location, radius, rowData, startTime, endTime, limitOffset, limitCount, restrictWorld,
+                lookup, entityContainerId, rollbackState);
     }
 
     public static String whoPlacedCache(Block block) {

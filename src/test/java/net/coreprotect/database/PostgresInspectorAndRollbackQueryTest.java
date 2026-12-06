@@ -23,9 +23,11 @@ import org.junit.jupiter.api.Test;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.lookup.BlockLookup;
 import net.coreprotect.database.lookup.ChestTransactionLookup;
+import net.coreprotect.database.lookup.EntityInteractionLookup;
 import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.lookup.InteractionLookup;
 import net.coreprotect.database.lookup.SignMessageLookup;
+import net.coreprotect.database.rollback.Rollback;
 import net.coreprotect.database.statement.BlockStatement;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.EntityStatement;
@@ -33,6 +35,9 @@ import net.coreprotect.database.statement.SignStatement;
 import net.coreprotect.database.statement.StatementBatches;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.action.SignActions;
+import net.coreprotect.model.entity.EntitySpawnData;
+import net.coreprotect.model.entity.EntitySpawnRecord;
+import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.rollback.SignRollbackChange;
 
 class PostgresInspectorAndRollbackQueryTest {
@@ -90,14 +95,14 @@ class PostgresInspectorAndRollbackQueryTest {
         assertEquals(0L, params.get(params.size() - 2));
         assertEquals((short) LookupRaw.ROLLBACK_TABLE_BLOCK, params.get(params.size() - 1));
 
-        // Capped count query must also hit base hp_block table without view or index hint
+        // On PG/TimescaleDB, countQuery is a LIMIT 1 existence check against base hp_block (no LIMIT 10001 scan)
         String countSql = page.countQuery.sql();
         assertTrue(countSql.contains("FROM (SELECT 1 FROM hp_block WHERE"));
         assertFalse(countSql.contains("hp_block_read"));
         assertFalse(countSql.contains("USE INDEX"));
-        assertEquals(LookupRaw.COUNT_CAP + 1, page.countQuery.parameters().get(page.countQuery.parameters().size() - 1));
+        assertEquals(1, page.countQuery.parameters().get(page.countQuery.parameters().size() - 1));
 
-        // MySQL keeps legacy IN(...) and USE INDEX(wid) with no grid_x/grid_z
+        // MySQL keeps legacy IN(...) and USE INDEX(wid) with no grid_x/grid_z and legacy COUNT_CAP + 1
         LookupRaw.BoundSql mysqlWhere = BlockLookup.buildBlockWhere(1, 10, 64, 20, 0L, placedEntityTypes, DatabaseType.MYSQL);
         assertFalse(mysqlWhere.sql().contains("grid_x"));
         assertTrue(mysqlWhere.sql().contains("action IN (?,?,?)"));
@@ -108,6 +113,7 @@ class PostgresInspectorAndRollbackQueryTest {
         assertTrue(mysqlPage.query.sql().contains("FROM co_block USE INDEX(wid) WHERE"));
         assertTrue(mysqlPage.query.sql().contains("ORDER BY rowid DESC LIMIT ? OFFSET ?"));
         assertFalse(mysqlPage.wrappedRollbackState);
+        assertEquals(LookupRaw.COUNT_CAP + 1, mysqlPage.countQuery.parameters().get(mysqlPage.countQuery.parameters().size() - 1));
     }
 
     @Test
@@ -222,13 +228,182 @@ class PostgresInspectorAndRollbackQueryTest {
         assertEquals(16L, InspectorLookup.resolveTotalCount(mockStmt, page3, 2, false));
         assertEquals(0, countQueriesExecuted.get());
 
-        // Multi-page (hasMore == true): runs capped count query once!
-        assertEquals(250L, InspectorLookup.resolveTotalCount(mockStmt, page1, 7, true));
+        // Multi-page on PG/TimescaleDB (hasMore == true): skips unbounded COUNT(*) scan and returns lower-bound count!
+        assertEquals(8L, InspectorLookup.resolveTotalCount(mockStmt, page1, 7, true));
+        assertEquals(0, countQueriesExecuted.get());
+        assertTrue(InspectorLookup.isLowerBoundCount(page1, true));
+        assertFalse(InspectorLookup.isLowerBoundCount(page1, false));
+
+        // Out-of-range empty page > 1 on PG: runs LIMIT 1 existence check once to distinguish NO_RESULTS_PAGE vs NO_DATA!
+        assertEquals(250L, InspectorLookup.resolveTotalCount(mockStmt, page3, 0, false));
         assertEquals(1, countQueriesExecuted.get());
 
-        // Out-of-range empty page > 1: runs capped count query once to distinguish NO_RESULTS_PAGE vs NO_DATA!
-        assertEquals(250L, InspectorLookup.resolveTotalCount(mockStmt, page3, 0, false));
+        // MySQL preserves legacy capped COUNT(*) on hasMore == true
+        LookupRaw.BoundSql mysqlWhere = InteractionLookup.buildInteractionWhere(1, 10, 64, 20, 0L, DatabaseType.MYSQL);
+        InspectorLookup.PreparedPage mysqlPage1 = InspectorLookup.buildPage(
+                "block", "", mysqlWhere, "rowid as id,time,user,action,type,data,rolled_back",
+                InspectorLookup.descendingEventOrder(DatabaseType.MYSQL), true, false, 1, 7, TablePrefix.of("co_"), DatabaseType.MYSQL);
+        assertEquals(250L, InspectorLookup.resolveTotalCount(mockStmt, mysqlPage1, 7, true));
         assertEquals(2, countQueriesExecuted.get());
+        assertFalse(InspectorLookup.isLowerBoundCount(mysqlPage1, true));
+    }
+
+    @Test
+    void whoPlacedUsesTimeFirstOrderAndGridPushdownOnPostgres() {
+        LookupRaw.BoundSql pgSql = net.coreprotect.database.BlockLookup.buildWhoPlacedSql(
+                1, -129, 64, 256, TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgSql.sql().contains("FROM hp_block WHERE wid = ? AND x = ? AND z = ? AND y = ? AND grid_x = ? AND grid_z = ?"), pgSql.sql());
+        assertTrue(pgSql.sql().contains("ORDER BY time DESC, rowid DESC LIMIT 1 OFFSET 0"), pgSql.sql());
+        assertFalse(pgSql.sql().contains("USE INDEX"), pgSql.sql());
+        assertEquals(1, pgSql.parameters().get(0));
+        assertEquals(-129, pgSql.parameters().get(1));
+        assertEquals(256, pgSql.parameters().get(2));
+        assertEquals(64, pgSql.parameters().get(3));
+        assertEquals(-2, pgSql.parameters().get(4));
+        assertEquals(2, pgSql.parameters().get(5));
+
+        LookupRaw.BoundSql mysqlSql = net.coreprotect.database.BlockLookup.buildWhoPlacedSql(
+                1, 10, 64, 20, TablePrefix.of("co_"), DatabaseType.MYSQL);
+        assertTrue(mysqlSql.sql().contains("ORDER BY rowid DESC LIMIT 1 OFFSET 0"), mysqlSql.sql());
+        assertFalse(mysqlSql.sql().contains("grid_x"), mysqlSql.sql());
+    }
+
+    @Test
+    void entityInspectorLookupsPushSpawnTimeLowerBoundAndLoadTimeColumn() throws Exception {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        List<String> capturedSql = new ArrayList<>();
+        Connection conn = recordingConnection(capturedSql, new ArrayList<>(), new AtomicInteger());
+        EntitySpawnStatement.loadLocationRecords(conn, List.of(42));
+        assertEquals(1, capturedSql.size());
+        assertTrue(capturedSql.get(0).contains("rowid AS id,kill_rowid,time,uuid,"), capturedSql.get(0));
+
+        EntitySpawnRecord record = new EntitySpawnRecord(42, 0, UUID.randomUUID(), 1, 0, 64, 0, 1, 0, 64, 0, 0f, 0f, false, null, 1_700_000_500L);
+        assertEquals(1_700_000_500L, record.getSpawnTime());
+
+        LookupRaw.BoundSql ecWhere = ChestTransactionLookup.buildEntityContainerWhere(42, record.getSpawnTime() - 60L);
+        assertEquals("entity_spawn_rowid = ? AND time >= ?", ecWhere.sql());
+        assertEquals(List.of(42, 1_700_000_440L), ecWhere.parameters());
+
+        LookupRaw.BoundSql eiWhere = EntityInteractionLookup.buildEntityInteractionWhere(42, record.getSpawnTime() - 60L);
+        assertEquals("entity_spawn_rowid = ? AND time >= ?", eiWhere.sql());
+        assertEquals(List.of(42, 1_700_000_440L), eiWhere.parameters());
+    }
+
+    @Test
+    void entityBlockLookupBoundsTimeSpatialAndCapsPageOneFetchLimit() {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        LookupRaw.BoundSql bounded = BlockLookup.buildEntityBlockWhere(
+                new long[] { 101L, 202L },
+                1_700_000_000L, 1_700_000_200L,
+                new int[] { 1 }, new int[] { -2, -1 }, new int[] { 3 },
+                DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(bounded.sql().contains("rowid = ANY(?::bigint[])"), bounded.sql());
+        assertTrue(bounded.sql().contains("AND wid = ?"), bounded.sql());
+        assertTrue(bounded.sql().contains("AND grid_x = ANY(?::int[])"), bounded.sql());
+        assertTrue(bounded.sql().contains("AND grid_z = ?"), bounded.sql());
+        assertTrue(bounded.sql().contains("AND time BETWEEN ? AND ?"), bounded.sql());
+
+        InspectorLookup.PreparedPage cappedPage = InspectorLookup.buildPage(
+                "block", "", bounded,
+                "rowid as id,time,\"user\",action,type,data,rolled_back,wid,x,y,z",
+                InspectorLookup.PG_DESCENDING_EVENT_ORDER, true, false,
+                1, 4, 2, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        // Fetch limit must be capped to min(safeLimit + 1, rowIds.length) = min(5, 2) = 2
+        List<Object> params = cappedPage.query.parameters();
+        assertEquals(2, params.get(params.size() - 3));
+        assertEquals(0L, params.get(params.size() - 2));
+    }
+
+    @Test
+    void doubleChestLookupUsesTwoArmUnionAllAndRecentWindowProbeGuard() {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        String columns = "rowid as id,time,\"user\",wid,x,y,z,action,type,data,amount,meta_id,metadata as raw_metadata,rolled_back";
+        // Double chest straddling a 128-block grid boundary (x=127 -> grid_x=0; x=128 -> grid_x=1)
+        InspectorLookup.PreparedPage doublePage = ChestTransactionLookup.buildDoubleChestPage(
+                "container", 1, 127, 128, 64, 20, 20, 1_700_000_000L,
+                columns, InspectorLookup.PG_DESCENDING_EVENT_ORDER, 1, 7, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        String sql = doublePage.query.sql();
+        assertTrue(sql.contains("UNION ALL"), "Double chest must use 2-arm UNION ALL on PG: " + sql);
+        assertFalse(sql.contains("IN (?, ?)"), "Double chest UNION ALL must use exact x = ? per arm: " + sql);
+        assertFalse(sql.contains("BETWEEN"), "Double chest UNION ALL must use exact grid_x = ? per arm even on grid boundary: " + sql);
+        assertTrue(sql.contains("wid = ? AND x = ? AND z = ? AND y = ? AND grid_x = ? AND grid_z = ? AND time >= ? ORDER BY time DESC, rowid DESC LIMIT ?"), sql);
+        assertTrue(sql.contains(") AS u ORDER BY time DESC, id DESC LIMIT ? OFFSET ?"), sql);
+        assertTrue(sql.contains("LEFT JOIN hp_item_meta_map m ON m.id = q.meta_id"), sql);
+        assertTrue(sql.contains("LEFT JOIN hp_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"), sql);
+
+        // Recent-window probe eligibility on /co i
+        long now = 1_700_200_000L;
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 1, 0L, now));
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL, 1, now - 100_000L, now));
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 2, 0L, now));
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 1, now - 3600L, now));
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.MYSQL, 1, 0L, now));
+    }
+
+    @Test
+    void restoreRollbackStateWiringPreservesGeneralBlockRestoreSafety() {
+        // Rollback (rollbackType == 0) and lookups always keep ANY
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(0, false, List.of(LookupActions.CONTAINER), null, false));
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, true, List.of(LookupActions.CONTAINER), null, false));
+
+        // General block restores MUST keep ANY (verifier refinement #1)
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, false, List.of(), null, false));
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.BLOCK_BREAK), null, false));
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.BLOCK_PLACE), null, false));
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE), null, false));
+        assertEquals(LookupRollbackState.ANY, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.BLOCK_BREAK, LookupActions.ENTITY_KILL), null, false));
+
+        // Container, entity_container, inventory/item, sign, and entity-only restores safely use ROLLED_BACK
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(), null, true));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(), 77, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.CONTAINER), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.INSPECT_CONTAINER), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.ITEM), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.SIGN), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.ENTITY_KILL), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.ENTITY_SPAWN), null, false));
+        assertEquals(LookupRollbackState.ROLLED_BACK, Rollback.resolveRestoreLookupState(1, false, List.of(LookupActions.ENTITY_KILL, LookupActions.ENTITY_SPAWN), null, false));
+    }
+
+    @Test
+    void entitySpawnDataCarriesBlockRowTimeAndUpdatesUsesDirectRollbackStateApply() throws Exception {
+        EntitySpawnData rb = EntitySpawnData.rollback(500L, 1_700_000_500L, 12, null, new byte[] { 1 });
+        assertEquals(500L, rb.getBlockRowId());
+        assertEquals(1_700_000_500L, rb.getBlockRowTime());
+
+        EntitySpawnData composite = EntitySpawnData.compositeRestore(500L, 1_700_000_500L, 600L, 1_700_000_600L, 12, 99);
+        assertEquals(500L, composite.getBlockRowId());
+        assertEquals(1_700_000_500L, composite.getBlockRowTime());
+        assertEquals(600L, composite.getPairedBlockRowId());
+        assertEquals(1_700_000_600L, composite.getPairedBlockRowTime());
+
+        EntitySpawnData compositeRb = EntitySpawnData.compositeRollback(500L, 1_700_000_500L, 600L, 1_700_000_600L, 12, 99, null, new byte[] { 1 });
+        assertEquals(1_700_000_500L, compositeRb.getBlockRowTime());
+        assertEquals(1_700_000_600L, compositeRb.getPairedBlockRowTime());
+
+        // Execute compositeRestore (rolledBack=0) and compositeRollback (rolledBack=1) on PG:
+        // must use direct DELETE / INSERT on hp_rollback_state via PostgresRollbackState.apply, never scan hp_block via applyByRowIds
+        List<String> executedSql = new ArrayList<>();
+        Connection pgConn = updateRecordingConnection(executedSql);
+        try (EntitySpawnStatement.Updates updates = new EntitySpawnStatement.Updates(
+                pgConn, null, DatabaseType.POSTGRESQL_TIMESCALEDB, TablePrefix.of("hp_"))) {
+            updates.apply(composite);
+            org.bukkit.World world = (org.bukkit.World) Proxy.newProxyInstance(
+                    org.bukkit.World.class.getClassLoader(),
+                    new Class<?>[] { org.bukkit.World.class },
+                    (proxy, method, args) -> "getName".equals(method.getName()) ? "world" : defaultReturn(method.getReturnType()));
+            ConfigHandler.worlds.put("world", 1);
+            EntitySpawnData rollbackWithLoc = EntitySpawnData.rollback(
+                    500L, 1_700_000_500L, 12, new org.bukkit.Location(world, 10, 64, 20), new byte[] { 1 });
+            updates.apply(rollbackWithLoc);
+        }
+        assertTrue(executedSql.stream().anyMatch(sql -> sql.startsWith("DELETE FROM hp_rollback_state WHERE table_id = ? AND event_rowid = ?")),
+                "Expected direct PostgresRollbackState.apply DELETE, saw: " + executedSql);
+        assertTrue(executedSql.stream().anyMatch(sql -> sql.startsWith("INSERT INTO hp_rollback_state (table_id, event_rowid, event_time, rolled_back) VALUES (?, ?, ?, ?)")),
+                "Expected direct PostgresRollbackState.apply UPSERT when blockRowTime > 0, saw: " + executedSql);
+        assertFalse(executedSql.stream().anyMatch(sql -> sql.contains("FROM hp_block WHERE rowid=ANY")),
+                "Must NOT call applyByRowIds scanning hp_block when blockRowTime is known: " + executedSql);
     }
 
     @Test
@@ -397,6 +572,58 @@ class PostgresInspectorAndRollbackQueryTest {
                         }
                     }
                 });
+    }
+
+    private static Connection updateRecordingConnection(List<String> preparedSql) {
+        ResultSet emptyRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[] { ResultSet.class },
+                (proxy, method, args) -> defaultReturn(method.getReturnType()));
+
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] { PreparedStatement.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "executeQuery":
+                            return emptyRs;
+                        case "executeUpdate":
+                            return 1;
+                        case "executeBatch":
+                            return new int[] { 1 };
+                        default:
+                            return defaultReturn(method.getReturnType());
+                    }
+                });
+
+        Connection[] connHolder = new Connection[1];
+        Statement st = (Statement) Proxy.newProxyInstance(
+                Statement.class.getClassLoader(),
+                new Class<?>[] { Statement.class },
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        return connHolder[0];
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
+
+        connHolder[0] = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "prepareStatement":
+                            preparedSql.add((String) args[0]);
+                            return ps;
+                        case "createStatement":
+                            return st;
+                        case "getAutoCommit":
+                            return true;
+                        default:
+                            return defaultReturn(method.getReturnType());
+                    }
+                });
+        return connHolder[0];
     }
 
     private static Connection recordingConnection(List<String> preparedSql, List<String> arrayTypes, AtomicInteger freedArrays) {

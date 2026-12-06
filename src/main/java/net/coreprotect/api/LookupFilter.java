@@ -3,6 +3,7 @@ package net.coreprotect.api;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -21,8 +22,10 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LocationQuery;
+import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
+import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.services.CoreProtectRuntime;
@@ -34,6 +37,10 @@ import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 
 final class LookupFilter {
+    static final int MAX_GRID_ANY_SPAN = 16;
+    static final short MULTI_TABLE_RS_ID = -2;
+    static final short NO_ROLLBACK_STATE_JOIN = -1;
+
     private final Integer userId;
     private final int checkTime;
     private final Integer checkEndTime;
@@ -68,6 +75,48 @@ final class LookupFilter {
         this.includeUserIds = includeUserIds;
         this.excludeUserIds = excludeUserIds;
         this.hasExcludeUsers = hasExcludeUsers;
+    }
+
+    static LookupFilter fromTestOptions(LookupOptions options, Integer userId, Integer worldId, Map<Integer, Material> materialTypes) {
+        LookupOptions selected = options == null ? LookupOptions.builder().build() : options;
+        int checkTime = selected.getTimeSeconds() > 0L ? clampToInt(selected.getTimeSeconds()) : 0;
+        Integer checkEndTime = selected.getEndTime() > 0L ? Integer.valueOf(clampToInt(selected.getEndTime())) : null;
+        return new LookupFilter(userId, checkTime, checkEndTime, selected.getRollbackState(),
+                selected.getLocation(), worldId, false, selected.getRadius(),
+                selected.getLimitOffset(), selected.getLimitCount(),
+                selected.getIncludeMaterials(), selected.getExcludeMaterials(),
+                materialTypes == null ? Collections.emptyMap() : materialTypes,
+                null, "", false);
+    }
+
+    static LookupFilter forTest(Integer userId, int checkTime, Integer checkEndTime, RollbackState rollbackState,
+            Location location, Integer worldId, int radius, int limitOffset, int limitCount,
+            List<Material> includeMaterials, List<Material> excludeMaterials, Map<Integer, Material> materialTypes,
+            String includeUserIds, String excludeUserIds, boolean hasExcludeUsers) {
+        return new LookupFilter(userId, checkTime, checkEndTime, rollbackState, location, worldId, false,
+                radius, limitOffset, limitCount,
+                includeMaterials == null ? Collections.emptyList() : includeMaterials,
+                excludeMaterials == null ? Collections.emptyList() : excludeMaterials,
+                materialTypes == null ? Collections.emptyMap() : materialTypes,
+                includeUserIds,
+                excludeUserIds == null ? "" : excludeUserIds,
+                hasExcludeUsers);
+    }
+
+    static DatabaseType activeType() {
+        return ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
+    }
+
+    static PreparedStatement prepareAndBind(Connection connection, LookupRaw.BoundSql bound) throws SQLException {
+        PreparedStatement statement = QueryGuard.prepareRead(connection, bound.sql());
+        try {
+            LookupRaw.bindParameters(connection, statement, bound.parameters());
+            return statement;
+        }
+        catch (SQLException | RuntimeException e) {
+            statement.close();
+            throw e;
+        }
     }
 
     static <R> List<R> execute(LookupOptions options, TypedReader<R> reader) {
@@ -166,116 +215,288 @@ final class LookupFilter {
         return location != null;
     }
 
-    void appendWhere(StringBuilder query) {
-        appendWhere(query, "");
+    boolean hasWorldFilter() {
+        return worldId != null;
     }
 
-    void appendWhere(StringBuilder query, String alias) {
-        String qualifier = alias.isEmpty() ? "" : alias + ".";
-        query.append("WHERE ").append(qualifier).append("time > ?");
+    boolean hasExplicitLimit() {
+        return limitOffset >= 0 && limitCount >= 0;
+    }
+
+    int effectiveLimitCount() {
+        if (hasExplicitLimit()) {
+            return Math.min(limitCount, QueryGuard.DEFAULT_API_MAX_ROWS);
+        }
+        return QueryGuard.DEFAULT_API_MAX_ROWS;
+    }
+
+    int effectiveLimitOffset() {
+        return hasExplicitLimit() ? Math.max(0, limitOffset) : 0;
+    }
+
+    long armLimit() {
+        return (long) effectiveLimitOffset() + (long) effectiveLimitCount();
+    }
+
+    String baseTable(String table, String alias, TablePrefix prefix) {
+        return prefix.table(table) + alias(alias);
+    }
+
+    String widIndexHint(String table, DatabaseType type) {
+        if (!hasLocation() || (type != null && type.isPostgreSQL())) {
+            return "";
+        }
+        return WorldUtils.getWidIndex(table);
+    }
+
+    void appendWhere(LookupRaw.SqlBuilder sb, String baseTable, String alias, DatabaseType type) {
+        appendTimeAndUserWhere(sb, alias, type);
+        appendSpatialAndGrid(sb, baseTable, alias, type);
+    }
+
+    void appendTimeAndUserWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type) {
+        String qualifier = qualifier(alias);
+        sb.append("WHERE ").append(qualifier).append("time > ?").addInt(checkTime);
         if (checkEndTime != null) {
-            query.append(" AND ").append(qualifier).append("time <= ?");
+            sb.append(" AND ").append(qualifier).append("time <= ?").addInt(checkEndTime.intValue());
         }
-
         if (userId != null) {
-            query.append(" AND ").append(qualifier).append(ConfigHandler.databaseType.getUserColumn()).append(" = ?");
+            sb.append(" AND ").append(qualifier).append(type.getUserColumn()).append(" = ?").addInt(userId.intValue());
         }
-        appendUserWhere(query, alias, includeUserIds, excludeUserIds, hasExcludeUsers);
+        appendUserWhere(sb, alias, includeUserIds, excludeUserIds, hasExcludeUsers, type);
+    }
 
+    void appendSpatialAndGrid(LookupRaw.SqlBuilder sb, String baseTable, String alias, DatabaseType type) {
+        String qualifier = qualifier(alias);
         if (worldId != null) {
-            query.append(" AND ").append(LocationQuery.predicate(qualifier + "wid", " = ?"));
+            sb.append(" AND ").append(LocationQuery.predicate(qualifier + "wid", " = ?")).addInt(worldId.intValue());
         }
         if (location != null) {
+            int x = location.getBlockX();
+            int y = location.getBlockY();
+            int z = location.getBlockZ();
             if (radius > 0) {
-                query.append(" AND ").append(LocationQuery.predicate(qualifier + "x", " >= ?"))
-                        .append(" AND ").append(LocationQuery.predicate(qualifier + "x", " <= ?"))
-                        .append(" AND ").append(LocationQuery.predicate(qualifier + "z", " >= ?"))
-                        .append(" AND ").append(LocationQuery.predicate(qualifier + "z", " <= ?"));
+                int minX = clampToInt((long) x - radius);
+                int maxX = clampToInt((long) x + radius);
+                int minZ = clampToInt((long) z - radius);
+                int maxZ = clampToInt((long) z + radius);
+                sb.append(" AND ").append(LocationQuery.predicate(qualifier + "x", " >= ?")).addInt(minX)
+                        .append(" AND ").append(LocationQuery.predicate(qualifier + "x", " <= ?")).addInt(maxX)
+                        .append(" AND ").append(LocationQuery.predicate(qualifier + "z", " >= ?")).addInt(minZ)
+                        .append(" AND ").append(LocationQuery.predicate(qualifier + "z", " <= ?")).addInt(maxZ);
+                if (LookupRaw.supportsGridPruning(type, baseTable)) {
+                    appendGridAxis(sb, qualifier + "grid_x", minX >> 7, maxX >> 7);
+                    appendGridAxis(sb, qualifier + "grid_z", minZ >> 7, maxZ >> 7);
+                }
             }
             else {
-                query.append(" AND ").append(LocationQuery.predicate(qualifier + "x", " = ?"))
-                        .append(" AND ").append(qualifier).append("y = ? AND ").append(LocationQuery.predicate(qualifier + "z", " = ?"));
+                sb.append(" AND ").append(LocationQuery.predicate(qualifier + "x", " = ?")).addInt(x)
+                        .append(" AND ").append(qualifier).append("y = ?").addInt(y)
+                        .append(" AND ").append(LocationQuery.predicate(qualifier + "z", " = ?")).addInt(z);
+                if (LookupRaw.supportsGridPruning(type, baseTable)) {
+                    sb.append(" AND ").append(qualifier).append("grid_x = ?").addInt(x >> 7)
+                            .append(" AND ").append(qualifier).append("grid_z = ?").addInt(z >> 7);
+                }
             }
         }
     }
 
-    void appendEntityContainerWhere(StringBuilder query, String transactionAlias, String entityAlias) {
-        appendTrackedEntityWhere(query, transactionAlias, entityAlias, null);
+    static void appendGridAxis(LookupRaw.SqlBuilder sb, String column, int minGrid, int maxGrid) {
+        if (minGrid == maxGrid) {
+            sb.append(" AND ").append(column).append(" = ?").addInt(minGrid);
+            return;
+        }
+        long span = (long) maxGrid - (long) minGrid + 1L;
+        if (span <= MAX_GRID_ANY_SPAN) {
+            int[] values = new int[(int) span];
+            for (int i = 0; i < values.length; i++) {
+                values[i] = minGrid + i;
+            }
+            sb.append(" AND ").append(column).append(" = ANY(?::int[])").addIntArray(values);
+        }
+        else {
+            sb.append(" AND ").append(column).append(" BETWEEN ? AND ?").addInt(minGrid).addInt(maxGrid);
+        }
     }
 
-    void appendEntityWhere(Connection connection, StringBuilder query, String alias) {
-        appendTrackedEntityWhere(query, alias, "spawn_rows", table(connection, "block", "original_rows"));
+    /**
+     * Appends the original-location arm WHERE clause for {@code entity_container} lookups
+     * (uses {@code entity_rows.wid/x/y/z} + {@code grid_x/grid_z} with no cross-table {@code OR}).
+     */
+    void appendEntityContainerOriginalWhere(LookupRaw.SqlBuilder sb, String transactionAlias, DatabaseType type) {
+        appendWhere(sb, "entity_container", transactionAlias, type);
     }
 
-    private void appendTrackedEntityWhere(StringBuilder query, String transactionAlias, String entityAlias, String originalTable) {
-        String transaction = transactionAlias + ".";
-        String entity = entityAlias + ".";
-        query.append("WHERE ").append(transaction).append("time > ?");
-        if (checkEndTime != null) {
-            query.append(" AND ").append(transaction).append("time <= ?");
-        }
-        if (userId != null) {
-            query.append(" AND ").append(transaction).append(ConfigHandler.databaseType.getUserColumn()).append(" = ?");
-        }
-        appendUserWhere(query, transactionAlias, includeUserIds, excludeUserIds, hasExcludeUsers);
+    /**
+     * Appends the moved-entity (current-location) arm WHERE clause for {@code entity_container} lookups,
+     * disjoint from the original-location arm so {@code UNION ALL} never produces duplicates.
+     */
+    void appendEntityContainerCurrentWhere(LookupRaw.SqlBuilder sb, String transactionAlias, String entityAlias, DatabaseType type) {
+        appendTimeAndUserWhere(sb, transactionAlias, type);
         if (worldId == null) {
             return;
         }
+        String tx = qualifier(transactionAlias);
+        String sp = qualifier(entityAlias);
+        appendCurrentSpawnSpatial(sb, sp);
+        sb.append(" AND (").append(sp).append("time <= 0 OR ").append(tx).append("time >= ").append(sp).append("time - 60)");
+        appendNegatedOriginalSpatial(sb, tx);
+    }
 
-        String original = originalTable == null ? transaction : "original_rows.";
-        String tracked = ") OR (";
-        String ending = "))";
-        if (originalTable != null) {
-            String trackingId = "linked_rows.data";
-            String trackedRows = "SELECT " + entity + "block_rowid AS rowid FROM " + ConfigHandler.prefix + "entity_spawn " + entityAlias
-                    + " INNER JOIN " + ConfigHandler.prefix + "block linked_rows ON linked_rows.rowid=" + entity + "block_rowid AND " + trackingId + "=" + entity + "rowid"
-                    + " AND linked_rows.action=" + LookupActions.ENTITY_SPAWN + " WHERE (";
-            if (location == null) {
-                query.append(" AND (").append(LocationQuery.predicate(transaction + "wid", " = ?"))
-                        .append(" OR ").append(transaction).append("rowid IN (").append(trackedRows).append(entity).append("current_wid = ?)))");
-                return;
-            }
-            // Separate location candidates keep both spatial indexes usable, including on MySQL.
-            query.append(" AND ").append(transaction).append("rowid IN (SELECT rowid FROM (SELECT original_rows.rowid AS rowid FROM ").append(originalTable).append(" WHERE (");
-            tracked = ") UNION ALL " + trackedRows;
-            ending = ")) entity_locations)";
+    void appendCurrentSpawnSpatial(LookupRaw.SqlBuilder sb, String spawnQualifier) {
+        sb.append(" AND ").append(spawnQualifier).append("current_wid = ?").addInt(worldId.intValue());
+        if (location == null) {
+            return;
+        }
+        int x = location.getBlockX();
+        int y = location.getBlockY();
+        int z = location.getBlockZ();
+        if (radius > 0) {
+            int minX = clampToInt((long) x - radius);
+            int maxX = clampToInt((long) x + radius);
+            int minZ = clampToInt((long) z - radius);
+            int maxZ = clampToInt((long) z + radius);
+            sb.append(" AND ").append(spawnQualifier).append("x >= ?").addInt(minX)
+                    .append(" AND ").append(spawnQualifier).append("x < ?").addLong((long) maxX + 1L)
+                    .append(" AND ").append(spawnQualifier).append("z >= ?").addInt(minZ)
+                    .append(" AND ").append(spawnQualifier).append("z < ?").addLong((long) maxZ + 1L);
         }
         else {
-            query.append(" AND ((");
+            sb.append(" AND ").append(spawnQualifier).append("x >= ?").addInt(x)
+                    .append(" AND ").append(spawnQualifier).append("x < ?").addLong((long) x + 1L)
+                    .append(" AND ").append(spawnQualifier).append("y >= ?").addInt(y)
+                    .append(" AND ").append(spawnQualifier).append("y < ?").addLong((long) y + 1L)
+                    .append(" AND ").append(spawnQualifier).append("z >= ?").addInt(z)
+                    .append(" AND ").append(spawnQualifier).append("z < ?").addLong((long) z + 1L);
         }
+    }
 
-        query.append(LocationQuery.predicate(original + "wid", " = ?"));
+    void appendNegatedOriginalSpatial(LookupRaw.SqlBuilder sb, String qualifier) {
+        if (worldId == null) {
+            return;
+        }
         if (location == null) {
-            query.append(tracked).append(entity).append("current_wid = ?").append(ending);
+            sb.append(" AND ").append(qualifier).append("wid <> ?").addInt(worldId.intValue());
+            return;
+        }
+        int x = location.getBlockX();
+        int y = location.getBlockY();
+        int z = location.getBlockZ();
+        if (radius > 0) {
+            int minX = clampToInt((long) x - radius);
+            int maxX = clampToInt((long) x + radius);
+            int minZ = clampToInt((long) z - radius);
+            int maxZ = clampToInt((long) z + radius);
+            sb.append(" AND NOT (").append(qualifier).append("wid = ?").addInt(worldId.intValue())
+                    .append(" AND ").append(qualifier).append("x >= ?").addInt(minX)
+                    .append(" AND ").append(qualifier).append("x <= ?").addInt(maxX)
+                    .append(" AND ").append(qualifier).append("z >= ?").addInt(minZ)
+                    .append(" AND ").append(qualifier).append("z <= ?").addInt(maxZ)
+                    .append(')');
+        }
+        else {
+            sb.append(" AND NOT (").append(qualifier).append("wid = ?").addInt(worldId.intValue())
+                    .append(" AND ").append(qualifier).append("x = ?").addInt(x)
+                    .append(" AND ").append(qualifier).append("y = ?").addInt(y)
+                    .append(" AND ").append(qualifier).append("z = ?").addInt(z)
+                    .append(')');
+        }
+    }
+
+    /**
+     * Appends time-bounded and grid-pruned entity spatial filtering against the base {@code block} table.
+     */
+    void appendEntityWhere(LookupRaw.SqlBuilder sb, String alias, TablePrefix prefix, DatabaseType type) {
+        appendTimeAndUserWhere(sb, alias, type);
+        if (worldId == null) {
+            return;
+        }
+        String transaction = qualifier(alias);
+        String blockTable = prefix.table("block");
+        String spawnTable = prefix.table("entity_spawn");
+
+        if (location == null) {
+            sb.append(" AND (").append(LocationQuery.predicate(transaction + "wid", " = ?")).addInt(worldId.intValue())
+                    .append(" OR ").append(transaction).append("rowid IN (SELECT spawn_rows.block_rowid AS rowid FROM ")
+                    .append(spawnTable).append(" spawn_rows INNER JOIN ").append(blockTable)
+                    .append(" linked_rows ON linked_rows.rowid = spawn_rows.block_rowid AND linked_rows.data = spawn_rows.rowid AND linked_rows.action = ")
+                    .append(String.valueOf(LookupActions.ENTITY_SPAWN))
+                    .append(" WHERE spawn_rows.current_wid = ?").addInt(worldId.intValue())
+                    .append(" AND spawn_rows.wid <> ?").addInt(worldId.intValue())
+                    .append(" AND linked_rows.time > ?").addInt(checkTime);
+            if (checkEndTime != null) {
+                sb.append(" AND linked_rows.time <= ?").addInt(checkEndTime.intValue());
+            }
+            sb.append(" AND (spawn_rows.time <= 0 OR (linked_rows.time >= spawn_rows.time - 60 AND linked_rows.time <= spawn_rows.time + 60))))");
             return;
         }
 
-        if (radius > 0) {
-            query.append(" AND ").append(LocationQuery.predicate(original + "x", " >= ?"))
-                    .append(" AND ").append(LocationQuery.predicate(original + "x", " <= ?"))
-                    .append(" AND ").append(LocationQuery.predicate(original + "z", " >= ?"))
-                    .append(" AND ").append(LocationQuery.predicate(original + "z", " <= ?"));
+        sb.append(" AND ").append(transaction).append("rowid IN (SELECT rowid FROM (SELECT original_rows.rowid AS rowid FROM ")
+                .append(blockTable).append(" AS original_rows WHERE original_rows.time > ?").addInt(checkTime);
+        if (checkEndTime != null) {
+            sb.append(" AND original_rows.time <= ?").addInt(checkEndTime.intValue());
         }
-        else {
-            query.append(" AND ").append(LocationQuery.predicate(original + "x", " = ?"))
-                    .append(" AND ").append(original).append("y = ? AND ").append(LocationQuery.predicate(original + "z", " = ?"));
+        appendSpatialAndGrid(sb, "block", "original_rows", type);
+        sb.append(" UNION ALL SELECT spawn_rows.block_rowid AS rowid FROM ").append(spawnTable)
+                .append(" spawn_rows INNER JOIN ").append(blockTable)
+                .append(" linked_rows ON linked_rows.rowid = spawn_rows.block_rowid AND linked_rows.data = spawn_rows.rowid AND linked_rows.action = ")
+                .append(String.valueOf(LookupActions.ENTITY_SPAWN))
+                .append(" WHERE linked_rows.time > ?").addInt(checkTime);
+        if (checkEndTime != null) {
+            sb.append(" AND linked_rows.time <= ?").addInt(checkEndTime.intValue());
         }
-
-        query.append(tracked).append(entity).append("current_wid = ?");
-        if (radius > 0) {
-            query.append(" AND ").append(entity).append("x >= ? AND ").append(entity).append("x < ? AND ").append(entity).append("z >= ? AND ").append(entity).append("z < ?");
-        }
-        else {
-            query.append(" AND ").append(entity).append("x >= ? AND ").append(entity).append("x < ? AND ").append(entity).append("y >= ? AND ").append(entity).append("y < ? AND ").append(entity).append("z >= ? AND ").append(entity).append("z < ?");
-        }
-        query.append(ending);
+        sb.append(" AND (spawn_rows.time <= 0 OR (linked_rows.time >= spawn_rows.time - 60 AND linked_rows.time <= spawn_rows.time + 60))");
+        appendCurrentSpawnSpatial(sb, "spawn_rows.");
+        sb.append(") entity_locations)");
     }
 
-    void appendRollbackWhere(StringBuilder query, String alias, boolean inventory) {
+    /**
+     * Appends the tracked-entity current-location arm WHERE clause for {@code EntityAPI} {@code UNION ALL} queries.
+     * Matches moved {@code ENTITY_SPAWN} rows whose current location is in bounds while excluding rows already
+     * matched by the original-location arm.
+     */
+    void appendEntityCurrentSpawnWhere(LookupRaw.SqlBuilder sb, String blockAlias, String spawnAlias, DatabaseType type) {
+        appendTimeAndUserWhere(sb, blockAlias, type);
+        String blk = qualifier(blockAlias);
+        String sp = qualifier(spawnAlias);
+        sb.append(" AND (").append(sp).append("time <= 0 OR (").append(blk).append("time >= ").append(sp)
+                .append("time - 60 AND ").append(blk).append("time <= ").append(sp).append("time + 60))");
+        if (worldId != null) {
+            appendCurrentSpawnSpatial(sb, sp);
+            if (location == null) {
+                sb.append(" AND ").append(sp).append("wid <> ?").addInt(worldId.intValue());
+            }
+            appendNegatedOriginalSpatial(sb, blk);
+        }
+    }
+
+    /**
+     * Appends rollback state filter predicate.
+     * On PostgreSQL/TimescaleDB with Plan B {@code hp_rollback_state}, emits {@code EXISTS}/{@code NOT EXISTS}
+     * with {@code rs.event_time = time} (works uniformly for {@code block}, {@code container}, {@code item},
+     * {@code entity_container}, {@code sign}, and {@code entity_interaction} without requiring {@code *_read} views).
+     */
+    void appendRollbackWhere(LookupRaw.SqlBuilder sb, String baseTable, String alias, boolean inventory, TablePrefix prefix, DatabaseType type) {
         if (rollbackState == null || rollbackState == RollbackState.ANY) {
             return;
         }
-        String qualifier = alias == null || alias.isEmpty() ? "" : alias + ".";
+        String qualifier = qualifier(alias);
+        if (LookupRaw.useRollbackStateTable(type)) {
+            short tableId = LookupRaw.rollbackStateTableId(baseTable);
+            if (tableId < 0) {
+                sb.append(" AND 1 = 0");
+                return;
+            }
+            String rolledValues = inventory ? "(2,3)" : "(1,3)";
+            boolean wantRolledBack = rollbackState == RollbackState.ROLLED_BACK;
+            sb.append(wantRolledBack ? " AND EXISTS (" : " AND NOT EXISTS (")
+                    .append("SELECT 1 FROM ").append(prefix.table("rollback_state"))
+                    .append(" rs WHERE rs.table_id = ? AND rs.event_rowid = ").append(qualifier).append("rowid")
+                    .append(" AND rs.event_time = ").append(qualifier).append("time")
+                    .append(" AND rs.rolled_back IN ").append(rolledValues).append(')')
+                    .addShort(tableId);
+            return;
+        }
         String values;
         if (inventory) {
             values = rollbackState == RollbackState.ROLLED_BACK ? "(2,3)" : "(0,1)";
@@ -283,63 +504,124 @@ final class LookupFilter {
         else {
             values = rollbackState == RollbackState.ROLLED_BACK ? "(1,3)" : "(0,2)";
         }
-        query.append(" AND ").append(qualifier).append("rolled_back IN ").append(values);
+        sb.append(" AND ").append(qualifier).append("rolled_back IN ").append(values);
     }
 
-    static void appendActionWhere(StringBuilder query, String alias, int[] actions) {
-        if (actions.length > 0) {
-            StringJoiner ids = new StringJoiner(",");
-            for (int action : actions) {
-                ids.add(String.valueOf(action));
-            }
-            query.append(" AND ").append(alias.isEmpty() ? "" : alias + ".").append("action IN (").append(ids).append(")");
+    static void appendActionWhere(LookupRaw.SqlBuilder sb, String alias, int[] actions, DatabaseType type) {
+        if (actions != null && actions.length > 0) {
+            sb.append(" AND ");
+            sb.appendIntList(qualifier(alias) + "action", actions, false, type);
         }
     }
 
-    void appendMaterialWhere(StringBuilder query) {
-        appendMaterialWhere(query, "");
+    void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias) {
+        appendMaterialWhere(sb, alias, false);
     }
 
-    void appendMaterialWhere(StringBuilder query, String alias) {
-        appendMaterialWhere(query, alias, false);
-    }
-
-    void appendMaterialWhere(StringBuilder query, String alias, boolean inventoryBlock) {
-        String qualifier = alias.isEmpty() ? "" : alias + ".";
+    void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, boolean inventoryBlock) {
+        String qualifier = qualifier(alias);
         if (!includeMaterials.isEmpty()) {
-            appendIdWhere(query, qualifier + "type", materialIds(includeMaterials, inventoryBlock), true);
+            appendIdWhere(sb, qualifier + "type", materialIds(includeMaterials, inventoryBlock), true);
         }
         if (!excludeMaterials.isEmpty()) {
             String ids = materialIds(excludeMaterials, inventoryBlock);
             if (!ids.isEmpty()) {
-                appendIdWhere(query, qualifier + "type", ids, false);
+                appendIdWhere(sb, qualifier + "type", ids, false);
             }
             else {
-                query.append(" AND ").append(qualifier).append("type IS NOT NULL");
+                sb.append(" AND ").append(qualifier).append("type IS NOT NULL");
             }
         }
     }
 
-    void appendBlockMaterialWhere(StringBuilder query) {
+    void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb) {
         String entityActions = LookupActions.ENTITY_KILL + "," + LookupActions.ENTITY_SPAWN;
         if (!includeMaterials.isEmpty()) {
             String predicate = blockMaterialPredicate(includeMaterials);
             if (predicate == null) {
-                query.append(" AND 1 = 0");
+                sb.append(" AND 1 = 0");
             }
             else {
-                query.append(" AND action NOT IN (").append(entityActions).append(") AND ").append(predicate);
+                sb.append(" AND action NOT IN (").append(entityActions).append(") AND ").append(predicate);
             }
         }
         if (!excludeMaterials.isEmpty()) {
             String predicate = blockMaterialPredicate(excludeMaterials);
             if (predicate != null) {
-                query.append(" AND (action IN (").append(entityActions).append(") OR NOT ").append(predicate).append(")");
+                sb.append(" AND (action IN (").append(entityActions).append(") OR NOT ").append(predicate).append(")");
             }
             else {
-                query.append(" AND (action IN (").append(entityActions).append(") OR type IS NOT NULL)");
+                sb.append(" AND (action IN (").append(entityActions).append(") OR type IS NOT NULL)");
             }
         }
+    }
+
+    void appendLimit(LookupRaw.SqlBuilder sb) {
+        int safeLimit = effectiveLimitCount();
+        if (hasExplicitLimit()) {
+            sb.append(" LIMIT ? OFFSET ?").addInt(safeLimit).addInt(effectiveLimitOffset());
+        }
+        else {
+            sb.append(" LIMIT ?").addInt(safeLimit);
+        }
+    }
+
+    static String descendingOrderForAlias(String alias, DatabaseType type) {
+        String base = InspectorLookup.descendingEventOrder(type);
+        if (alias == null || alias.isEmpty()) {
+            return base;
+        }
+        String q = alias + ".";
+        return base.replace("time", q + "time").replace("rowid", q + "rowid");
+    }
+
+    /**
+     * Wraps a limited PostgreSQL/TimescaleDB API query with deferred {@code LEFT JOIN hp_item_meta_map}
+     * and/or {@code LEFT JOIN hp_rollback_state} so dictionary/override joins execute ONLY on the final
+     * returned rows outside {@code LIMIT}.
+     */
+    static LookupRaw.BoundSql wrapDeferredPgJoins(LookupRaw.BoundSql innerLimitedQuery, short rollbackTableId,
+            boolean resolveMeta, String metaAlias, String rawMetaColumn, String outerOrderBy,
+            TablePrefix prefix, DatabaseType type) {
+        if (type == null || !type.isPostgreSQL()) {
+            return innerLimitedQuery;
+        }
+        boolean joinRollback = LookupRaw.useRollbackStateTable(type)
+                && (rollbackTableId >= 0 || rollbackTableId == MULTI_TABLE_RS_ID);
+        if (!resolveMeta && !joinRollback) {
+            return innerLimitedQuery;
+        }
+
+        LookupRaw.SqlBuilder wrapped = new LookupRaw.SqlBuilder();
+        wrapped.append("SELECT q.*");
+        if (resolveMeta) {
+            wrapped.append(", COALESCE(m.data, q.").append(rawMetaColumn).append(") AS ").append(metaAlias);
+        }
+        if (joinRollback) {
+            wrapped.append(", COALESCE(rs.rolled_back, 0) AS effective_rolled_back");
+        }
+        wrapped.append(" FROM (").append(innerLimitedQuery).append(") AS q");
+        if (resolveMeta) {
+            wrapped.append(" LEFT JOIN ").append(prefix.table("item_meta_map"))
+                    .append(" m ON m.id = q.meta_id");
+        }
+        if (joinRollback) {
+            wrapped.append(" LEFT JOIN ").append(prefix.table("rollback_state")).append(" rs ON ");
+            if (rollbackTableId >= 0) {
+                wrapped.append("rs.table_id = ? AND rs.event_rowid = q.id").addShort(rollbackTableId);
+            }
+            else {
+                wrapped.append("rs.table_id = q.rs_table_id AND rs.event_rowid = q.id");
+            }
+        }
+        if (outerOrderBy != null && !outerOrderBy.isEmpty()) {
+            wrapped.append(" ORDER BY ").append(outerOrderBy);
+        }
+        return wrapped.build();
+    }
+
+    static int readRolledBack(ResultSet results, DatabaseType type) throws SQLException {
+        return LookupRaw.useRollbackStateTable(type) ? results.getInt("effective_rolled_back") : results.getInt("rolled_back");
     }
 
     private String blockMaterialPredicate(List<Material> materials) {
@@ -377,172 +659,6 @@ final class LookupFilter {
         return ids.isEmpty() ? null : "(type IN (" + ids + ") AND (" + predicates + "))";
     }
 
-    String table(Connection connection, String table, String alias) {
-        return TablePrefix.current().readTable(table, ConfigHandler.databaseType) + alias(alias);
-    }
-
-    String entityContainerTable(Connection connection, String alias) throws Exception {
-        return trackedEntityTable(connection, "entity_container", alias);
-    }
-
-    String entityTable(Connection connection, String alias) throws Exception {
-        return trackedEntityTable(connection, "block", alias);
-    }
-
-    private String trackedEntityTable(Connection connection, String table, String alias) throws Exception {
-        return TablePrefix.current().readTable(table, ConfigHandler.databaseType) + alias(alias);
-    }
-
-    private List<Long> loadCurrentEntityRowIds(Connection connection, String column) throws Exception {
-        List<Long> rowIds = new ArrayList<>();
-        StringBuilder query = new StringBuilder("SELECT ").append(column).append(" FROM ").append(ConfigHandler.prefix).append("entity_spawn WHERE current_wid=?");
-        if (radius > 0) {
-            query.append(" AND x>=? AND x<? AND z>=? AND z<?");
-        }
-        else {
-            query.append(" AND x>=? AND x<? AND y>=? AND y<? AND z>=? AND z<?");
-        }
-        try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
-            int parameterIndex = 1;
-            int x = location.getBlockX();
-            int y = location.getBlockY();
-            int z = location.getBlockZ();
-            statement.setInt(parameterIndex++, worldId);
-            if (radius > 0) {
-                int minimumX = clampToInt((long) x - radius);
-                int maximumX = clampToInt((long) x + radius);
-                int minimumZ = clampToInt((long) z - radius);
-                int maximumZ = clampToInt((long) z + radius);
-                statement.setInt(parameterIndex++, minimumX);
-                statement.setLong(parameterIndex++, (long) maximumX + 1L);
-                statement.setInt(parameterIndex++, minimumZ);
-                statement.setLong(parameterIndex, (long) maximumZ + 1L);
-            }
-            else {
-                statement.setInt(parameterIndex++, x);
-                statement.setLong(parameterIndex++, (long) x + 1L);
-                statement.setInt(parameterIndex++, y);
-                statement.setLong(parameterIndex++, (long) y + 1L);
-                statement.setInt(parameterIndex++, z);
-                statement.setLong(parameterIndex, (long) z + 1L);
-            }
-            try (ResultSet resultSet = statement.executeQuery()) {
-                while (resultSet.next() && rowIds.size() <= 4_096) {
-                    long rowId = resultSet.getLong(1);
-                    if (!resultSet.wasNull()) {
-                        rowIds.add(rowId);
-                    }
-                }
-            }
-        }
-        return rowIds;
-    }
-
-    void appendLimit(StringBuilder query) {
-        if (limitOffset >= 0 && limitCount >= 0) {
-            int safeLimit = Math.min(limitCount, QueryGuard.DEFAULT_API_MAX_ROWS);
-            query.append(" LIMIT ").append(safeLimit).append(" OFFSET ").append(limitOffset);
-        }
-        else {
-            // L1: Always enforce a default API row ceiling to prevent unbounded OOM pulls.
-            query.append(" LIMIT ").append(QueryGuard.DEFAULT_API_MAX_ROWS);
-        }
-    }
-
-    int bind(PreparedStatement statement) throws Exception {
-        return bind(statement, 1);
-    }
-
-    int bind(PreparedStatement statement, int parameterIndex) throws Exception {
-        statement.setInt(parameterIndex++, checkTime);
-        if (checkEndTime != null) {
-            statement.setInt(parameterIndex++, checkEndTime);
-        }
-
-        if (userId != null) {
-            statement.setInt(parameterIndex++, userId);
-        }
-
-        if (worldId != null) {
-            statement.setInt(parameterIndex++, worldId);
-        }
-
-        if (location != null) {
-            int x = location.getBlockX();
-            int y = location.getBlockY();
-            int z = location.getBlockZ();
-            if (radius > 0) {
-                statement.setInt(parameterIndex++, clampToInt((long) x - radius));
-                statement.setInt(parameterIndex++, clampToInt((long) x + radius));
-                statement.setInt(parameterIndex++, clampToInt((long) z - radius));
-                statement.setInt(parameterIndex++, clampToInt((long) z + radius));
-            }
-            else {
-                statement.setInt(parameterIndex++, x);
-                statement.setInt(parameterIndex++, y);
-                statement.setInt(parameterIndex++, z);
-            }
-        }
-
-        return parameterIndex;
-    }
-
-    int bindEntityContainer(PreparedStatement statement, int parameterIndex) throws Exception {
-        return bindTrackedEntity(statement, parameterIndex);
-    }
-
-    int bindTrackedEntity(PreparedStatement statement, int parameterIndex) throws Exception {
-        statement.setInt(parameterIndex++, checkTime);
-        if (checkEndTime != null) {
-            statement.setInt(parameterIndex++, checkEndTime);
-        }
-        if (userId != null) {
-            statement.setInt(parameterIndex++, userId);
-        }
-        if (worldId == null) {
-            return parameterIndex;
-        }
-
-        if (location == null) {
-            statement.setInt(parameterIndex++, worldId);
-            statement.setInt(parameterIndex++, worldId);
-            return parameterIndex;
-        }
-
-        int x = location.getBlockX();
-        int y = location.getBlockY();
-        int z = location.getBlockZ();
-        statement.setInt(parameterIndex++, worldId);
-        if (radius > 0) {
-            int minimumX = clampToInt((long) x - radius);
-            int maximumX = clampToInt((long) x + radius);
-            int minimumZ = clampToInt((long) z - radius);
-            int maximumZ = clampToInt((long) z + radius);
-            statement.setInt(parameterIndex++, minimumX);
-            statement.setInt(parameterIndex++, maximumX);
-            statement.setInt(parameterIndex++, minimumZ);
-            statement.setInt(parameterIndex++, maximumZ);
-            statement.setInt(parameterIndex++, worldId);
-            statement.setInt(parameterIndex++, minimumX);
-            statement.setLong(parameterIndex++, (long) maximumX + 1L);
-            statement.setInt(parameterIndex++, minimumZ);
-            statement.setLong(parameterIndex++, (long) maximumZ + 1L);
-        }
-        else {
-            statement.setInt(parameterIndex++, x);
-            statement.setInt(parameterIndex++, y);
-            statement.setInt(parameterIndex++, z);
-            statement.setInt(parameterIndex++, worldId);
-            statement.setInt(parameterIndex++, x);
-            statement.setLong(parameterIndex++, (long) x + 1L);
-            statement.setInt(parameterIndex++, y);
-            statement.setLong(parameterIndex++, (long) y + 1L);
-            statement.setInt(parameterIndex++, z);
-            statement.setLong(parameterIndex++, (long) z + 1L);
-        }
-        return parameterIndex;
-    }
-
     static String userIds(Connection connection, List<String> users) throws Exception {
         StringJoiner result = new StringJoiner(",");
         for (String user : users) {
@@ -558,32 +674,29 @@ final class LookupFilter {
         return result.toString();
     }
 
-    static void appendUserWhere(StringBuilder query, String alias, String includeUserIds, String excludeUserIds) {
-        appendUserWhere(query, alias, includeUserIds, excludeUserIds, false);
-    }
-
-    static void appendUserWhere(StringBuilder query, String alias, String includeUserIds, String excludeUserIds, boolean hasExcludeUsers) {
-        String column = (alias.isEmpty() ? "" : alias + ".") + ConfigHandler.databaseType.getUserColumn();
+    private static void appendUserWhere(LookupRaw.SqlBuilder sb, String alias, String includeUserIds,
+            String excludeUserIds, boolean hasExcludeUsers, DatabaseType type) {
+        String column = qualifier(alias) + type.getUserColumn();
         if (includeUserIds != null) {
-            appendIdWhere(query, column, includeUserIds, true);
+            appendIdWhere(sb, column, includeUserIds, true);
         }
         if (excludeUserIds == null) {
-            query.append(" AND 1 = 0");
+            sb.append(" AND 1 = 0");
         }
         else if (!excludeUserIds.isEmpty()) {
-            appendIdWhere(query, column, excludeUserIds, false);
+            appendIdWhere(sb, column, excludeUserIds, false);
         }
         else if (hasExcludeUsers) {
-            query.append(" AND ").append(column).append(" IS NOT NULL");
+            sb.append(" AND ").append(column).append(" IS NOT NULL");
         }
     }
 
-    private static void appendIdWhere(StringBuilder query, String column, String ids, boolean include) {
+    private static void appendIdWhere(LookupRaw.SqlBuilder sb, String column, String ids, boolean include) {
         if (!ids.isEmpty()) {
-            query.append(" AND ").append(column).append(include ? " IN (" : " NOT IN (").append(ids).append(")");
+            sb.append(" AND ").append(column).append(include ? " IN (" : " NOT IN (").append(ids).append(")");
         }
         else if (include) {
-            query.append(" AND 1 = 0");
+            sb.append(" AND 1 = 0");
         }
     }
 
@@ -596,6 +709,10 @@ final class LookupFilter {
             }
         }
         return result.toString();
+    }
+
+    private static String qualifier(String alias) {
+        return alias == null || alias.isEmpty() ? "" : alias + ".";
     }
 
     private static String alias(String alias) {

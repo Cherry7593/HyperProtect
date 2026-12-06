@@ -29,6 +29,7 @@ import net.coreprotect.listener.block.BlockUtil;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.listener.player.inspector.BlockInspector;
 import net.coreprotect.listener.player.inspector.ContainerInspector;
+import net.coreprotect.listener.player.inspector.InteractionInspector;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
@@ -56,6 +57,7 @@ public final class CraftEngineListener implements Listener {
     private final CraftEngineHook hook;
     private final BlockInspector blockInspector = new BlockInspector();
     private final ContainerInspector containerInspector = new ContainerInspector();
+    private final InteractionInspector interactionInspector = new InteractionInspector();
 
     public CraftEngineListener(CraftEngineHook hook) {
         this.hook = hook;
@@ -92,10 +94,17 @@ public final class CraftEngineListener implements Listener {
         CraftEngineBridge.markRecentInspect(player.getUniqueId());
 
         Block block = event.bukkitBlock();
-        if (event.action() == CustomBlockInteractEvent.Action.RIGHT_CLICK
-                && Config.getConfig(block.getWorld()).CONTAINER_TRANSACTIONS
-                && hook.getBlockStorageInventory(block) != null) {
-            containerInspector.performContainerLookup(player, block.getLocation());
+        if (event.action() == CustomBlockInteractEvent.Action.RIGHT_CLICK) {
+            Config config = Config.getConfig(block.getWorld());
+            if (config.CONTAINER_TRANSACTIONS && hook.getBlockStorageInventory(block) != null) {
+                containerInspector.performContainerLookup(player, block.getLocation());
+            }
+            else if (config.PLAYER_INTERACTIONS) {
+                interactionInspector.performInteractionLookup(player, block);
+            }
+            else {
+                blockInspector.performBlockLookup(player, block.getState());
+            }
         }
         else {
             blockInspector.performBlockLookup(player, block.getState());
@@ -134,8 +143,12 @@ public final class CraftEngineListener implements Listener {
         }
         boolean hasContainer = hook.getFurnitureStorageInventory(furniture) != null
                 || hook.findDisplayController(furniture) != null;
-        if (hasContainer && Config.getConfig(loc.getWorld()).CONTAINER_TRANSACTIONS) {
+        Config config = Config.getConfig(loc.getWorld());
+        if (hasContainer && config.CONTAINER_TRANSACTIONS) {
             containerInspector.performContainerLookup(player, loc.getBlock().getLocation());
+        }
+        else if (config.PLAYER_INTERACTIONS) {
+            interactionInspector.performInteractionLookup(player, loc.getBlock());
         }
         else {
             blockInspector.performBlockLookup(player, loc.getBlock().getState());

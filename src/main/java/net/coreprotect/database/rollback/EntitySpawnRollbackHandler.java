@@ -621,10 +621,10 @@ public final class EntitySpawnRollbackHandler {
                         completion.complete(false);
                         return;
                     }
-                    transition = EntitySpawnData.rollback(work.blockRowId, work.record.getRowId(), finalLocation, serializedState);
+                    transition = EntitySpawnData.rollback(work.blockRowId, work.blockRowTime, work.record.getRowId(), finalLocation, serializedState);
                 }
                 else {
-                    transition = EntitySpawnData.killRestore(work.blockRowId, work.record.getRowId(), work.killRowId, finalLocation);
+                    transition = EntitySpawnData.killRestore(work.blockRowId, work.blockRowTime, work.record.getRowId(), work.killRowId, finalLocation);
                 }
 
                 EntityInteractionListener.flushPendingInteractions(entity);
@@ -792,7 +792,7 @@ public final class EntitySpawnRollbackHandler {
                     return completion;
                 }
 
-                EntitySpawnData transition = EntitySpawnData.compositeRollback(work.blockRowId, work.killBlockRowId, work.record.getRowId(), work.killRowId, location, serializedState);
+                EntitySpawnData transition = EntitySpawnData.compositeRollback(work.blockRowId, work.blockRowTime, work.killBlockRowId, work.killBlockRowTime, work.record.getRowId(), work.killRowId, location, serializedState);
                 if (entity.isValid()) {
                     EntitySpawnTracking.removeWithoutRemovalLog(entity);
                 }
@@ -803,10 +803,10 @@ public final class EntitySpawnRollbackHandler {
 
             EntitySpawnData transition;
             if (work.operation == WorkOperation.SPAWN_RESTORE) {
-                transition = EntitySpawnData.restore(work.blockRowId, work.record.getRowId(), entity.getUniqueId(), location);
+                transition = EntitySpawnData.restore(work.blockRowId, work.blockRowTime, work.record.getRowId(), entity.getUniqueId(), location);
             }
             else {
-                transition = EntitySpawnData.killRollback(work.blockRowId, work.record.getRowId(), work.killRowId, entity.getUniqueId(), location);
+                transition = EntitySpawnData.killRollback(work.blockRowId, work.blockRowTime, work.record.getRowId(), work.killRowId, entity.getUniqueId(), location);
             }
             EntitySpawnTracking.track(entity);
             retained = context.transition(work, transition, 1);
@@ -1839,11 +1839,11 @@ public final class EntitySpawnRollbackHandler {
         }
 
         private static NoWorldTransition compositeRestore(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, List<Object[]> transactions) {
-            return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRestore(spawnBlockRowId, killBlockRowId, record.getRowId(), record.getKillRowId()), spawnBlockRowTime, killBlockRowTime, 2, transactions);
+            return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRestore(spawnBlockRowId, spawnBlockRowTime, killBlockRowId, killBlockRowTime, record.getRowId(), record.getKillRowId()), spawnBlockRowTime, killBlockRowTime, 2, transactions);
         }
 
         private static NoWorldTransition compositeRollback(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, Location location, byte[] state) {
-            return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRollback(spawnBlockRowId, killBlockRowId, record.getRowId(), record.getKillRowId(), location, state), spawnBlockRowTime, killBlockRowTime, 2, Collections.emptyList());
+            return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRollback(spawnBlockRowId, spawnBlockRowTime, killBlockRowId, killBlockRowTime, record.getRowId(), record.getKillRowId(), location, state), spawnBlockRowTime, killBlockRowTime, 2, Collections.emptyList());
         }
     }
 

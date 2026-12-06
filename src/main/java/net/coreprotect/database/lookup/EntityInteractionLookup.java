@@ -2,6 +2,7 @@ package net.coreprotect.database.lookup;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -66,68 +67,81 @@ public final class EntityInteractionLookup {
             DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
             long currentTime = System.currentTimeMillis() / 1000L;
 
-            LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
-            where.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId.intValue());
-
             EntitySpawnRecord record = EntitySpawnStatement.loadLocationRecords(statement.getConnection(), Collections.singleton(entitySpawnRowId)).get(entitySpawnRowId);
+            Long minTime = (record != null && record.getSpawnTime() > 0L)
+                    ? Long.valueOf(Math.max(0L, record.getSpawnTime() - 60L))
+                    : null;
             DisplayLocation displayLocation = resolveDisplayLocation(record, liveLocation);
             boolean found = false;
             String columns = "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,type,action,rolled_back";
-            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("entity_interaction", "", where.build(), columns,
-                    type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC", true, safePage, safeLimit);
+            String order = type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC";
 
-            int rowsRead = 0;
+            long existingMinTime = minTime != null ? minTime.longValue() : 0L;
+            InspectorLookup.PreparedPage pageQuery;
+            List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = ps.executeQuery()) {
-                while (results.next()) {
-                    if (rowsRead >= safeLimit) {
-                        hasMore = true;
-                        break;
-                    }
-                    rowsRead++;
-                    int userId = results.getInt("user");
-                    String resultUser = UserStatement.getName(statement.getConnection(), userId);
 
-                    int originWorldId = results.getInt("wid");
-                    int originX = results.getInt("x");
-                    int originY = results.getInt("y");
-                    int originZ = results.getInt("z");
-                    int displayWorldId = displayLocation == null ? originWorldId : displayLocation.worldId;
-                    int displayX = displayLocation == null ? originX : displayLocation.x;
-                    int displayY = displayLocation == null ? originY : displayLocation.y;
-                    int displayZ = displayLocation == null ? originZ : displayLocation.z;
-                    if (!found) {
-                        TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
-                        result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(resolvedCommand, displayWorldId, displayX, displayY, displayZ, false, false));
-                    }
-                    found = true;
-
-                    int actionId = results.getInt("action");
-                    int typeId = results.getInt("type");
-                    int rolledBack = InspectorLookup.readRolledBack(results, pageQuery);
-                    long resultTime = results.getLong("time");
-                    String rollbackFormat = rolledBack == 1 || rolledBack == 3 ? Color.STRIKETHROUGH : "";
-                    String target = entityName(typeId);
-                    String tooltipType = entityTooltipType(typeId);
-                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, null, rollbackFormat.length() > 0);
-                    String coordinateInfo = displayWorldId == originWorldId && displayX == originX && displayY == originY && displayZ == originZ ? "" : ChatUtils.getCoordinateTooltip(originWorldId, originX, originY, originZ, Phrase.build(Phrase.LOOKUP_ENTITY_INTERACTION_ORIGIN), true);
-                    String selector = actionSelector(actionId);
-                    String timeAgo = ChatUtils.getTimeSince(resultTime, currentTime, true);
-                    String actorDisplay = LocalizedNames.formatActorComponent(resultUser, resolvedCommand);
-                    String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
-                    String targetComponent = LocalizedNames.formatEntityComponent(targetIdentifier, tooltip);
-                    result.add(timeAgo + " " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_ENTITY_INTERACTION, Color.DARK_AQUA + rollbackFormat + actorDisplay + Color.WHITE + rollbackFormat, Color.DARK_AQUA + rollbackFormat + targetComponent + Color.WHITE + coordinateInfo, selector));
-                    PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_ENTITY_INTERACTION, selector, resultUser, target, -1, displayX, displayY, displayZ, displayWorldId, rollbackFormat, false, false);
+            if (InspectorLookup.shouldProbeRecentWindow(type, safePage, existingMinTime, currentTime)) {
+                long probeTime = InspectorLookup.recentProbeStart(currentTime);
+                InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
+                        buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),
+                        columns, order, true, safePage, safeLimit);
+                FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
+                if (probeResult.hasMore) {
+                    pageQuery = probePage;
+                    fetchedRows = probeResult.rows;
+                    hasMore = true;
                 }
+                else {
+                    pageQuery = InspectorLookup.preparePage("entity_interaction", "",
+                            buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
+                            columns, order, true, safePage, safeLimit);
+                }
+            }
+            else {
+                pageQuery = InspectorLookup.preparePage("entity_interaction", "",
+                        buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
+                        columns, order, true, safePage, safeLimit);
+            }
+
+            if (fetchedRows == null) {
+                FetchResult fullResult = fetchInteractionRows(statement, pageQuery, safeLimit);
+                fetchedRows = fullResult.rows;
+                hasMore = fullResult.hasMore;
+            }
+
+            int rowsRead = fetchedRows.size();
+            for (InteractionRow row : fetchedRows) {
+                String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
+                int displayWorldId = displayLocation == null ? row.originWorldId : displayLocation.worldId;
+                int displayX = displayLocation == null ? row.originX : displayLocation.x;
+                int displayY = displayLocation == null ? row.originY : displayLocation.y;
+                int displayZ = displayLocation == null ? row.originZ : displayLocation.z;
+                if (!found) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
+                    result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(resolvedCommand, displayWorldId, displayX, displayY, displayZ, false, false));
+                }
+                found = true;
+
+                String rollbackFormat = row.rolledBack == 1 || row.rolledBack == 3 ? Color.STRIKETHROUGH : "";
+                String target = entityName(row.typeId);
+                String tooltipType = entityTooltipType(row.typeId);
+                String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, null, rollbackFormat.length() > 0);
+                String coordinateInfo = displayWorldId == row.originWorldId && displayX == row.originX && displayY == row.originY && displayZ == row.originZ ? "" : ChatUtils.getCoordinateTooltip(row.originWorldId, row.originX, row.originY, row.originZ, Phrase.build(Phrase.LOOKUP_ENTITY_INTERACTION_ORIGIN), true);
+                String selector = actionSelector(row.actionId);
+                String timeAgo = ChatUtils.getTimeSince(row.time, currentTime, true);
+                String actorDisplay = LocalizedNames.formatActorComponent(resultUser, resolvedCommand);
+                String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
+                String targetComponent = LocalizedNames.formatEntityComponent(targetIdentifier, tooltip);
+                result.add(timeAgo + " " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_ENTITY_INTERACTION, Color.DARK_AQUA + rollbackFormat + actorDisplay + Color.WHITE + rollbackFormat, Color.DARK_AQUA + rollbackFormat + targetComponent + Color.WHITE + coordinateInfo, selector));
+                PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_ENTITY_INTERACTION, selector, resultUser, target, -1, displayX, displayY, displayZ, displayWorldId, rollbackFormat, false, false);
             }
 
             long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             if (found && count > safeLimit) {
                 int totalPages = InspectorLookup.totalPages(count, safeLimit);
                 result.add(Color.WHITE + "-----");
-                result.add(ChatUtils.getPageNavigation(resolvedCommand, safePage, totalPages));
+                result.add(ChatUtils.getPageNavigation(resolvedCommand, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
             }
             else if (!found) {
                 result.add(pageQuery.end > count && count > 0 ? Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.SECOND) : noData());
@@ -156,6 +170,41 @@ public final class EntityInteractionLookup {
             Database.reportDatabaseFailure(e);
         }
         return result;
+    }
+
+    public static LookupRaw.BoundSql buildEntityInteractionWhere(int entitySpawnRowId, Long minTime) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId);
+        if (minTime != null && minTime.longValue() > 0L) {
+            where.append(" AND time >= ?").addLong(minTime.longValue());
+        }
+        return where.build();
+    }
+
+    private static FetchResult fetchInteractionRows(Statement statement, InspectorLookup.PreparedPage pageQuery, int safeLimit) throws SQLException {
+        List<InteractionRow> rows = new ArrayList<>(safeLimit);
+        boolean hasMore = false;
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = ps.executeQuery()) {
+            while (results.next()) {
+                if (rows.size() >= safeLimit) {
+                    hasMore = true;
+                    break;
+                }
+                rows.add(new InteractionRow(
+                        results.getInt("user"),
+                        results.getInt("wid"),
+                        results.getInt("x"),
+                        results.getInt("y"),
+                        results.getInt("z"),
+                        results.getInt("action"),
+                        results.getInt("type"),
+                        InspectorLookup.readRolledBack(results, pageQuery),
+                        results.getLong("time")));
+            }
+        }
+        return new FetchResult(rows, hasMore);
     }
 
     public static String actionSelector(int actionId) {
@@ -235,6 +284,41 @@ public final class EntityInteractionLookup {
             }
             ConfigHandler.lookupCommand.remove(name);
         });
+    }
+
+    private static final class InteractionRow {
+        private final int userId;
+        private final int originWorldId;
+        private final int originX;
+        private final int originY;
+        private final int originZ;
+        private final int actionId;
+        private final int typeId;
+        private final int rolledBack;
+        private final long time;
+
+        private InteractionRow(int userId, int originWorldId, int originX, int originY, int originZ,
+                int actionId, int typeId, int rolledBack, long time) {
+            this.userId = userId;
+            this.originWorldId = originWorldId;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
+            this.actionId = actionId;
+            this.typeId = typeId;
+            this.rolledBack = rolledBack;
+            this.time = time;
+        }
+    }
+
+    private static final class FetchResult {
+        private final List<InteractionRow> rows;
+        private final boolean hasMore;
+
+        private FetchResult(List<InteractionRow> rows, boolean hasMore) {
+            this.rows = rows;
+            this.hasMore = hasMore;
+        }
     }
 
     private static final class DisplayLocation {

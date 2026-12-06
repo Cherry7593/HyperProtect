@@ -3,16 +3,21 @@ package net.coreprotect.api;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.StringJoiner;
+import java.util.Set;
 
 import net.coreprotect.api.result.InventoryResult;
-import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.LookupRaw;
+import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.item.InventorySources;
-import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.DatabaseUtils;
+import net.coreprotect.utility.WorldUtils;
 
 /**
  * Provides API methods for normalized player inventory transaction lookups. Tracked entity-container rows match their original or persisted
@@ -26,86 +31,201 @@ public class InventoryAPI {
 
     public static List<InventoryResult> performLookup(LookupOptions options) {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
-            StringBuilder whereBuilder = new StringBuilder();
-                filter.appendWhere(whereBuilder);
-                filter.appendRollbackWhere(whereBuilder, "", true);
-                StringBuilder blockWhereBuilder = new StringBuilder(whereBuilder);
-                filter.appendMaterialWhere(blockWhereBuilder, "", true);
-                filter.appendMaterialWhere(whereBuilder);
-                String where = whereBuilder.toString();
-                StringBuilder entityWhereBuilder = new StringBuilder();
-                filter.appendEntityContainerWhere(entityWhereBuilder, "entity_rows", "spawn_rows");
-                filter.appendRollbackWhere(entityWhereBuilder, "entity_rows", true);
-                filter.appendMaterialWhere(entityWhereBuilder, "entity_rows");
-                String query = buildQuery(
-                        blockWhereBuilder.toString(),
-                        where,
-                        entityWhereBuilder.toString(),
-                        selected.getInventoryActions(),
-                        selected.hasLimit(),
-                        filter.table(connection, "block", ""),
-                        filter.table(connection, "container", ""),
-                        filter.entityContainerTable(connection, "entity_rows"),
-                        filter.table(connection, "item", "")
-                );
+            DatabaseType type = LookupFilter.activeType();
+            TablePrefix prefix = TablePrefix.current();
+            LookupRaw.BoundSql bound = buildInventoryLookupQuery(filter, selected, prefix, type);
 
-                try (PreparedStatement statement = connection.prepareStatement(query)) {
-                    int parameterIndex = filter.bind(statement);
-                    parameterIndex = filter.bind(statement, parameterIndex);
-                    parameterIndex = filter.bindEntityContainer(statement, parameterIndex);
-                    parameterIndex = filter.bind(statement, parameterIndex);
-                    if (selected.hasLimit()) {
-                        statement.setInt(parameterIndex++, selected.getLimitCount());
-                        statement.setInt(parameterIndex, selected.getLimitOffset());
-                    }
-
-                    try (ResultSet results = statement.executeQuery()) {
-                        while (results.next()) {
-                            result.add(parseInventoryResult(connection, results));
-                        }
-                    }
+            try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
+                    ResultSet results = statement.executeQuery()) {
+                QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
+                while (results.next() && budget.tryConsumeRow(256)) {
+                    result.add(parseInventoryResult(connection, results, type));
                 }
+            }
         });
     }
 
-    private static String buildQuery(String blockWhere, String where, String entityWhere, List<InventoryAction> actions, boolean hasLimit, String blockTable, String containerTable, String entityContainerTable, String itemTable) {
-        StringBuilder query = new StringBuilder("SELECT * FROM (");
-        query.append("SELECT ").append(InventorySources.BLOCK).append(" AS source,rowid AS id,time,").append(ConfigHandler.databaseType.getUserColumn()).append(",wid,x,y,z,type,data,1 AS amount,meta AS metadata,action,rolled_back FROM ")
-                .append(blockTable).append(' ').append(blockWhere).append(" AND action = ").append(LookupActions.BLOCK_PLACE);
-        query.append(" UNION ALL ");
-        query.append("SELECT ").append(InventorySources.CONTAINER).append(" AS source,rowid AS id,time,").append(ConfigHandler.databaseType.getUserColumn()).append(",wid,x,y,z,type,data,amount,metadata,action,rolled_back FROM ")
-                .append(containerTable).append(' ').append(where);
-        query.append(" UNION ALL ");
-        query.append("SELECT ").append(InventorySources.ENTITY_CONTAINER).append(" AS source,entity_rows.rowid AS id,entity_rows.time,entity_rows.").append(ConfigHandler.databaseType.getUserColumn()).append(",spawn_rows.current_wid AS wid,spawn_rows.x,spawn_rows.y,spawn_rows.z,entity_rows.type,entity_rows.data,entity_rows.amount,entity_rows.metadata,entity_rows.action,entity_rows.rolled_back FROM ")
-                .append(entityContainerTable).append(" JOIN ").append(ConfigHandler.prefix).append("entity_spawn spawn_rows ON spawn_rows.rowid=entity_rows.entity_spawn_rowid ").append(entityWhere);
-        query.append(" UNION ALL ");
-        query.append("SELECT ").append(InventorySources.ITEM).append(" AS source,rowid AS id,time,").append(ConfigHandler.databaseType.getUserColumn()).append(",wid,x,y,z,type,0 AS data,amount,data AS metadata,action,rolled_back FROM ")
-                .append(itemTable).append(' ').append(where);
-        query.append(") AS inventory_lookup");
-        appendActionWhere(query, actions);
-        query.append(" ORDER BY time DESC, source DESC, id DESC");
-        if (hasLimit) {
-            query.append(" LIMIT ? OFFSET ?");
-        }
-
-        return query.toString();
+    public static LookupRaw.BoundSql buildInventoryLookupSql(LookupOptions options, Integer userId, Integer worldId,
+            TablePrefix prefix, DatabaseType type) {
+        LookupOptions selected = options == null ? LookupOptions.builder().build() : options;
+        LookupFilter filter = LookupFilter.fromTestOptions(selected, userId, worldId, java.util.Collections.emptyMap());
+        return buildInventoryLookupQuery(filter, selected, prefix, type);
     }
 
-    private static void appendActionWhere(StringBuilder query, List<InventoryAction> actions) {
-        if (!actions.isEmpty()) {
-            StringJoiner predicates = new StringJoiner(" OR ");
+    static LookupRaw.BoundSql buildInventoryLookupQuery(LookupFilter filter, LookupOptions selected,
+            TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        boolean isPg = resolvedType.isPostgreSQL();
+        boolean useRs = LookupRaw.useRollbackStateTable(resolvedType);
+        String userColumn = resolvedType.getUserColumn();
+        long armLimit = filter.armLimit();
+        String plainOrder = LookupFilter.descendingOrderForAlias("", resolvedType);
+        String entityOrder = LookupFilter.descendingOrderForAlias("entity_rows", resolvedType);
+
+        List<InventoryAction> actions = selected.getInventoryActions();
+        boolean allSources = actions.isEmpty();
+        boolean includeBlock = allSources;
+        Set<Integer> containerActions = new LinkedHashSet<>();
+        Set<Integer> itemActions = new LinkedHashSet<>();
+        if (!allSources) {
             for (InventoryAction action : actions) {
-                String sources = String.valueOf(action.sourceId());
-                if (action.sourceId() == InventorySources.CONTAINER) {
-                    sources += "," + InventorySources.ENTITY_CONTAINER;
+                if (action.sourceId() == InventorySources.BLOCK) {
+                    includeBlock = true;
                 }
-                predicates.add("(source IN (" + sources + ") AND action = " + action.id() + ")");
+                else if (action.sourceId() == InventorySources.CONTAINER) {
+                    containerActions.add(Integer.valueOf(action.id()));
+                }
+                else if (action.sourceId() == InventorySources.ITEM) {
+                    itemActions.add(Integer.valueOf(action.id()));
+                }
             }
-            query.append(" WHERE (").append(predicates).append(")");
         }
+        boolean includeContainer = allSources || !containerActions.isEmpty();
+        boolean includeItem = allSources || !itemActions.isEmpty();
+        int[] containerActionArr = toIntArray(containerActions);
+        int[] itemActionArr = toIntArray(itemActions);
+
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT * FROM (");
+        boolean hasArm = false;
+
+        if (includeBlock) {
+            sb.append("(SELECT ").append(String.valueOf(InventorySources.BLOCK))
+                    .append(" AS source,rowid AS id,time,").append(userColumn).append(",wid,x,y,z,type,data,1 AS amount,");
+            if (isPg) {
+                sb.append("meta_id,meta AS raw_metadata,action,")
+                        .append(useRs ? "0 AS rolled_back," : "rolled_back,")
+                        .append(String.valueOf(LookupRaw.ROLLBACK_TABLE_BLOCK)).append(" AS rs_table_id");
+            }
+            else {
+                sb.append("meta AS metadata,action,rolled_back");
+            }
+            sb.append(" FROM ").append(filter.baseTable("block", "", prefix)).append(' ');
+            filter.appendWhere(sb, "block", "", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "", true, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "", true);
+            sb.append(" AND action = ").append(String.valueOf(LookupActions.BLOCK_PLACE));
+            sb.append(" ORDER BY ").append(plainOrder).append(" LIMIT ?)").addLong(armLimit);
+            hasArm = true;
+        }
+
+        if (includeContainer) {
+            if (hasArm) {
+                sb.append(" UNION ALL ");
+            }
+            sb.append("(SELECT ").append(String.valueOf(InventorySources.CONTAINER))
+                    .append(" AS source,rowid AS id,time,").append(userColumn).append(",wid,x,y,z,type,data,amount,");
+            if (isPg) {
+                sb.append("meta_id,metadata AS raw_metadata,action,")
+                        .append(useRs ? "0 AS rolled_back," : "rolled_back,")
+                        .append(String.valueOf(LookupRaw.ROLLBACK_TABLE_CONTAINER)).append(" AS rs_table_id");
+            }
+            else {
+                sb.append("metadata,action,rolled_back");
+            }
+            sb.append(" FROM ").append(filter.baseTable("container", "", prefix)).append(' ');
+            filter.appendWhere(sb, "container", "", resolvedType);
+            filter.appendRollbackWhere(sb, "container", "", true, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "");
+            if (containerActionArr.length > 0) {
+                LookupFilter.appendActionWhere(sb, "", containerActionArr, resolvedType);
+            }
+            sb.append(" ORDER BY ").append(plainOrder).append(" LIMIT ?)").addLong(armLimit);
+            hasArm = true;
+
+            // Entity container Arm A: original location (grid-pruned, no cross-table OR)
+            sb.append(" UNION ALL (SELECT ").append(String.valueOf(InventorySources.ENTITY_CONTAINER))
+                    .append(" AS source,entity_rows.rowid AS id,entity_rows.time,entity_rows.").append(userColumn)
+                    .append(",spawn_rows.current_wid AS wid,spawn_rows.x,spawn_rows.y,spawn_rows.z,entity_rows.type,entity_rows.data,entity_rows.amount,");
+            if (isPg) {
+                sb.append("entity_rows.meta_id,entity_rows.metadata AS raw_metadata,entity_rows.action,")
+                        .append(useRs ? "0 AS rolled_back," : "entity_rows.rolled_back,")
+                        .append(String.valueOf(LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER)).append(" AS rs_table_id");
+            }
+            else {
+                sb.append("entity_rows.metadata,entity_rows.action,entity_rows.rolled_back");
+            }
+            sb.append(" FROM ").append(filter.baseTable("entity_container", "entity_rows", prefix))
+                    .append(" INNER JOIN ").append(prefix.table("entity_spawn"))
+                    .append(" spawn_rows ON spawn_rows.rowid = entity_rows.entity_spawn_rowid ");
+            filter.appendEntityContainerOriginalWhere(sb, "entity_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "entity_container", "entity_rows", true, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "entity_rows");
+            if (containerActionArr.length > 0) {
+                LookupFilter.appendActionWhere(sb, "entity_rows", containerActionArr, resolvedType);
+            }
+            sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
+
+            // Entity container Arm B (when world/location filter is present): moved entities at current location
+            if (filter.hasWorldFilter()) {
+                sb.append(" UNION ALL (SELECT ").append(String.valueOf(InventorySources.ENTITY_CONTAINER))
+                        .append(" AS source,entity_rows.rowid AS id,entity_rows.time,entity_rows.").append(userColumn)
+                        .append(",spawn_rows.current_wid AS wid,spawn_rows.x,spawn_rows.y,spawn_rows.z,entity_rows.type,entity_rows.data,entity_rows.amount,");
+                if (isPg) {
+                    sb.append("entity_rows.meta_id,entity_rows.metadata AS raw_metadata,entity_rows.action,")
+                            .append(useRs ? "0 AS rolled_back," : "entity_rows.rolled_back,")
+                            .append(String.valueOf(LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER)).append(" AS rs_table_id");
+                }
+                else {
+                    sb.append("entity_rows.metadata,entity_rows.action,entity_rows.rolled_back");
+                }
+                sb.append(" FROM ").append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
+                        .append(filter.baseTable("entity_container", "entity_rows", prefix))
+                        .append(" ON entity_rows.entity_spawn_rowid = spawn_rows.rowid ");
+                filter.appendEntityContainerCurrentWhere(sb, "entity_rows", "spawn_rows", resolvedType);
+                filter.appendRollbackWhere(sb, "entity_container", "entity_rows", true, prefix, resolvedType);
+                filter.appendMaterialWhere(sb, "entity_rows");
+                if (containerActionArr.length > 0) {
+                    LookupFilter.appendActionWhere(sb, "entity_rows", containerActionArr, resolvedType);
+                }
+                sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
+            }
+        }
+
+        if (includeItem) {
+            if (hasArm) {
+                sb.append(" UNION ALL ");
+            }
+            sb.append("(SELECT ").append(String.valueOf(InventorySources.ITEM))
+                    .append(" AS source,rowid AS id,time,").append(userColumn).append(",wid,x,y,z,type,0 AS data,amount,");
+            if (isPg) {
+                sb.append("meta_id,data AS raw_metadata,action,")
+                        .append(useRs ? "0 AS rolled_back," : "rolled_back,")
+                        .append(String.valueOf(LookupRaw.ROLLBACK_TABLE_ITEM)).append(" AS rs_table_id");
+            }
+            else {
+                sb.append("data AS metadata,action,rolled_back");
+            }
+            sb.append(" FROM ").append(filter.baseTable("item", "", prefix)).append(' ');
+            filter.appendWhere(sb, "item", "", resolvedType);
+            filter.appendRollbackWhere(sb, "item", "", true, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "");
+            if (itemActionArr.length > 0) {
+                LookupFilter.appendActionWhere(sb, "", itemActionArr, resolvedType);
+            }
+            sb.append(" ORDER BY ").append(plainOrder).append(" LIMIT ?)").addLong(armLimit);
+        }
+
+        sb.append(") AS inventory_lookup ORDER BY time DESC, source DESC, id DESC");
+        filter.appendLimit(sb);
+
+        return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupFilter.MULTI_TABLE_RS_ID, true,
+                "metadata", "raw_metadata", "q.time DESC, q.source DESC, q.id DESC", prefix, resolvedType);
     }
 
-    private static InventoryResult parseInventoryResult(Connection connection, ResultSet results) throws Exception {
+    private static int[] toIntArray(Set<Integer> values) {
+        if (values.isEmpty()) {
+            return new int[0];
+        }
+        int[] result = new int[values.size()];
+        int idx = 0;
+        for (Integer value : values) {
+            result[idx++] = value.intValue();
+        }
+        return result;
+    }
+
+    private static InventoryResult parseInventoryResult(Connection connection, ResultSet results, DatabaseType type) throws Exception {
         int userId = results.getInt("user");
         String username = UserStatement.getName(connection, userId);
 
@@ -118,7 +238,7 @@ public class InventoryAPI {
                 results.getLong("time"), username, WorldUtils.getWorldName(results.getInt("wid")),
                 (int) Math.floor(results.getDouble("x")), (int) Math.floor(results.getDouble("y")), (int) Math.floor(results.getDouble("z")),
                 results.getInt("type"), results.getInt("data"), results.getInt("amount"), DatabaseUtils.getBytes(results, "metadata"),
-                results.getInt("action"), results.getInt("rolled_back"), source
+                results.getInt("action"), LookupFilter.readRolledBack(results, type), source
         );
     }
 }

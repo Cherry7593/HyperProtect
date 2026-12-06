@@ -99,121 +99,149 @@ public class BlockLookup {
             long time = (System.currentTimeMillis() / 1000L);
             long checkTime = offset > 0 ? time - offset : 0L;
 
-            LookupRaw.BoundSql where;
-            String index;
+            LookupRaw.BoundSql where = null;
+            String index = "";
+            int maxFetchRows = -1;
+            long[] entityRowIds = null;
             if (entitySpawnRowId == null) {
-                where = buildBlockWhere(worldId, x, y, z, checkTime, placedEntityTypeIds(), type);
                 index = WorldUtils.getWidIndex("block");
             }
             else {
-                long[] rowIds = entityBlockRowIds(statement, entitySpawnRowId, checkTime, type);
-                where = buildEntityBlockWhere(rowIds, checkTime, type);
-                index = "";
+                EntityBlockTarget target = entityBlockTarget(statement, entitySpawnRowId, checkTime, type);
+                entityRowIds = target.rowIds;
+                where = buildEntityBlockWhere(target.rowIds, target.minTime, target.maxTime,
+                        target.worldIds, target.gridXs, target.gridZs, type);
+                if (safePage == 1) {
+                    maxFetchRows = Math.max(1, target.rowIds.length);
+                }
             }
 
             String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data,rolled_back"
                     + (entitySpawnRowId == null ? "" : ",wid,x,y,z");
-            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("block", index, where,
-                    columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
+            String order = InspectorLookup.descendingEventOrder(type);
 
-            StringBuilder resultTextBuilder = new StringBuilder();
-            int rowsRead = 0;
+            InspectorLookup.PreparedPage pageQuery;
+            List<BlockRow> fetchedRows = null;
             boolean hasMore = false;
 
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = ps.executeQuery()) {
-                while (results.next()) {
-                    if (rowsRead >= safeLimit) {
+            if (entitySpawnRowId == null) {
+                int[] placedTypes = placedEntityTypeIds();
+                if (InspectorLookup.shouldProbeRecentWindow(type, safePage, checkTime, time)) {
+                    long probeTime = InspectorLookup.recentProbeStart(time);
+                    LookupRaw.BoundSql probeWhere = buildBlockWhere(worldId, x, y, z, probeTime, placedTypes, type);
+                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index, probeWhere,
+                            columns, order, true, false, -1, safePage, safeLimit);
+                    FetchResult probeResult = fetchBlockRows(statement, probePage, safeLimit, false);
+                    if (probeResult.hasMore) {
+                        pageQuery = probePage;
+                        fetchedRows = probeResult.rows;
                         hasMore = true;
-                        break;
-                    }
-                    rowsRead++;
-                    int resultUserId = results.getInt("user");
-                    int resultAction = results.getInt("action");
-                    int resultType = results.getInt("type");
-                    int resultData = results.getInt("data");
-                    long resultTime = results.getLong("time");
-                    int resultRolledBack = InspectorLookup.readRolledBack(results, pageQuery);
-
-                    String resultUser = UserStatement.getName(statement.getConnection(), resultUserId);
-                    String timeAgo = ChatUtils.getTimeSince(resultTime, time, true);
-
-                    if (!found) {
-                        TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
-                        resultTextBuilder = new StringBuilder(Color.WHITE + "----- " + Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false) + "\n");
-                    }
-                    found = true;
-
-                    Phrase phrase = Phrase.LOOKUP_BLOCK;
-                    String selector = Selector.FIRST;
-                    String tag = Color.WHITE + "-";
-                    if (resultAction == LookupActions.ENTITY_SPAWN) {
-                        phrase = EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(resultType)) ? Phrase.LOOKUP_BLOCK : Phrase.LOOKUP_ENTITY_SPAWN;
-                        selector = Selector.FIRST;
-                        tag = Color.GREEN + "+";
-                    }
-                    else if (resultAction == LookupActions.ENTITY_KILL && EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(resultType))) {
-                        phrase = Phrase.LOOKUP_BLOCK;
-                        selector = Selector.SECOND;
-                        tag = Color.RED + "-";
-                    }
-                    else if (resultAction == LookupActions.INTERACTION || resultAction == LookupActions.ENTITY_KILL) {
-                        phrase = Phrase.LOOKUP_INTERACTION;
-                        selector = (resultAction != LookupActions.ENTITY_KILL ? Selector.FIRST : Selector.SECOND);
-                        tag = (resultAction != LookupActions.ENTITY_KILL ? Color.WHITE + "-" : Color.RED + "-");
                     }
                     else {
-                        phrase = Phrase.LOOKUP_BLOCK;
-                        selector = (resultAction != LookupActions.BLOCK_BREAK ? Selector.FIRST : Selector.SECOND);
-                        tag = (resultAction != LookupActions.BLOCK_BREAK ? Color.GREEN + "+" : Color.RED + "-");
+                        where = buildBlockWhere(worldId, x, y, z, checkTime, placedTypes, type);
+                        pageQuery = InspectorLookup.preparePage("block", index, where,
+                                columns, order, true, false, -1, safePage, safeLimit);
                     }
-
-                    String rbFormat = "";
-                    if (resultRolledBack == 1 || resultRolledBack == 3) {
-                        rbFormat = Color.STRIKETHROUGH;
-                    }
-
-                    String target;
-                    String tooltipType;
-                    boolean entityRow = resultAction == LookupActions.ENTITY_KILL || resultAction == LookupActions.ENTITY_SPAWN;
-                    if (entityRow) {
-                        target = EntityInteractionLookup.entityName(resultType);
-                        tooltipType = EntityInteractionLookup.entityTooltipType(resultType);
-                    }
-                    else {
-                        target = MaterialUtils.getBlockDisplayName(resultType, resultData);
-                        if (target.length() > 0 && !target.contains(":")) {
-                            target = "minecraft:" + target.toLowerCase(Locale.ROOT);
-                        }
-                        String storedBlockName = MaterialUtils.getBlockName(resultType);
-                        tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
-                    }
-
-                    target = InspectorLookup.displayTarget(target);
-                    String dataText = (!entityRow && resultData > 0) ? Integer.toString(resultData) : null;
-                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
-
-                    String coordinateInfo = "";
-                    if (entitySpawnRowId != null) {
-                        int originWorldId = results.getInt("wid");
-                        int originX = results.getInt("x");
-                        int originY = results.getInt("y");
-                        int originZ = results.getInt("z");
-                        if (originWorldId != worldId || originX != x || originY != y || originZ != z) {
-                            coordinateInfo = ChatUtils.getCoordinateTooltip(originWorldId, originX, originY, originZ, Phrase.build(Phrase.LOOKUP_ENTITY_ORIGIN), true);
-                        }
-                    }
-                    String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
-                    String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
-                    String targetComponent = entityRow
-                            ? LocalizedNames.formatEntityComponent(targetIdentifier, tooltip)
-                            : LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip);
-                    resultTextBuilder.append(timeAgo + " " + tag + " ")
-                            .append(Phrase.build(phrase, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + targetComponent + Color.WHITE + coordinateInfo, selector))
-                            .append("\n");
-                    PluginChannelListener.getInstance().sendData(commandSender, resultTime, phrase, selector, resultUser, target, -1, x, y, z, worldId, rbFormat, false, tag.contains("+"));
                 }
+                else {
+                    where = buildBlockWhere(worldId, x, y, z, checkTime, placedTypes, type);
+                    pageQuery = InspectorLookup.preparePage("block", index, where,
+                            columns, order, true, false, -1, safePage, safeLimit);
+                }
+            }
+            else {
+                pageQuery = InspectorLookup.preparePage("block", index, where,
+                        columns, order, true, false, maxFetchRows, safePage, safeLimit);
+            }
+
+            if (fetchedRows == null) {
+                if (entitySpawnRowId != null && entityRowIds != null && entityRowIds.length == 1 && entityRowIds[0] == 0L) {
+                    fetchedRows = List.of();
+                    hasMore = false;
+                }
+                else {
+                    FetchResult fullResult = fetchBlockRows(statement, pageQuery, safeLimit, entitySpawnRowId != null);
+                    fetchedRows = fullResult.rows;
+                    hasMore = fullResult.hasMore;
+                }
+            }
+
+            StringBuilder resultTextBuilder = new StringBuilder();
+            int rowsRead = fetchedRows.size();
+            for (BlockRow row : fetchedRows) {
+                String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
+                String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
+
+                if (!found) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
+                    resultTextBuilder = new StringBuilder(Color.WHITE + "----- " + Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false) + "\n");
+                }
+                found = true;
+
+                Phrase phrase = Phrase.LOOKUP_BLOCK;
+                String selector = Selector.FIRST;
+                String tag = Color.WHITE + "-";
+                if (row.action == LookupActions.ENTITY_SPAWN) {
+                    phrase = EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(row.type)) ? Phrase.LOOKUP_BLOCK : Phrase.LOOKUP_ENTITY_SPAWN;
+                    selector = Selector.FIRST;
+                    tag = Color.GREEN + "+";
+                }
+                else if (row.action == LookupActions.ENTITY_KILL && EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(row.type))) {
+                    phrase = Phrase.LOOKUP_BLOCK;
+                    selector = Selector.SECOND;
+                    tag = Color.RED + "-";
+                }
+                else if (row.action == LookupActions.INTERACTION || row.action == LookupActions.ENTITY_KILL) {
+                    phrase = Phrase.LOOKUP_INTERACTION;
+                    selector = (row.action != LookupActions.ENTITY_KILL ? Selector.FIRST : Selector.SECOND);
+                    tag = (row.action != LookupActions.ENTITY_KILL ? Color.WHITE + "-" : Color.RED + "-");
+                }
+                else {
+                    phrase = Phrase.LOOKUP_BLOCK;
+                    selector = (row.action != LookupActions.BLOCK_BREAK ? Selector.FIRST : Selector.SECOND);
+                    tag = (row.action != LookupActions.BLOCK_BREAK ? Color.GREEN + "+" : Color.RED + "-");
+                }
+
+                String rbFormat = "";
+                if (row.rolledBack == 1 || row.rolledBack == 3) {
+                    rbFormat = Color.STRIKETHROUGH;
+                }
+
+                String target;
+                String tooltipType;
+                boolean entityRow = row.action == LookupActions.ENTITY_KILL || row.action == LookupActions.ENTITY_SPAWN;
+                if (entityRow) {
+                    target = EntityInteractionLookup.entityName(row.type);
+                    tooltipType = EntityInteractionLookup.entityTooltipType(row.type);
+                }
+                else {
+                    target = MaterialUtils.getBlockDisplayName(row.type, row.data);
+                    if (target.length() > 0 && !target.contains(":")) {
+                        target = "minecraft:" + target.toLowerCase(Locale.ROOT);
+                    }
+                    String storedBlockName = MaterialUtils.getBlockName(row.type);
+                    tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
+                }
+
+                target = InspectorLookup.displayTarget(target);
+                String dataText = (!entityRow && row.data > 0) ? Integer.toString(row.data) : null;
+                String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
+
+                String coordinateInfo = "";
+                if (entitySpawnRowId != null) {
+                    if (row.originWorldId != worldId || row.originX != x || row.originY != y || row.originZ != z) {
+                        coordinateInfo = ChatUtils.getCoordinateTooltip(row.originWorldId, row.originX, row.originY, row.originZ, Phrase.build(Phrase.LOOKUP_ENTITY_ORIGIN), true);
+                    }
+                }
+                String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
+                String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
+                String targetComponent = entityRow
+                        ? LocalizedNames.formatEntityComponent(targetIdentifier, tooltip)
+                        : LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip);
+                resultTextBuilder.append(timeAgo + " " + tag + " ")
+                        .append(Phrase.build(phrase, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + targetComponent + Color.WHITE + coordinateInfo, selector))
+                        .append("\n");
+                PluginChannelListener.getInstance().sendData(commandSender, row.time, phrase, selector, resultUser, target, -1, x, y, z, worldId, rbFormat, false, tag.contains("+"));
             }
 
             long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
@@ -223,7 +251,7 @@ public class BlockLookup {
             if (found) {
                 if (count > safeLimit) {
                     String pageInfo = Color.WHITE + "-----\n";
-                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages) + "\n";
+                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)) + "\n";
                     resultText = resultText + pageInfo;
                 }
             }
@@ -274,11 +302,35 @@ public class BlockLookup {
     }
 
     public static LookupRaw.BoundSql buildEntityBlockWhere(long[] rowIds, long checkTime, DatabaseType type) {
+        return buildEntityBlockWhere(rowIds, checkTime, null, null, null, null, type);
+    }
+
+    public static LookupRaw.BoundSql buildEntityBlockWhere(long[] rowIds, long minTime, Long maxTime,
+            int[] worldIds, int[] gridXs, int[] gridZs, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.appendLongList("rowid", rowIds, false, type);
+        if (worldIds != null && worldIds.length > 0) {
+            where.append(" AND ");
+            where.appendIntList("wid", worldIds, false, type);
+        }
+        if (LookupRaw.supportsGridPruning(type, "block")) {
+            if (gridXs != null && gridXs.length > 0) {
+                where.append(" AND ");
+                where.appendIntList("grid_x", gridXs, false, type);
+            }
+            if (gridZs != null && gridZs.length > 0) {
+                where.append(" AND ");
+                where.appendIntList("grid_z", gridZs, false, type);
+            }
+        }
         where.append(" AND ");
         where.appendIntList("action", new int[] { LookupActions.ENTITY_SPAWN, LookupActions.ENTITY_KILL }, false, type);
-        where.append(" AND time >= ?").addLong(checkTime);
+        if (maxTime != null && maxTime.longValue() >= minTime) {
+            where.append(" AND time BETWEEN ? AND ?").addLong(minTime).addLong(maxTime.longValue());
+        }
+        else {
+            where.append(" AND time >= ?").addLong(minTime);
+        }
         return where.build();
     }
 
@@ -306,18 +358,21 @@ public class BlockLookup {
         return sql.build();
     }
 
-    private static long[] entityBlockRowIds(Statement statement, int entitySpawnRowId, long minimumTime, DatabaseType type) throws SQLException {
+    private static EntityBlockTarget entityBlockTarget(Statement statement, int entitySpawnRowId, long minimumTime, DatabaseType type) throws SQLException {
         List<Long> ids = new ArrayList<>();
         TablePrefix prefix = TablePrefix.current();
         long blockRowId = 0L;
         long killRowId = 0L;
         long spawnTime = 0L;
+        Integer originWorldId = null;
+        Integer originBlockX = null;
+        Integer originBlockZ = null;
         Integer killWorldId = null;
         Integer killBlockX = null;
         Integer killBlockZ = null;
 
         LookupRaw.SqlBuilder spawnSql = new LookupRaw.SqlBuilder();
-        spawnSql.append("SELECT block_rowid,kill_rowid,time,current_wid,x,z FROM ").append(prefix.table("entity_spawn"))
+        spawnSql.append("SELECT block_rowid,kill_rowid,time,wid,origin_x,origin_z,current_wid,x,z FROM ").append(prefix.table("entity_spawn"))
                 .append(" WHERE rowid = ?").addInt(entitySpawnRowId);
         try (PreparedStatement ps = spawnSql.build().prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                 ResultSet results = ps.executeQuery()) {
@@ -325,6 +380,18 @@ public class BlockLookup {
                 blockRowId = results.getLong("block_rowid");
                 killRowId = results.getLong("kill_rowid");
                 spawnTime = results.getLong("time");
+                int origWid = results.getInt("wid");
+                if (!results.wasNull()) {
+                    originWorldId = Integer.valueOf(origWid);
+                }
+                double ox = results.getDouble("origin_x");
+                if (!results.wasNull()) {
+                    originBlockX = Integer.valueOf((int) Math.floor(ox));
+                }
+                double oz = results.getDouble("origin_z");
+                if (!results.wasNull()) {
+                    originBlockZ = Integer.valueOf((int) Math.floor(oz));
+                }
                 int wid = results.getInt("current_wid");
                 if (!results.wasNull()) {
                     killWorldId = Integer.valueOf(wid);
@@ -343,15 +410,19 @@ public class BlockLookup {
             }
         }
 
+        boolean isPg = type != null && type.isPostgreSQL();
+        boolean foundKill = false;
+        boolean killCoordsConfirmed = false;
+        Long killTime = null;
         if (killRowId > 0L) {
-            boolean foundKill = false;
-            Long killTime = EntityStatement.findTime(statement.getConnection(), killRowId);
+            killTime = EntityStatement.findTime(statement.getConnection(), killRowId);
             if (killTime != null) {
                 long tightMin = Math.max(minimumTime, killTime.longValue() - 5L);
                 long tightMax = killTime.longValue() + 5L;
                 if (tightMin <= tightMax && killWorldId != null && killBlockX != null && killBlockZ != null) {
                     foundKill = appendBlockRowIds(statement,
                             buildEntityKillBlockLookupSql(prefix, type, killRowId, tightMin, tightMax, blockRowId, killWorldId, killBlockX, killBlockZ), ids);
+                    killCoordsConfirmed = foundKill;
                 }
                 if (!foundKill) {
                     long windowMin = Math.max(minimumTime, killTime.longValue() - 60L);
@@ -363,23 +434,166 @@ public class BlockLookup {
                 }
             }
             if (!foundKill) {
-                long candidateTime = Math.max(minimumTime, spawnTime);
-                foundKill = appendBlockRowIds(statement,
-                        buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, null, null, null), ids);
-                if (!foundKill && (blockRowId > 0L || candidateTime > minimumTime)) {
-                    appendBlockRowIds(statement,
-                            buildEntityKillBlockLookupSql(prefix, type, killRowId, minimumTime, null, 0L, null, null, null), ids);
+                if (isPg) {
+                    // On PG/TimescaleDB, never run an unindexed full-history scan when killTime is known (missing row was purged)
+                    // or without spatial grid bounds when killTime is null.
+                    if (killTime == null && killWorldId != null && killBlockX != null && killBlockZ != null) {
+                        long candidateTime = Math.max(minimumTime, spawnTime > 0L ? spawnTime - 60L : 0L);
+                        foundKill = appendBlockRowIds(statement,
+                                buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, killWorldId, killBlockX, killBlockZ), ids);
+                        killCoordsConfirmed = foundKill;
+                    }
+                }
+                else {
+                    long candidateTime = Math.max(minimumTime, spawnTime);
+                    foundKill = appendBlockRowIds(statement,
+                            buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, null, null, null), ids);
+                    if (!foundKill && (blockRowId > 0L || candidateTime > minimumTime)) {
+                        foundKill = appendBlockRowIds(statement,
+                                buildEntityKillBlockLookupSql(prefix, type, killRowId, minimumTime, null, 0L, null, null, null), ids);
+                    }
                 }
             }
         }
+
         if (ids.isEmpty()) {
-            return new long[] { 0L };
+            return new EntityBlockTarget(new long[] { 0L }, minimumTime, null, null, null, null);
         }
+
         long[] result = new long[ids.size()];
         for (int i = 0; i < ids.size(); i++) {
             result[i] = ids.get(i).longValue();
         }
-        return result;
+
+        boolean hasSpawn = blockRowId > 0L;
+        long effectiveMinTime = minimumTime;
+        Long effectiveMaxTime = null;
+        if (hasSpawn && spawnTime > 0L && (!foundKill || killTime != null)) {
+            long low = foundKill ? Math.min(spawnTime, killTime.longValue()) : spawnTime;
+            long high = foundKill ? Math.max(spawnTime, killTime.longValue()) : spawnTime;
+            effectiveMinTime = Math.max(minimumTime, Math.max(0L, low - 60L));
+            effectiveMaxTime = Long.valueOf(high + 60L);
+        }
+        else if (!hasSpawn && foundKill && killTime != null) {
+            effectiveMinTime = Math.max(minimumTime, Math.max(0L, killTime.longValue() - 60L));
+            effectiveMaxTime = Long.valueOf(killTime.longValue() + 60L);
+        }
+        else if (spawnTime > 0L) {
+            effectiveMinTime = Math.max(minimumTime, Math.max(0L, spawnTime - 60L));
+        }
+
+        int[] worldIds = null;
+        int[] gridXs = null;
+        int[] gridZs = null;
+        boolean spawnCoordsKnown = !hasSpawn || (originWorldId != null && originBlockX != null && originBlockZ != null);
+        boolean killCoordsKnown = !foundKill || (killCoordsConfirmed && killWorldId != null && killBlockX != null && killBlockZ != null);
+        if (spawnCoordsKnown && killCoordsKnown) {
+            if (hasSpawn && foundKill) {
+                worldIds = distinctInts(originWorldId.intValue(), killWorldId.intValue());
+                gridXs = distinctInts(originBlockX.intValue() >> 7, killBlockX.intValue() >> 7);
+                gridZs = distinctInts(originBlockZ.intValue() >> 7, killBlockZ.intValue() >> 7);
+            }
+            else if (hasSpawn) {
+                worldIds = new int[] { originWorldId.intValue() };
+                gridXs = new int[] { originBlockX.intValue() >> 7 };
+                gridZs = new int[] { originBlockZ.intValue() >> 7 };
+            }
+            else if (foundKill) {
+                worldIds = new int[] { killWorldId.intValue() };
+                gridXs = new int[] { killBlockX.intValue() >> 7 };
+                gridZs = new int[] { killBlockZ.intValue() >> 7 };
+            }
+        }
+
+        return new EntityBlockTarget(result, effectiveMinTime, effectiveMaxTime, worldIds, gridXs, gridZs);
+    }
+
+    private static int[] distinctInts(int first, int second) {
+        return first == second ? new int[] { first } : new int[] { first, second };
+    }
+
+    private static FetchResult fetchBlockRows(Statement statement, InspectorLookup.PreparedPage pageQuery,
+            int safeLimit, boolean includeOrigin) throws SQLException {
+        List<BlockRow> rows = new ArrayList<>(safeLimit);
+        boolean hasMore = false;
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = ps.executeQuery()) {
+            while (results.next()) {
+                if (rows.size() >= safeLimit) {
+                    hasMore = true;
+                    break;
+                }
+                int originWid = includeOrigin ? results.getInt("wid") : 0;
+                int originX = includeOrigin ? results.getInt("x") : 0;
+                int originY = includeOrigin ? results.getInt("y") : 0;
+                int originZ = includeOrigin ? results.getInt("z") : 0;
+                rows.add(new BlockRow(
+                        results.getInt("user"),
+                        results.getInt("action"),
+                        results.getInt("type"),
+                        results.getInt("data"),
+                        results.getLong("time"),
+                        InspectorLookup.readRolledBack(results, pageQuery),
+                        originWid, originX, originY, originZ));
+            }
+        }
+        return new FetchResult(rows, hasMore);
+    }
+
+    private static final class EntityBlockTarget {
+        private final long[] rowIds;
+        private final long minTime;
+        private final Long maxTime;
+        private final int[] worldIds;
+        private final int[] gridXs;
+        private final int[] gridZs;
+
+        private EntityBlockTarget(long[] rowIds, long minTime, Long maxTime, int[] worldIds, int[] gridXs, int[] gridZs) {
+            this.rowIds = rowIds;
+            this.minTime = minTime;
+            this.maxTime = maxTime;
+            this.worldIds = worldIds;
+            this.gridXs = gridXs;
+            this.gridZs = gridZs;
+        }
+    }
+
+    private static final class BlockRow {
+        private final int userId;
+        private final int action;
+        private final int type;
+        private final int data;
+        private final long time;
+        private final int rolledBack;
+        private final int originWorldId;
+        private final int originX;
+        private final int originY;
+        private final int originZ;
+
+        private BlockRow(int userId, int action, int type, int data, long time, int rolledBack,
+                int originWorldId, int originX, int originY, int originZ) {
+            this.userId = userId;
+            this.action = action;
+            this.type = type;
+            this.data = data;
+            this.time = time;
+            this.rolledBack = rolledBack;
+            this.originWorldId = originWorldId;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
+        }
+    }
+
+    private static final class FetchResult {
+        private final List<BlockRow> rows;
+        private final boolean hasMore;
+
+        private FetchResult(List<BlockRow> rows, boolean hasMore) {
+            this.rows = rows;
+            this.hasMore = hasMore;
+        }
     }
 
     private static boolean appendBlockRowIds(Statement statement, LookupRaw.BoundSql query, List<Long> ids) throws SQLException {

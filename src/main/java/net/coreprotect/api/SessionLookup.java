@@ -8,15 +8,16 @@ import java.util.List;
 
 import net.coreprotect.api.result.SessionResult;
 import net.coreprotect.config.Config;
-import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
+import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.services.CoreProtectRuntime;
-import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.WorldUtils;
 
 /**
  * Provides API methods for looking up player session data in the CoreProtect database.
@@ -29,23 +30,12 @@ public class SessionLookup {
      */
     public static final int ID = 0;
 
-    /**
-     * Private constructor to prevent instantiation.
-     * This is a utility class with static methods only.
-     */
     private SessionLookup() {
         throw new IllegalStateException("API class");
     }
 
     /**
      * Performs a lookup of session-related actions for the specified user.
-     * This returns login and logout events within the specified time constraint.
-     * 
-     * @param user
-     *            The username to look up session data for
-     * @param offset
-     *            Time constraint in seconds (0 means no time constraint)
-     * @return List of results in a String array format, empty list if API is disabled or no results found
      */
     public static List<String[]> performLookup(String user, int offset) {
         List<String[]> result = new ArrayList<>();
@@ -67,7 +57,6 @@ public class SessionLookup {
                 return result;
             }
 
-            // Prepare lookup parameters
             String type = String.valueOf(ID);
             int time = (int) (System.currentTimeMillis() / 1000L);
             int checkTime = calculateCheckTime(time, offset);
@@ -77,8 +66,7 @@ public class SessionLookup {
                 return result;
             }
 
-            // Query session data from database using PreparedStatement + QueryGuard (H1/L1)
-            String query = buildSessionQuery();
+            String query = buildSessionQuery(TablePrefix.current(), LookupFilter.activeType());
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement statement = QueryGuard.prepareRead(connection, query)) {
                 statement.setInt(1, userId);
@@ -103,77 +91,55 @@ public class SessionLookup {
 
     /**
      * Performs a typed lookup of session-related actions.
-     *
-     * @param options
-     *            Lookup options
-     * @return List of typed session results, empty list if API is disabled or no results found
      */
     public static List<SessionResult> performLookup(LookupOptions options) {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
-            StringBuilder query = new StringBuilder("SELECT time," + ConfigHandler.databaseType.getUserColumn() + ",wid,x,y,z,action FROM ");
-            query.append(filter.table(connection, "session", "")).append(' ');
-            if (filter.hasLocation()) {
-                query.append(WorldUtils.getWidIndex("session"));
-            }
-            filter.appendWhere(query);
-            LookupFilter.appendActionWhere(query, "", selected.getSessionActions().stream().mapToInt(SessionAction::id).toArray());
-            query.append(" ORDER BY ").append(ConfigHandler.getDescendingEventOrder());
-            filter.appendLimit(query);
+            DatabaseType type = LookupFilter.activeType();
+            TablePrefix prefix = TablePrefix.current();
+            LookupRaw.BoundSql bound = buildSessionLookupQuery(filter, selected, prefix, type);
 
-            try (PreparedStatement statement = QueryGuard.prepareRead(connection, query.toString())) {
-                filter.bind(statement);
-
-                try (ResultSet results = statement.executeQuery()) {
-                    while (results.next()) {
-                        result.add(parseSessionResult(connection, results));
-                    }
+            try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
+                    ResultSet results = statement.executeQuery()) {
+                QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
+                while (results.next() && budget.tryConsumeRow(128)) {
+                    result.add(parseSessionResult(connection, results));
                 }
             }
         });
     }
 
-    /**
-     * Calculates the time threshold for the session lookup.
-     * 
-     * @param currentTime
-     *            The current time in seconds
-     * @param offset
-     *            The time offset in seconds
-     * @return The calculated time threshold
-     */
+    public static LookupRaw.BoundSql buildSessionLookupSql(LookupOptions options, Integer userId, Integer worldId,
+            TablePrefix prefix, DatabaseType type) {
+        LookupOptions selected = options == null ? LookupOptions.builder().build() : options;
+        LookupFilter filter = LookupFilter.fromTestOptions(selected, userId, worldId, java.util.Collections.emptyMap());
+        return buildSessionLookupQuery(filter, selected, prefix, type);
+    }
+
+    static LookupRaw.BoundSql buildSessionLookupQuery(LookupFilter filter, LookupOptions selected,
+            TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT time,").append(resolvedType.getUserColumn()).append(",wid,x,y,z,action FROM ")
+                .append(filter.baseTable("session", "", prefix)).append(' ')
+                .append(filter.widIndexHint("session", resolvedType));
+        filter.appendWhere(sb, "session", "", resolvedType);
+        LookupFilter.appendActionWhere(sb, "", selected.getSessionActions().stream().mapToInt(SessionAction::id).toArray(), resolvedType);
+        sb.append(" ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType));
+        filter.appendLimit(sb);
+        return sb.build();
+    }
+
     private static int calculateCheckTime(int currentTime, int offset) {
         return (offset > 0) ? currentTime - offset : 0;
     }
 
-    /**
-     * Builds the SQL query for retrieving session data.
-     * 
-     * @param userId
-     *            The user ID to query for
-     * @param checkTime
-     *            The time threshold for the query
-     * @return The SQL query string
-     */
-    private static String buildSessionQuery() {
-        DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
-        String userColumn = type.getUserColumn();
-        return "SELECT time," + userColumn + ",wid,x,y,z,action FROM " + TablePrefix.current().table("session")
-                + " WHERE " + userColumn + " = ? AND time > ? ORDER BY " + ConfigHandler.getDescendingEventOrder() + " LIMIT ?";
+    public static String buildSessionQuery(TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        String userColumn = resolvedType.getUserColumn();
+        return "SELECT time," + userColumn + ",wid,x,y,z,action FROM " + prefix.table("session")
+                + " WHERE " + userColumn + " = ? AND time > ? ORDER BY " + InspectorLookup.descendingEventOrder(resolvedType) + " LIMIT ?";
     }
 
-    /**
-     * Extracts session data from a result set row.
-     * 
-     * @param connection
-     *            The database connection
-     * @param results
-     *            The result set to extract data from
-     * @param type
-     *            The session type ID
-     * @return An array of session data values
-     * @throws Exception
-     *             if an error occurs while extracting data
-     */
     private static String[] extractSessionData(Connection connection, ResultSet results, String type) throws Exception {
         String resultTime = results.getString("time");
         int resultUserId = results.getInt("user");
@@ -185,7 +151,6 @@ public class SessionLookup {
 
         String resultUser = UserStatement.getName(connection, resultUserId);
 
-        // Create and return the session data array
         return new String[] { resultTime, resultUser, resultX, resultY, resultZ, resultWorldId, type, resultAction };
     }
 

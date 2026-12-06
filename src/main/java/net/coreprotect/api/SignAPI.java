@@ -9,8 +9,11 @@ import java.util.List;
 import org.bukkit.Location;
 
 import net.coreprotect.api.result.SignResult;
-import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
+import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
+import net.coreprotect.database.lookup.InspectorLookup;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.model.action.SignActions;
 import net.coreprotect.utility.WorldUtils;
@@ -34,34 +37,53 @@ public class SignAPI {
 
     public static List<SignResult> performLookup(LookupOptions options) {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
-            StringBuilder query = new StringBuilder("SELECT time," + ConfigHandler.databaseType.getUserColumn() + ",wid,x,y,z,action,color,color_secondary,data,waxed,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8 FROM ");
-            query.append(filter.table(connection, "sign", "")).append(' ');
-            if (filter.hasLocation()) {
-                query.append(WorldUtils.getWidIndex("sign"));
-            }
-            filter.appendWhere(query);
-            filter.appendRollbackWhere(query, "", false);
-            List<String> messageBindings = new ArrayList<>();
-            query = new StringBuilder(LookupRaw.appendMessageFilters(query.toString(),
-                    selected.getTextStartsWithAny(),
-                    selected.getTextStartsWithNone(), "sign", messageBindings));
-            query.append(" AND action IN(").append(SignActions.PLACE).append(",").append(SignActions.EDIT).append(") AND (LENGTH(line_1) > 0 OR LENGTH(line_2) > 0 OR LENGTH(line_3) > 0 OR LENGTH(line_4) > 0 OR LENGTH(line_5) > 0 OR LENGTH(line_6) > 0 OR LENGTH(line_7) > 0 OR LENGTH(line_8) > 0)");
-            query.append(" ORDER BY ").append(ConfigHandler.getDescendingEventOrder());
-            filter.appendLimit(query);
+            DatabaseType type = LookupFilter.activeType();
+            TablePrefix prefix = TablePrefix.current();
+            LookupRaw.BoundSql bound = buildSignLookupQuery(filter, selected, prefix, type);
 
-            try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
-                int parameterIndex = filter.bind(statement);
-                for (String binding : messageBindings) {
-                    statement.setString(parameterIndex++, binding);
-                }
-
-                try (ResultSet results = statement.executeQuery()) {
-                    while (results.next()) {
-                        result.add(parseSignResult(connection, results));
-                    }
+            try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
+                    ResultSet results = statement.executeQuery()) {
+                QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
+                while (results.next() && budget.tryConsumeRow(256)) {
+                    result.add(parseSignResult(connection, results));
                 }
             }
         });
+    }
+
+    public static LookupRaw.BoundSql buildSignLookupSql(LookupOptions options, Integer userId, Integer worldId,
+            TablePrefix prefix, DatabaseType type) {
+        LookupOptions selected = options == null ? LookupOptions.builder().build() : options;
+        LookupFilter filter = LookupFilter.fromTestOptions(selected, userId, worldId, java.util.Collections.emptyMap());
+        return buildSignLookupQuery(filter, selected, prefix, type);
+    }
+
+    static LookupRaw.BoundSql buildSignLookupQuery(LookupFilter filter, LookupOptions selected,
+            TablePrefix prefix, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT time,").append(resolvedType.getUserColumn())
+                .append(",wid,x,y,z,action,color,color_secondary,data,waxed,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8 FROM ")
+                .append(filter.baseTable("sign", "", prefix)).append(' ')
+                .append(filter.widIndexHint("sign", resolvedType));
+        filter.appendWhere(sb, "sign", "", resolvedType);
+        filter.appendRollbackWhere(sb, "sign", "", false, prefix, resolvedType);
+
+        List<String> messageBindings = new ArrayList<>();
+        String messageClause = LookupRaw.appendMessageFilters("",
+                selected.getTextStartsWithAny(),
+                selected.getTextStartsWithNone(), "sign", messageBindings);
+        sb.append(messageClause);
+        for (String binding : messageBindings) {
+            sb.addString(binding);
+        }
+
+        sb.append(" AND ");
+        sb.appendIntList("action", new int[] { SignActions.PLACE, SignActions.EDIT }, false, resolvedType);
+        sb.append(" AND (LENGTH(line_1) > 0 OR LENGTH(line_2) > 0 OR LENGTH(line_3) > 0 OR LENGTH(line_4) > 0 OR LENGTH(line_5) > 0 OR LENGTH(line_6) > 0 OR LENGTH(line_7) > 0 OR LENGTH(line_8) > 0)");
+        sb.append(" ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType));
+        filter.appendLimit(sb);
+        return sb.build();
     }
 
     private static SignResult parseSignResult(Connection connection, ResultSet results) throws Exception {

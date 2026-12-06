@@ -2,6 +2,7 @@ package net.coreprotect.database.lookup;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,6 +20,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.rollback.RollbackUtil;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
@@ -85,18 +87,23 @@ public class ChestTransactionLookup {
             String baseTable = "container";
             String index = WorldUtils.getWidIndex("container");
             String order = InspectorLookup.descendingEventOrder(type);
-            LookupRaw.BoundSql where;
+            boolean resolveItemMeta = type.isPostgreSQL();
+            String columns = resolveItemMeta
+                    ? "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,meta_id,metadata as raw_metadata,rolled_back"
+                    : "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,metadata,rolled_back";
+            TablePrefix prefix = TablePrefix.current();
 
+            Long entityMinTime = null;
             if (entitySpawnRowId != null) {
                 baseTable = "entity_container";
-                LookupRaw.SqlBuilder entityWhere = new LookupRaw.SqlBuilder();
-                entityWhere.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId.intValue());
-                where = entityWhere.build();
                 index = "";
                 order = type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC";
 
                 EntitySpawnRecord record = EntitySpawnStatement.loadLocationRecords(statement.getConnection(), Collections.singleton(entitySpawnRowId)).get(entitySpawnRowId);
                 if (record != null) {
+                    if (record.getSpawnTime() > 0L) {
+                        entityMinTime = Long.valueOf(Math.max(0L, record.getSpawnTime() - 60L));
+                    }
                     displayWorldId = record.getWorldId();
                     displayX = (int) Math.floor(record.getX());
                     displayY = (int) Math.floor(record.getY());
@@ -111,84 +118,88 @@ public class ChestTransactionLookup {
                     }
                 }
             }
-            else if (exact) {
-                where = buildSpatialWhere(baseTable, worldId, l.getBlockX(), l.getBlockX(), y, l.getBlockZ(), l.getBlockZ(), true, type);
+
+            long existingMinTime = entityMinTime != null ? entityMinTime.longValue() : 0L;
+            boolean doubleChestUnion = entitySpawnRowId == null && type.isPostgreSQL() && !exact && ((x != x2) ^ (z != z2));
+            InspectorLookup.PreparedPage pageQuery;
+            List<ChestRow> fetchedRows = null;
+            boolean hasMore = false;
+
+            if (InspectorLookup.shouldProbeRecentWindow(type, safePage, existingMinTime, time)) {
+                long probeTime = InspectorLookup.recentProbeStart(time);
+                InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                        entitySpawnRowId, Long.valueOf(probeTime), doubleChestUnion, exact,
+                        worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
+                        safePage, safeLimit, prefix, type);
+                FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
+                if (probeResult.hasMore) {
+                    pageQuery = probePage;
+                    fetchedRows = probeResult.rows;
+                    hasMore = true;
+                }
+                else {
+                    pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                            entitySpawnRowId, entityMinTime, doubleChestUnion, exact,
+                            worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
+                            safePage, safeLimit, prefix, type);
+                }
             }
             else {
-                where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, type);
+                pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                        entitySpawnRowId, entityMinTime, doubleChestUnion, exact,
+                        worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
+                        safePage, safeLimit, prefix, type);
             }
 
-            boolean resolveItemMeta = type.isPostgreSQL();
-            String columns = resolveItemMeta
-                    ? "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,meta_id,metadata as raw_metadata,rolled_back"
-                    : "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,metadata,rolled_back";
-            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit);
+            if (fetchedRows == null) {
+                FetchResult fullResult = fetchChestRows(statement, pageQuery, safeLimit);
+                fetchedRows = fullResult.rows;
+                hasMore = fullResult.hasMore;
+            }
 
-            int rowsRead = 0;
-            boolean hasMore = false;
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = ps.executeQuery()) {
-                while (results.next()) {
-                    if (rowsRead >= safeLimit) {
-                        hasMore = true;
-                        break;
-                    }
-                    rowsRead++;
-                    int resultUserId = results.getInt("user");
-                    int resultAction = results.getInt("action");
-                    int resultType = results.getInt("type");
-                    int resultData = results.getInt("data");
-                    long resultTime = results.getLong("time");
-                    int resultAmount = results.getInt("amount");
-                    int resultRolledBack = InspectorLookup.readRolledBack(results, pageQuery);
-                    int resultWorldId = results.getInt("wid");
-                    int resultX = results.getInt("x");
-                    int resultY = results.getInt("y");
-                    int resultZ = results.getInt("z");
-                    byte[] resultMetadata = DatabaseUtils.getBytes(results, "metadata");
-                    String itemTooltip = ItemUtils.getEnchantments(resultMetadata, resultType, resultAmount);
-                    RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(resultMetadata, resultType, resultAmount);
-                    Integer slot = (containerItem != null && containerItem.armorStand() && containerItem.slot() >= 0) ? Integer.valueOf(containerItem.slot()) : null;
-                    String faceData = containerItem != null ? containerItem.faceData() : null;
-                    String dataText = (faceData != null && !faceData.isEmpty()) ? faceData : (resultData != 0 ? Integer.toString(resultData) : null);
+            int rowsRead = fetchedRows.size();
+            for (ChestRow row : fetchedRows) {
+                String itemTooltip = ItemUtils.getEnchantments(row.metadata, row.type, row.amount);
+                RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(row.metadata, row.type, row.amount);
+                Integer slot = (containerItem != null && containerItem.armorStand() && containerItem.slot() >= 0) ? Integer.valueOf(containerItem.slot()) : null;
+                String faceData = containerItem != null ? containerItem.faceData() : null;
+                String dataText = (faceData != null && !faceData.isEmpty()) ? faceData : (row.data != 0 ? Integer.toString(row.data) : null);
 
-                    String resultUser = UserStatement.getName(statement.getConnection(), resultUserId);
-                    String timeAgo = ChatUtils.getTimeSince(resultTime, time, true);
+                String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
+                String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
 
-                    if (!found) {
-                        TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
-                        result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.CONTAINER_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, displayWorldId, displayX, displayY, displayZ, false, false));
-                    }
-                    found = true;
-
-                    String selector = (resultAction != 0 ? Selector.FIRST : Selector.SECOND);
-                    String tag = (resultAction != 0 ? Color.GREEN + "+" : Color.RED + "-");
-                    String rbFormat = "";
-                    if (resultRolledBack == 1 || resultRolledBack == 3) {
-                        rbFormat = Color.STRIKETHROUGH;
-                    }
-
-                    String target = MaterialUtils.getBlockDisplayName(resultType, resultData);
-                    if (target.length() > 0 && !target.contains(":")) {
-                        target = "minecraft:" + target.toLowerCase(Locale.ROOT);
-                    }
-                    String storedBlockName = MaterialUtils.getBlockName(resultType);
-                    String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
-
-                    target = InspectorLookup.displayTarget(target);
-                    String tooltip = ChatUtils.buildDetailsTooltip(itemTooltip, tooltipType, slot, dataText, rbFormat.length() > 0);
-
-                    String coordinateInfo = "";
-                    if (entitySpawnRowId != null && (displayWorldId != resultWorldId || displayX != resultX || displayY != resultY || displayZ != resultZ)) {
-                        coordinateInfo = ChatUtils.getCoordinateTooltip(resultWorldId, resultX, resultY, resultZ, Phrase.build(Phrase.LOOKUP_ENTITY_ORIGIN), true);
-                    }
-                    String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
-                    String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
-                    String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip, true);
-                    result.add(timeAgo + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, "x" + resultAmount, Color.DARK_AQUA + rbFormat + targetComponent + coordinateInfo + Color.WHITE, selector));
-                    PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_CONTAINER, selector, resultUser, target, resultAmount, displayX, displayY, displayZ, displayWorldId, rbFormat, true, tag.contains("+"));
+                if (!found) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
+                    result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.CONTAINER_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, displayWorldId, displayX, displayY, displayZ, false, false));
                 }
+                found = true;
+
+                String selector = (row.action != 0 ? Selector.FIRST : Selector.SECOND);
+                String tag = (row.action != 0 ? Color.GREEN + "+" : Color.RED + "-");
+                String rbFormat = "";
+                if (row.rolledBack == 1 || row.rolledBack == 3) {
+                    rbFormat = Color.STRIKETHROUGH;
+                }
+
+                String target = MaterialUtils.getBlockDisplayName(row.type, row.data);
+                if (target.length() > 0 && !target.contains(":")) {
+                    target = "minecraft:" + target.toLowerCase(Locale.ROOT);
+                }
+                String storedBlockName = MaterialUtils.getBlockName(row.type);
+                String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
+
+                target = InspectorLookup.displayTarget(target);
+                String tooltip = ChatUtils.buildDetailsTooltip(itemTooltip, tooltipType, slot, dataText, rbFormat.length() > 0);
+
+                String coordinateInfo = "";
+                if (entitySpawnRowId != null && (displayWorldId != row.worldId || displayX != row.x || displayY != row.y || displayZ != row.z)) {
+                    coordinateInfo = ChatUtils.getCoordinateTooltip(row.worldId, row.x, row.y, row.z, Phrase.build(Phrase.LOOKUP_ENTITY_ORIGIN), true);
+                }
+                String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
+                String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
+                String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip, true);
+                result.add(timeAgo + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, "x" + row.amount, Color.DARK_AQUA + rbFormat + targetComponent + coordinateInfo + Color.WHITE, selector));
+                PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_CONTAINER, selector, resultUser, target, row.amount, displayX, displayY, displayZ, displayWorldId, rbFormat, true, tag.contains("+"));
             }
             long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
@@ -196,7 +207,7 @@ public class ChestTransactionLookup {
             if (found) {
                 if (count > safeLimit) {
                     result.add(Color.WHITE + "-----");
-                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages));
+                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
                 }
             }
             else {
@@ -243,6 +254,30 @@ public class ChestTransactionLookup {
         return result;
     }
 
+    public static LookupRaw.BoundSql buildEntityContainerWhere(int entitySpawnRowId, Long minTime) {
+        LookupRaw.SqlBuilder entityWhere = new LookupRaw.SqlBuilder();
+        entityWhere.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId);
+        if (minTime != null && minTime.longValue() > 0L) {
+            entityWhere.append(" AND time >= ?").addLong(minTime.longValue());
+        }
+        return entityWhere.build();
+    }
+
+    /**
+     * Builds a 2-arm {@code UNION ALL} page query for double-chest lookups on PostgreSQL/TimescaleDB.
+     * Each arm uses exact equality on {@code (wid, x, z, y, grid_x, grid_z)} with per-arm
+     * {@code ORDER BY time DESC, rowid DESC LIMIT (offset + limit + 1)}, enabling sort-free top-N index scans
+     * and exact Hypercore {@code segmentby} matching even across 128-block grid boundaries.
+     */
+    public static InspectorLookup.PreparedPage buildDoubleChestPage(String baseTable, int worldId,
+            int x1, int x2, int y, int z1, int z2, Long minTime, String columns, String order,
+            int page, int limit, TablePrefix prefix, DatabaseType type) {
+        LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x1, x1, y, z1, z1, true, minTime, type);
+        LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, type);
+        return InspectorLookup.buildUnionPage(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 },
+                columns, order, true, type != null && type.isPostgreSQL(), page, limit, prefix, type);
+    }
+
     /**
      * Builds the container spatial WHERE clause with exact equality on single axes and
      * TimescaleDB Hypercore {@code grid_x}/{@code grid_z} equality pushdown (falling back to
@@ -250,6 +285,11 @@ public class ChestTransactionLookup {
      */
     public static LookupRaw.BoundSql buildSpatialWhere(String baseTable, int worldId, int x, int x2, int y,
             int z, int z2, boolean exact, DatabaseType type) {
+        return buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, exact, null, type);
+    }
+
+    public static LookupRaw.BoundSql buildSpatialWhere(String baseTable, int worldId, int x, int x2, int y,
+            int z, int z2, boolean exact, Long minTime, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ?").addInt(worldId);
         if (exact || x == x2) {
@@ -284,6 +324,99 @@ public class ChestTransactionLookup {
                 where.append(" AND grid_z BETWEEN ? AND ?").addInt(minGridZ).addInt(maxGridZ);
             }
         }
+        if (minTime != null && minTime.longValue() > 0L) {
+            where.append(" AND time >= ?").addLong(minTime.longValue());
+        }
         return where.build();
+    }
+
+    private static InspectorLookup.PreparedPage buildContainerPage(String baseTable, String index, String order,
+            String columns, boolean resolveItemMeta, Integer entitySpawnRowId, Long minTime,
+            boolean doubleChestUnion, boolean exact, int worldId, int blockX, int x, int x2, int y,
+            int blockZ, int z, int z2, int safePage, int safeLimit, TablePrefix prefix, DatabaseType type) {
+        if (doubleChestUnion) {
+            return buildDoubleChestPage(baseTable, worldId, x, x2, y, z, z2, minTime, columns, order, safePage, safeLimit, prefix, type);
+        }
+        LookupRaw.BoundSql where;
+        if (entitySpawnRowId != null) {
+            where = buildEntityContainerWhere(entitySpawnRowId.intValue(), minTime);
+        }
+        else if (exact) {
+            where = buildSpatialWhere(baseTable, worldId, blockX, blockX, y, blockZ, blockZ, true, minTime, type);
+        }
+        else {
+            where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, type);
+        }
+        return InspectorLookup.buildPage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit, prefix, type);
+    }
+
+    private static FetchResult fetchChestRows(Statement statement, InspectorLookup.PreparedPage pageQuery, int safeLimit) throws SQLException {
+        List<ChestRow> rows = new ArrayList<>(safeLimit);
+        boolean hasMore = false;
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = ps.executeQuery()) {
+            while (results.next()) {
+                if (rows.size() >= safeLimit) {
+                    hasMore = true;
+                    break;
+                }
+                rows.add(new ChestRow(
+                        results.getInt("user"),
+                        results.getInt("action"),
+                        results.getInt("type"),
+                        results.getInt("data"),
+                        results.getLong("time"),
+                        results.getInt("amount"),
+                        InspectorLookup.readRolledBack(results, pageQuery),
+                        results.getInt("wid"),
+                        results.getInt("x"),
+                        results.getInt("y"),
+                        results.getInt("z"),
+                        DatabaseUtils.getBytes(results, "metadata")));
+            }
+        }
+        return new FetchResult(rows, hasMore);
+    }
+
+    private static final class ChestRow {
+        private final int userId;
+        private final int action;
+        private final int type;
+        private final int data;
+        private final long time;
+        private final int amount;
+        private final int rolledBack;
+        private final int worldId;
+        private final int x;
+        private final int y;
+        private final int z;
+        private final byte[] metadata;
+
+        private ChestRow(int userId, int action, int type, int data, long time, int amount, int rolledBack,
+                int worldId, int x, int y, int z, byte[] metadata) {
+            this.userId = userId;
+            this.action = action;
+            this.type = type;
+            this.data = data;
+            this.time = time;
+            this.amount = amount;
+            this.rolledBack = rolledBack;
+            this.worldId = worldId;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.metadata = metadata;
+        }
+    }
+
+    private static final class FetchResult {
+        private final List<ChestRow> rows;
+        private final boolean hasMore;
+
+        private FetchResult(List<ChestRow> rows, boolean hasMore) {
+            this.rows = rows;
+            this.hasMore = hasMore;
+        }
     }
 }

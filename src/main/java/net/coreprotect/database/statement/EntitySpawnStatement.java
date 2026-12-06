@@ -113,11 +113,15 @@ public final class EntitySpawnStatement {
     private static Map<Integer, EntitySpawnRecord> loadRecords(Connection connection, Collection<Integer> rowIds, boolean byKillRowId, boolean includeState) throws SQLException {
         Map<Integer, EntitySpawnRecord> records = new HashMap<>();
         String keyColumn = byKillRowId ? "kill_rowid" : "rowid";
-        String columns = "rowid AS id,kill_rowid,uuid,wid,origin_x,origin_y,origin_z,current_wid,x,y,z,yaw,pitch,removed" + (includeState ? ",data" : "");
+        String columns = "rowid AS id,kill_rowid,time,uuid,wid,origin_x,origin_y,origin_z,current_wid,x,y,z,yaw,pitch,removed" + (includeState ? ",data" : "");
         String query = "SELECT " + columns + " FROM " + ConfigHandler.prefix + "entity_spawn WHERE " + keyColumn;
         StatementBatches.selectInInts(connection, query, rowIds, ConfigHandler.databaseType, row -> {
             int rowId = row.getInt("id");
             int killRowId = row.getInt("kill_rowid");
+            long spawnTime = row.getLong("time");
+            if (row.wasNull()) {
+                spawnTime = 0L;
+            }
             List<Object> state = includeState ? EntityStatement.readData(row, "data", Kind.ENTITY_SPAWN) : null;
             if (state != null && state.size() < 4) {
                 state = null;
@@ -125,7 +129,7 @@ public final class EntitySpawnStatement {
 
             EntitySpawnRecord record = new EntitySpawnRecord(rowId, killRowId, UUID.fromString(row.getString("uuid")), row.getInt("wid"),
                     row.getDouble("origin_x"), row.getDouble("origin_y"), row.getDouble("origin_z"), row.getInt("current_wid"), row.getDouble("x"),
-                    row.getDouble("y"), row.getDouble("z"), row.getFloat("yaw"), row.getFloat("pitch"), row.getInt("removed") == 1, state);
+                    row.getDouble("y"), row.getDouble("z"), row.getFloat("yaw"), row.getFloat("pitch"), row.getInt("removed") == 1, state, spawnTime);
             records.put(byKillRowId ? killRowId : rowId, record);
         });
         return records;
@@ -500,7 +504,7 @@ public final class EntitySpawnStatement {
                 setNullableData(rollback, 7, serializedState);
                 rollback.setInt(8, data.getTrackingRowId());
                 requireTrackingUpdate(rollback.executeUpdate(), data.getTrackingRowId(), "entity spawn tracking rollback");
-                updateBlockState(data.getBlockRowId(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -511,7 +515,7 @@ public final class EntitySpawnStatement {
                 setLocation(restore, data.getLocation(), 2);
                 restore.setInt(8, data.getTrackingRowId());
                 requireTrackingUpdate(restore.executeUpdate(), data.getTrackingRowId(), "entity spawn tracking restore");
-                updateBlockState(data.getBlockRowId(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
             });
             coordinator.entityFound(data.getUuid());
             coordinator.transitionApplied(data.getTrackingRowId());
@@ -524,7 +528,7 @@ public final class EntitySpawnStatement {
                 killRollback.setInt(8, data.getTrackingRowId());
                 killRollback.setInt(9, data.getKillRowId());
                 requireTrackingKillUpdate(killRollback.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), false, data.getUuid(), "tracked entity kill rollback");
-                updateBlockState(data.getBlockRowId(), data.getRolledBack(), LookupActions.ENTITY_KILL);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
             });
             coordinator.entityFound(data.getUuid());
             coordinator.transitionApplied(data.getTrackingRowId());
@@ -536,7 +540,7 @@ public final class EntitySpawnStatement {
                 killRestore.setInt(7, data.getTrackingRowId());
                 killRestore.setInt(8, data.getKillRowId());
                 requireTrackingKillUpdate(killRestore.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity kill restore");
-                updateBlockState(data.getBlockRowId(), data.getRolledBack(), LookupActions.ENTITY_KILL);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -546,8 +550,8 @@ public final class EntitySpawnStatement {
                 compositeRestore.setInt(1, data.getTrackingRowId());
                 compositeRestore.setInt(2, data.getKillRowId());
                 requireTrackingKillUpdate(compositeRestore.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity composite restore");
-                updateBlockState(data.getBlockRowId(), 0, LookupActions.ENTITY_SPAWN);
-                updateBlockState(data.getPairedBlockRowId(), 0, LookupActions.ENTITY_KILL);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), 0, LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 0, LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -559,8 +563,8 @@ public final class EntitySpawnStatement {
                 compositeRollback.setInt(8, data.getTrackingRowId());
                 compositeRollback.setInt(9, data.getKillRowId());
                 requireTrackingKillUpdate(compositeRollback.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity composite rollback");
-                updateBlockState(data.getBlockRowId(), 1, LookupActions.ENTITY_SPAWN);
-                updateBlockState(data.getPairedBlockRowId(), 1, LookupActions.ENTITY_KILL);
+                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), 1, LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 1, LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -582,15 +586,25 @@ public final class EntitySpawnStatement {
             return createdIdentity;
         }
 
-        private void updateBlockState(long blockRowId, int rolledBack, int action) throws Exception {
+        private void updateBlockState(long blockRowId, long blockRowTime, int rolledBack, int action) throws Exception {
             if (databaseType != null && databaseType.isPostgreSQL()) {
-                PostgresRollbackState.applyByRowIds(
-                        transitionStatement.getConnection(),
-                        tables.raw(),
-                        PostgresRollbackState.TABLE_BLOCK,
-                        rolledBack,
-                        Collections.singletonList(blockRowId),
-                        System.currentTimeMillis() / 1000L);
+                if (rolledBack == 0 || blockRowTime > 0L) {
+                    PostgresRollbackState.apply(
+                            transitionStatement.getConnection(),
+                            tables.raw(),
+                            PostgresRollbackState.TABLE_BLOCK,
+                            rolledBack,
+                            Collections.singletonList(new PostgresRollbackState.EventRef(blockRowId, blockRowTime > 0L ? blockRowTime : 0L)));
+                }
+                else {
+                    PostgresRollbackState.applyByRowIds(
+                            transitionStatement.getConnection(),
+                            tables.raw(),
+                            PostgresRollbackState.TABLE_BLOCK,
+                            rolledBack,
+                            Collections.singletonList(blockRowId),
+                            System.currentTimeMillis() / 1000L);
+                }
                 return;
             }
             blockState.setInt(1, rolledBack);

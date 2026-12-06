@@ -29,37 +29,41 @@ public final class EntitySpawnData {
     private final EntityType entityType;
     private final Location location;
     private final long blockRowId;
+    private final long blockRowTime;
     private final int trackingRowId;
     private final byte[] state;
     private final int rolledBack;
     private final long verificationEpoch;
     private final int killRowId;
     private final long pairedBlockRowId;
+    private final long pairedBlockRowTime;
     private final int persistenceAttempts;
     private final EntityInteractionOrigin removalOrigin;
     private final int removalTime;
 
     private EntitySpawnData(Operation operation, UUID uuid, UUID previousUuid, EntityType entityType, Location location, long blockRowId, int trackingRowId, byte[] state, int rolledBack, long verificationEpoch, int killRowId, long pairedBlockRowId) {
-        this(operation, uuid, previousUuid, entityType, location, blockRowId, trackingRowId, state, rolledBack, verificationEpoch, killRowId, pairedBlockRowId, 0);
+        this(operation, uuid, previousUuid, entityType, location, blockRowId, -1L, trackingRowId, state, rolledBack, verificationEpoch, killRowId, pairedBlockRowId, -1L, 0, null, 0);
     }
 
     private EntitySpawnData(Operation operation, UUID uuid, UUID previousUuid, EntityType entityType, Location location, long blockRowId, int trackingRowId, byte[] state, int rolledBack, long verificationEpoch, int killRowId, long pairedBlockRowId, int persistenceAttempts) {
-        this(operation, uuid, previousUuid, entityType, location, blockRowId, trackingRowId, state, rolledBack, verificationEpoch, killRowId, pairedBlockRowId, persistenceAttempts, null, 0);
+        this(operation, uuid, previousUuid, entityType, location, blockRowId, -1L, trackingRowId, state, rolledBack, verificationEpoch, killRowId, pairedBlockRowId, -1L, persistenceAttempts, null, 0);
     }
 
-    private EntitySpawnData(Operation operation, UUID uuid, UUID previousUuid, EntityType entityType, Location location, long blockRowId, int trackingRowId, byte[] state, int rolledBack, long verificationEpoch, int killRowId, long pairedBlockRowId, int persistenceAttempts, EntityInteractionOrigin removalOrigin, int removalTime) {
+    private EntitySpawnData(Operation operation, UUID uuid, UUID previousUuid, EntityType entityType, Location location, long blockRowId, long blockRowTime, int trackingRowId, byte[] state, int rolledBack, long verificationEpoch, int killRowId, long pairedBlockRowId, long pairedBlockRowTime, int persistenceAttempts, EntityInteractionOrigin removalOrigin, int removalTime) {
         this.operation = operation;
         this.uuid = uuid;
         this.previousUuid = previousUuid;
         this.entityType = entityType;
         this.location = location == null ? null : location.clone();
         this.blockRowId = blockRowId;
+        this.blockRowTime = blockRowTime;
         this.trackingRowId = trackingRowId;
         this.state = state == null ? null : state.clone();
         this.rolledBack = rolledBack;
         this.verificationEpoch = verificationEpoch;
         this.killRowId = killRowId;
         this.pairedBlockRowId = pairedBlockRowId;
+        this.pairedBlockRowTime = pairedBlockRowTime;
         this.persistenceAttempts = persistenceAttempts;
         this.removalOrigin = removalOrigin;
         this.removalTime = removalTime;
@@ -85,7 +89,7 @@ public final class EntitySpawnData {
         if (uuid == null || origin == null || location == null || location.getWorld() == null) {
             throw new IllegalArgumentException("Invalid entity removal snapshot");
         }
-        return new EntitySpawnData(Operation.REMOVED, uuid, null, null, location, 0, 0, null, 0, -1L, 0, 0, 0, origin, time);
+        return new EntitySpawnData(Operation.REMOVED, uuid, null, null, location, 0, -1L, 0, null, 0, -1L, 0, 0, -1L, 0, origin, time);
     }
 
     public static EntitySpawnData revived(UUID previousUuid, UUID uuid, Location location) {
@@ -93,27 +97,51 @@ public final class EntitySpawnData {
     }
 
     public static EntitySpawnData rollback(long blockRowId, int trackingRowId, Location location, byte[] state) {
-        return new EntitySpawnData(Operation.ROLLBACK, null, null, null, location, blockRowId, trackingRowId, state, 1, -1L, 0, 0);
+        return rollback(blockRowId, -1L, trackingRowId, location, state);
+    }
+
+    public static EntitySpawnData rollback(long blockRowId, long blockRowTime, int trackingRowId, Location location, byte[] state) {
+        return new EntitySpawnData(Operation.ROLLBACK, null, null, null, location, blockRowId, blockRowTime, trackingRowId, state, 1, -1L, 0, 0, -1L, 0, null, 0);
     }
 
     public static EntitySpawnData restore(long blockRowId, int trackingRowId, UUID uuid, Location location) {
-        return new EntitySpawnData(Operation.RESTORE, uuid, null, null, location, blockRowId, trackingRowId, null, 0, -1L, 0, 0);
+        return restore(blockRowId, -1L, trackingRowId, uuid, location);
+    }
+
+    public static EntitySpawnData restore(long blockRowId, long blockRowTime, int trackingRowId, UUID uuid, Location location) {
+        return new EntitySpawnData(Operation.RESTORE, uuid, null, null, location, blockRowId, blockRowTime, trackingRowId, null, 0, -1L, 0, 0, -1L, 0, null, 0);
     }
 
     public static EntitySpawnData killRollback(long killBlockRowId, int trackingRowId, int killRowId, UUID uuid, Location location) {
-        return new EntitySpawnData(Operation.KILL_ROLLBACK, uuid, null, null, location, killBlockRowId, trackingRowId, null, 1, -1L, killRowId, 0);
+        return killRollback(killBlockRowId, -1L, trackingRowId, killRowId, uuid, location);
+    }
+
+    public static EntitySpawnData killRollback(long killBlockRowId, long killBlockRowTime, int trackingRowId, int killRowId, UUID uuid, Location location) {
+        return new EntitySpawnData(Operation.KILL_ROLLBACK, uuid, null, null, location, killBlockRowId, killBlockRowTime, trackingRowId, null, 1, -1L, killRowId, 0, -1L, 0, null, 0);
     }
 
     public static EntitySpawnData killRestore(long killBlockRowId, int trackingRowId, int killRowId, Location location) {
-        return new EntitySpawnData(Operation.KILL_RESTORE, null, null, null, location, killBlockRowId, trackingRowId, null, 0, -1L, killRowId, 0);
+        return killRestore(killBlockRowId, -1L, trackingRowId, killRowId, location);
+    }
+
+    public static EntitySpawnData killRestore(long killBlockRowId, long killBlockRowTime, int trackingRowId, int killRowId, Location location) {
+        return new EntitySpawnData(Operation.KILL_RESTORE, null, null, null, location, killBlockRowId, killBlockRowTime, trackingRowId, null, 0, -1L, killRowId, 0, -1L, 0, null, 0);
     }
 
     public static EntitySpawnData compositeRestore(long spawnBlockRowId, long killBlockRowId, int trackingRowId, int killRowId) {
-        return new EntitySpawnData(Operation.COMPOSITE_RESTORE, null, null, null, null, spawnBlockRowId, trackingRowId, null, 0, -1L, killRowId, killBlockRowId);
+        return compositeRestore(spawnBlockRowId, -1L, killBlockRowId, -1L, trackingRowId, killRowId);
+    }
+
+    public static EntitySpawnData compositeRestore(long spawnBlockRowId, long spawnBlockRowTime, long killBlockRowId, long killBlockRowTime, int trackingRowId, int killRowId) {
+        return new EntitySpawnData(Operation.COMPOSITE_RESTORE, null, null, null, null, spawnBlockRowId, spawnBlockRowTime, trackingRowId, null, 0, -1L, killRowId, killBlockRowId, killBlockRowTime, 0, null, 0);
     }
 
     public static EntitySpawnData compositeRollback(long spawnBlockRowId, long killBlockRowId, int trackingRowId, int killRowId, Location location, byte[] state) {
-        return new EntitySpawnData(Operation.COMPOSITE_ROLLBACK, null, null, null, location, spawnBlockRowId, trackingRowId, state, 1, -1L, killRowId, killBlockRowId);
+        return compositeRollback(spawnBlockRowId, -1L, killBlockRowId, -1L, trackingRowId, killRowId, location, state);
+    }
+
+    public static EntitySpawnData compositeRollback(long spawnBlockRowId, long spawnBlockRowTime, long killBlockRowId, long killBlockRowTime, int trackingRowId, int killRowId, Location location, byte[] state) {
+        return new EntitySpawnData(Operation.COMPOSITE_ROLLBACK, null, null, null, location, spawnBlockRowId, spawnBlockRowTime, trackingRowId, state, 1, -1L, killRowId, killBlockRowId, killBlockRowTime, 0, null, 0);
     }
 
     public static EntitySpawnData releaseClaim(int trackingRowId) {
@@ -144,6 +172,10 @@ public final class EntitySpawnData {
         return blockRowId;
     }
 
+    public long getBlockRowTime() {
+        return blockRowTime;
+    }
+
     public int getTrackingRowId() {
         return trackingRowId;
     }
@@ -166,6 +198,10 @@ public final class EntitySpawnData {
 
     public long getPairedBlockRowId() {
         return pairedBlockRowId;
+    }
+
+    public long getPairedBlockRowTime() {
+        return pairedBlockRowTime;
     }
 
     public EntityInteractionOrigin getRemovalOrigin() {
@@ -196,15 +232,15 @@ public final class EntitySpawnData {
             return null;
         }
         UUID resolvedUuid = targetUuid != null ? targetUuid : uuid;
-        return new EntitySpawnData(operation, resolvedUuid, previousUuid, entityType, location, blockRowId, trackingRowId, state,
-                rolledBack, epoch, killRowId, pairedBlockRowId, persistenceAttempts + 1, removalOrigin, removalTime);
+        return new EntitySpawnData(operation, resolvedUuid, previousUuid, entityType, location, blockRowId, blockRowTime, trackingRowId, state,
+                rolledBack, epoch, killRowId, pairedBlockRowId, pairedBlockRowTime, persistenceAttempts + 1, removalOrigin, removalTime);
     }
 
     public EntitySpawnData relocateVerification(UUID targetUuid) {
         if (operation != Operation.VERIFY || targetUuid == null || targetUuid.equals(uuid)) {
             return this;
         }
-        return new EntitySpawnData(operation, targetUuid, previousUuid, entityType, location, blockRowId, trackingRowId, state,
-                rolledBack, verificationEpoch, killRowId, pairedBlockRowId, persistenceAttempts, removalOrigin, removalTime);
+        return new EntitySpawnData(operation, targetUuid, previousUuid, entityType, location, blockRowId, blockRowTime, trackingRowId, state,
+                rolledBack, verificationEpoch, killRowId, pairedBlockRowId, pairedBlockRowTime, persistenceAttempts, removalOrigin, removalTime);
     }
 }

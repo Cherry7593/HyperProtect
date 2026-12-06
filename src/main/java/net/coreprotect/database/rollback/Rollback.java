@@ -36,6 +36,7 @@ import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.Queue;
+import net.coreprotect.database.BlockLookup;
 import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupConverter;
 import net.coreprotect.database.statement.EntitySpawnStatement;
@@ -49,6 +50,7 @@ import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.entity.EntitySpawnRecord;
 import net.coreprotect.model.item.InventorySources;
 import net.coreprotect.model.lookup.EntityLookupContext;
+import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.thread.Scheduler;
@@ -150,7 +152,10 @@ public class Rollback extends RollbackUtil {
                     lookupList = Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, exactEntityContainerId, replaySnapshot);
                 }
                 else {
-                    lookupList = Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, exactEntityContainerId);
+                    LookupRollbackState rollbackState = resolveRestoreLookupState(rollbackType, lookup, actionList, exactEntityContainerId, false);
+                    lookupList = rollbackState == LookupRollbackState.ANY
+                            ? Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, exactEntityContainerId)
+                            : BlockLookup.performRollbackLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, exactEntityContainerId, rollbackState);
                 }
             }
 
@@ -246,7 +251,10 @@ public class Rollback extends RollbackUtil {
                         EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(location, radius, databaseCandidates);
                         entityContext = EntityLookupContext.legacy(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
                     }
-                    itemList = Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, itemRestrictList, itemExcludeList, excludeUserList, itemActionList, EntityActionFilter.DEFAULT, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null);
+                    LookupRollbackState itemRollbackState = resolveRestoreLookupState(rollbackType, lookup, itemActionList, null, true);
+                    itemList = itemRollbackState == LookupRollbackState.ANY
+                            ? Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, itemRestrictList, itemExcludeList, excludeUserList, itemActionList, EntityActionFilter.DEFAULT, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null)
+                            : BlockLookup.performRollbackLookupRaw(statement, user, checkUuids, checkUsers, itemRestrictList, itemExcludeList, excludeUserList, itemActionList, EntityActionFilter.DEFAULT, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null, itemRollbackState);
                 }
                 if (itemList == null) {
                     sendAborted(user, "Unable to load container rollback records from the database.");
@@ -436,6 +444,42 @@ public class Rollback extends RollbackUtil {
         }
 
         return null;
+    }
+
+    /**
+     * Resolves whether a rollback/restore query can safely drive from {@code hp_rollback_state}
+     * ({@link LookupRollbackState#ROLLED_BACK}).
+     *
+     * <p>General block restores intentionally replay {@code rolled_back = 0} rows in {@link RollbackProcessor}
+     * and MUST keep {@link LookupRollbackState#ANY}. Only container, entity_container, item/inventory,
+     * sign, and entity-only restores strictly discard {@code rolled_back != 1} rows and can safely
+     * restrict to {@link LookupRollbackState#ROLLED_BACK}.
+     */
+    public static LookupRollbackState resolveRestoreLookupState(int rollbackType, boolean lookup,
+            List<Integer> actionList, Integer exactEntityContainerId, boolean itemLookupPass) {
+        if (rollbackType != 1 || lookup) {
+            return LookupRollbackState.ANY;
+        }
+        if (itemLookupPass || exactEntityContainerId != null) {
+            return LookupRollbackState.ROLLED_BACK;
+        }
+        if (actionList == null || actionList.isEmpty()) {
+            return LookupRollbackState.ANY;
+        }
+        if (actionList.contains(LookupActions.SIGN)
+                || actionList.contains(LookupActions.ITEM)
+                || actionList.contains(LookupActions.CONTAINER)
+                || actionList.contains(LookupActions.INSPECT_CONTAINER)) {
+            return LookupRollbackState.ROLLED_BACK;
+        }
+        boolean entityOnly = true;
+        for (Integer action : actionList) {
+            if (action == null || (action.intValue() != LookupActions.ENTITY_KILL && action.intValue() != LookupActions.ENTITY_SPAWN)) {
+                entityOnly = false;
+                break;
+            }
+        }
+        return entityOnly ? LookupRollbackState.ROLLED_BACK : LookupRollbackState.ANY;
     }
 
     private static void addEntitySpawnChunks(EntitySpawnRollbackHandler.Context context, LinkedHashSet<Integer> worldList, TreeMap<Long, Integer> chunkList, Location origin) {

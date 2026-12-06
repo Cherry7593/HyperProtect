@@ -28,8 +28,13 @@ public final class EntitySpawnRecord {
     private final float pitch;
     private final boolean removed;
     private final List<Object> state;
+    private final long spawnTime;
 
     public EntitySpawnRecord(int rowId, int killRowId, UUID uuid, int originalWorldId, double originalX, double originalY, double originalZ, int worldId, double x, double y, double z, float yaw, float pitch, boolean removed, List<Object> state) {
+        this(rowId, killRowId, uuid, originalWorldId, originalX, originalY, originalZ, worldId, x, y, z, yaw, pitch, removed, state, 0L);
+    }
+
+    public EntitySpawnRecord(int rowId, int killRowId, UUID uuid, int originalWorldId, double originalX, double originalY, double originalZ, int worldId, double x, double y, double z, float yaw, float pitch, boolean removed, List<Object> state, long spawnTime) {
         this.rowId = rowId;
         this.killRowId = killRowId;
         this.uuid = uuid;
@@ -45,6 +50,7 @@ public final class EntitySpawnRecord {
         this.pitch = pitch;
         this.removed = removed;
         this.state = state == null ? null : Collections.unmodifiableList(new ArrayList<>(state));
+        this.spawnTime = spawnTime;
     }
 
     public int getRowId() {
@@ -105,6 +111,10 @@ public final class EntitySpawnRecord {
 
     public List<Object> getState() {
         return state;
+    }
+
+    public long getSpawnTime() {
+        return spawnTime;
     }
 
     public Location getLocation() {
