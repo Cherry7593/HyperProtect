@@ -169,14 +169,14 @@ class CommandPolishAndLocalizationTest {
         assertTrue(plain.contains("b:橡木楼梯"), plain);
         assertTrue(plain.contains("i:红宝石剑"), plain);
         assertTrue(plain.contains("u:#漏斗"), plain);
-        assertTrue(plain.contains("t:7天"), plain);
+        assertTrue(plain.contains("t:7d"), plain);
         assertTrue(plain.contains("a:容器"), plain);
         assertTrue(raw.contains("<COMPONENT>SUGGEST|/hp i|"), "Help overview should embed clickable SUGGEST tags");
         assertTrue(raw.contains("COMMAND|/hp help params|"), "Help overview should embed clickable /hp help params button");
         assertFalse(plain.contains("coreprotect.net"), "Help output must not contain coreprotect.net links");
 
         String paramsPlain = String.join("\n", HelpCommand.renderHelpLines("hp", "params", true).stream().map(Chat::toPlainText).toList());
-        assertTrue(paramsPlain.contains("t:10天-3天"), paramsPlain);
+        assertTrue(paramsPlain.contains("t:10d-3d"), paramsPlain);
         assertTrue(paramsPlain.contains("a:容器"), paramsPlain);
         assertTrue(paramsPlain.contains("b:橡木楼梯"), paramsPlain);
     }
@@ -207,7 +207,8 @@ class CommandPolishAndLocalizationTest {
         List<String> timeArgs = tabHandler.onTabComplete(admin, hpCmd, "hp", new String[] { "l", "t:7" });
         assertNotNull(timeArgs);
         assertTrue(timeArgs.contains("t:7d"));
-        assertTrue(timeArgs.contains("t:7天"));
+        assertTrue(timeArgs.contains("t:7m"));
+        assertFalse(timeArgs.contains("t:7天"));
     }
 
     @Test

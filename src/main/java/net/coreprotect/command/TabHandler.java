@@ -39,7 +39,6 @@ public class TabHandler implements TabCompleter {
     private static final String[] ACTIONS_ZH = new String[] { "方块", "放置", "破坏", "容器", "存入", "取出", "物品", "拾取", "丢弃", "交互", "击杀", "实体", "聊天", "指令", "告示牌", "会话", "登录", "改名" };
     private static final String[] NUMBERS = new String[] { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
     private static final String[] TIMES = new String[] { "w", "d", "h", "m", "s" };
-    private static final String[] TIMES_ZH = new String[] { "周", "天", "小时", "分钟", "秒" };
     private static final String[] MATERIAL_PREFIXES = {
             "i:", "include:", "item:", "items:", "b:", "block:", "blocks:", "type:", "e:", "exclude:"
     };
@@ -409,9 +408,6 @@ public class TabHandler implements TabCompleter {
                 char lastChar = currentArg.charAt(currentArg.length() - 1);
                 if (Character.isDigit(lastChar)) {
                     completions.addAll(Arrays.asList(TIMES));
-                    if (LocalizedNames.isChineseMode()) {
-                        completions.addAll(Arrays.asList(TIMES_ZH));
-                    }
                     addNumbers = false;
                 }
             }

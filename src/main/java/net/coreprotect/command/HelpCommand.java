@@ -66,7 +66,7 @@ public class HelpCommand {
             lines.add(suggestLine(root + " l ", root + " lookup <参数>", chinese ? "高级查询（简写 " + root + " l）。" : Phrase.build(Phrase.HELP_LOOKUP_1)));
             lines.add(suggestLine(root + " page ", root + " page <页码[:行数]>", Phrase.build(Phrase.HELP_LOOKUP_2)));
             if (chinese) {
-                lines.add(Color.GREY + "示例：" + Color.WHITE + root + " l u:Steve t:7天 r:20 b:橡木楼梯 a:容器");
+                lines.add(Color.GREY + "示例：" + Color.WHITE + root + " l u:Steve t:7d r:20 b:橡木楼梯 a:容器");
             }
             lines.add(Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_PARAMETER, root + " help params"));
         }
@@ -77,13 +77,13 @@ public class HelpCommand {
             lines.add(suggestLine(root + " near", root + " near", Phrase.build(Phrase.HELP_NEAR_COMMAND)));
         }
         else if (normalized.equals("purge") || normalized.equals("purges")) {
-            lines.add(suggestLine(root + " purge t:30天", root + " purge <参数>", Phrase.build(Phrase.HELP_PURGE_1)));
+            lines.add(suggestLine(root + " purge t:30d", root + " purge <参数>", Phrase.build(Phrase.HELP_PURGE_1)));
             lines.add(Color.DARK_AQUA + "| " + Color.GREY + "t:<时间> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PURGE_3));
             lines.add(Color.DARK_AQUA + "| " + Color.GREY + "r:<世界/半径> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PURGE_4));
             lines.add(Color.DARK_AQUA + "| " + Color.GREY + "i:<包含> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PURGE_5));
             lines.add(Color.DARK_AQUA + "| " + Color.GREY + "e:<排除> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PURGE_6));
             lines.add(Color.DARK_AQUA + "| " + Color.GREY + "a:击杀 / a:kill " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PURGE_7));
-            lines.add(Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_PURGE_2, root + (chinese ? " purge t:30天" : " purge t:30d")));
+            lines.add(Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_PURGE_2, root + " purge t:30d"));
         }
         else if (normalized.equals("reload")) {
             lines.add(suggestLine(root + " reload", root + " reload", Phrase.build(Phrase.HELP_RELOAD_COMMAND)));
@@ -114,7 +114,7 @@ public class HelpCommand {
         }
         else if (normalized.equals("t") || normalized.equals("time") || normalized.equals("ttime")) {
             lines.add(Color.DARK_AQUA + root + " lookup t:<时间> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_TIME_1));
-            lines.add(Color.GREY + Color.ITALIC + (chinese ? "示例：[t:30秒]、[t:15分]、[t:2小时]、[t:7天]、[t:2周]、[t:10天-3天]" : Phrase.build(Phrase.HELP_TIME_2)));
+            lines.add(Color.GREY + Color.ITALIC + (chinese ? "示例：[t:30s]、[t:15m]、[t:2h]、[t:7d]、[t:2w]、[t:10d-3d]" : Phrase.build(Phrase.HELP_TIME_2)));
         }
         else if (normalized.equals("r") || normalized.equals("radius") || normalized.equals("rradius")) {
             lines.add(Color.DARK_AQUA + root + " lookup r:<半径> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_RADIUS_1));
@@ -153,14 +153,14 @@ public class HelpCommand {
             lines.add(suggestLine(root + " rb ", root + " rollback " + Color.GREY + "<参数> (简写 rb)", "回滚方块、容器与实体（支持 #preview 预览）"));
             lines.add(suggestLine(root + " rs ", root + " restore " + Color.GREY + "<参数> (简写 rs)", "恢复已回滚的记录"));
             lines.add(suggestLine(root + " undo", root + " undo / apply / cancel", "撤销上次操作 / 应用预览 / 取消预览"));
-            lines.add(suggestLine(root + " purge t:30天", root + " purge " + Color.GREY + "<参数>", "清理超过指定时间的历史日志"));
+            lines.add(suggestLine(root + " purge t:30d", root + " purge " + Color.GREY + "<参数>", "清理超过指定时间的历史日志"));
             lines.add(suggestLine(root + " status", root + " status", "查看数据库、写入队列、连接池与扩展状态"));
             lines.add(suggestLine(root + " migrate ", root + " migrate " + Color.GREY + "<start|status|stop>", "从旧版 COI MySQL 迁移历史数据到 PostgreSQL"));
             lines.add(suggestLine(root + " reload", root + " reload", "重新加载配置文件与语言包"));
             lines.add(Color.DARK_AQUA + "中文参数速查: " + Color.WHITE + "b:橡木楼梯 " + Color.GREY + "| "
                     + Color.WHITE + "i:红宝石剑 " + Color.GREY + "| "
                     + Color.WHITE + "u:#漏斗 " + Color.GREY + "| "
-                    + Color.WHITE + "t:7天 " + Color.GREY + "| "
+                    + Color.WHITE + "t:7d " + Color.GREY + "| "
                     + Color.WHITE + "a:容器");
             String paramsBtn = Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND
                     + "|" + Chat.escapeComponent(root + " help params")
@@ -192,7 +192,7 @@ public class HelpCommand {
                 + (chinese ? Color.GREY + "（如 u:Steve、u:#漏斗）" : ""));
         lines.add(Color.DARK_AQUA + "| " + Color.GREY + (chinese ? "t:<时间> " : "t:<time> ")
                 + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PARAMS_3, selector)
-                + (chinese ? Color.GREY + "（如 t:30秒、t:2小时、t:7天、t:10天-3天）" : ""));
+                + (chinese ? Color.GREY + "（如 t:30s、t:2h、t:7d、t:10d-3d）" : ""));
         lines.add(Color.DARK_AQUA + "| " + Color.GREY + (chinese ? "r:<半径> " : "r:<radius> ")
                 + Color.WHITE + "- " + Phrase.build(Phrase.HELP_PARAMS_4, selector)
                 + (chinese ? Color.GREY + "（如 r:20、r:#global、r:#world）" : ""));
