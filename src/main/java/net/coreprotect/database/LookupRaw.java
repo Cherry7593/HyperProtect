@@ -51,7 +51,8 @@ public class LookupRaw extends Queue {
     /** Maximum span (xmax - xmin + 1) for discrete {@code x IN (...) AND z IN (...)} index rewrite. */
     public static final int SMALL_RADIUS_IN_MAX_SPAN = 21;
 
-    /** Pagination bounds (unrestricted direct page jumps; guarded by int overflow + statement_timeout). */
+    /** Pagination bounds: row-based offset guard keeps PG outer sort within work_mem=24MB (<500ms) while letting every rendered page jump directly. */
+    public static final int MAX_OFFSET_ROWS = 50_000;
     public static final int MAX_OFFSET_PAGE = Integer.MAX_VALUE;
     public static final int COUNT_CAP = 10_000;
     public static final int MAX_PAGE_SIZE = 50;

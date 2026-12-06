@@ -183,7 +183,7 @@ class CommandSecurityTest {
 
     @Test
     void paginationConstantsAndFoliaThreadDetectionAreEnforced() {
-        assertEquals(Integer.MAX_VALUE, LookupRaw.MAX_OFFSET_PAGE);
+        assertEquals(50_000, LookupRaw.MAX_OFFSET_ROWS);
         assertEquals(50, LookupRaw.MAX_PAGE_SIZE);
         // C3: Folia region thread name/class detection helper
         assertFalse(CoreProtectAPI.isServerTickOrRegionThread(null));

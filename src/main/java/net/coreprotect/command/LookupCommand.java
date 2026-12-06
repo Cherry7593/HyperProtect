@@ -292,8 +292,8 @@ public class LookupCommand {
         int defaultRows = outputMode == LookupOutputMode.SUMMARY ? 8 : defaultLookupRows(player, lo, worldFilterName, argWid, pendingWorldName);
         int rows = limitRows(player, parseRows > 0 ? parseRows : defaultRows);
         int requestedPage = filteredPage.page;
-        if ((long) requestedPage * rows > Integer.MAX_VALUE) {
-            sendPageUsage(player, safeLabel);
+        if (exceedsDirectOffsetLimit(requestedPage, rows)) {
+            sendOffsetLimitMessage(player, rows);
             return;
         }
 
@@ -596,8 +596,9 @@ public class LookupCommand {
         if (rows == 0) {
             return;
         }
-        if ((long) targetPage * rows > Integer.MAX_VALUE) {
-            sendPageUsage(player, label);
+        boolean sequentialNext = session.cursor != null && targetPage == session.cursor.getNextPage() && rows == session.cursor.getPageSize();
+        if ((!sequentialNext && exceedsDirectOffsetLimit(targetPage, rows)) || (long) targetPage * rows > Integer.MAX_VALUE) {
+            sendOffsetLimitMessage(player, rows);
             return;
         }
         startStandardLookup(player, command, session.request.forPage(targetPage, rows), session);
@@ -639,8 +640,8 @@ public class LookupCommand {
         }
         int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
         int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
-        if ((long) targetPage * rows > Integer.MAX_VALUE) {
-            sendPageUsage(player, command != null ? command.getName() : "hp");
+        if (exceedsDirectOffsetLimit(targetPage, rows)) {
+            sendOffsetLimitMessage(player, rows);
             return;
         }
         long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
@@ -761,8 +762,8 @@ public class LookupCommand {
             }
             int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
             int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
-            if ((long) targetPage * rows > Integer.MAX_VALUE) {
-                sendPageUsage(player, command != null ? command.getName() : "hp");
+            if (exceedsDirectOffsetLimit(targetPage, rows)) {
+                sendOffsetLimitMessage(player, rows);
                 return;
             }
 
@@ -854,9 +855,25 @@ public class LookupCommand {
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, usage));
     }
 
+    static boolean exceedsDirectOffsetLimit(int page, int rows) {
+        if (page <= 1 || rows <= 0) {
+            return false;
+        }
+        long offset = (long) (page - 1) * rows;
+        return offset > LookupRaw.MAX_OFFSET_ROWS || (long) page * rows > Integer.MAX_VALUE;
+    }
+
     private static void sendPageUsage(CommandSender player, String label) {
         String usage = "/" + label + (LocalizedNames.isChineseMode() ? " page <页码>" : " page <page>");
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, usage));
+    }
+
+    private static void sendOffsetLimitMessage(CommandSender player, int rows) {
+        int maxPage = 1 + (LookupRaw.MAX_OFFSET_ROWS / Math.max(1, rows));
+        String message = LocalizedNames.isChineseMode()
+                ? "直接跳页最多支持偏移 " + LookupRaw.MAX_OFFSET_ROWS + " 行（当前每页 " + rows + " 条，最高第 " + maxPage + " 页）；更早记录请用 t: 指定时间范围。"
+                : "Direct page jump is capped at " + LookupRaw.MAX_OFFSET_ROWS + " rows (max page " + maxPage + " at " + rows + "/page); use t: to narrow the time range.";
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
     }
 
     private static String resolveLabel(String label, Command command) {

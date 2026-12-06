@@ -252,5 +252,12 @@ class CommandPolishAndLocalizationTest {
         String navPage2500 = net.coreprotect.utility.ChatUtils.getPageNavigation("hp", 2500, 2500, true);
         assertTrue(navPage2500.contains("/hp l 2499|◀ "), navPage2500);
         assertTrue(navPage2500.contains("/hp l 1|1 "), navPage2500);
+
+        // Sweet-spot row-offset guard: 50,000 rows => page 2500 & 12501 (@4/page) allowed; 12502 blocked
+        assertFalse(LookupCommand.exceedsDirectOffsetLimit(2500, 4));
+        assertFalse(LookupCommand.exceedsDirectOffsetLimit(12501, 4));
+        assertTrue(LookupCommand.exceedsDirectOffsetLimit(12502, 4));
+        assertFalse(LookupCommand.exceedsDirectOffsetLimit(1001, 50));
+        assertTrue(LookupCommand.exceedsDirectOffsetLimit(1002, 50));
     }
 }
