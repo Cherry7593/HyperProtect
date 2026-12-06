@@ -13,6 +13,7 @@ import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
@@ -43,6 +44,7 @@ public final class PostgresPurgeExecutor {
     private static final Pattern RANGE_BOUND_PATTERN = Pattern.compile(
             "FOR\\s+VALUES\\s+FROM\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)\\s+TO\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern SAFE_PG_IDENTIFIER = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
 
     public record PartitionRange(String partitionName, long fromInclusive, long toExclusive) {
     }
@@ -138,7 +140,11 @@ public final class PostgresPurgeExecutor {
                     if (chunk.compressed() && !hasMatchingRows(connection, fullTable, sliceCondition)) {
                         continue;
                     }
-                    deletedRows += deleteBatched(connection, fullTable, sliceCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                    long chunkDeleted = deleteBatched(connection, fullTable, sliceCondition, sliceFrom, sliceTo, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                    deletedRows += chunkDeleted;
+                    if (chunk.compressed() && chunkDeleted > 0L) {
+                        recompressTimescaleChunkQuietly(connection, chunk);
+                    }
                 }
             }
             else {
@@ -157,7 +163,7 @@ public final class PostgresPurgeExecutor {
                 // Drop only whole slices; finish the cutoff slice, default partition and retained
                 // partitions through the parent. Correlated retention predicates name the parent.
                 if (condition != null) {
-                    deletedRows += deleteBatched(connection, fullTable, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                    deletedRows += deleteBatched(connection, fullTable, condition, filter.startTime(), cutoff, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
                 }
             }
         }
@@ -193,26 +199,41 @@ public final class PostgresPurgeExecutor {
             PurgeFilter filter,
             List<String> tables,
             CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        return executeScopedPurge(connection, DatabaseType.POSTGRESQL, prefix, filter, tables, cancellationCheck);
+    }
+
+    public static long executeScopedPurge(
+            Connection connection,
+            DatabaseType databaseType,
+            String prefix,
+            PurgeFilter filter,
+            List<String> tables,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
         Objects.requireNonNull(connection, "connection");
         Objects.requireNonNull(filter, "filter");
+        DatabaseType resolvedType = (databaseType != null && databaseType.isPostgreSQL()) ? databaseType : DatabaseType.POSTGRESQL;
         String p = PostgresSchema.validatePrefix(prefix);
         long totalRemoved = 0L;
 
         for (String table : tables) {
             checkCancelled(cancellationCheck);
-            String condition = buildEventTableDeleteCondition(filter, table, p, DatabaseType.POSTGRESQL);
+            String condition = buildEventTableDeleteCondition(filter, table, p, resolvedType);
             if (condition == null) {
                 continue;
             }
             if (table.equals("block") && filter.removesKills() && !filter.purgesEntitiesByTime()) {
-                String entityKillWhere = filter.purgedKillEntityWhereCondition(DatabaseType.POSTGRESQL, p);
+                String entityKillWhere = filter.purgedKillEntityWhereCondition(resolvedType, p);
                 totalRemoved += deleteBatchedByRowId(connection, p + "entity", entityKillWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
             }
             if ("entity".equals(table) || "skull".equals(table)) {
                 totalRemoved += deleteBatchedByRowId(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
             }
             else {
-                totalRemoved += deleteBatched(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                long tableDeleted = deleteBatched(connection, p + table, condition, filter.startTime(), filter.endTime(), DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                totalRemoved += tableDeleted;
+                if (resolvedType.isTimescaleDB() && tableDeleted > 0L) {
+                    recompressCompressedChunksInRangeQuietly(connection, p + table, filter.startTime(), filter.endTime(), cancellationCheck);
+                }
             }
             if (PostgresRollbackState.isRollbackTrackedTable(table)) {
                 checkCancelled(cancellationCheck);
@@ -232,8 +253,26 @@ public final class PostgresPurgeExecutor {
             String whereClause,
             int batchSize,
             CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        return deleteBatched(connection, fullTable, whereClause, 0L, 0L, batchSize, cancellationCheck);
+    }
+
+    /**
+     * Batched PostgreSQL {@code DELETE} with explicit outer {@code time} bounds so PG17 declarative
+     * partition pruning and TimescaleDB chunk exclusion prune the outer {@code DELETE} target statically.
+     */
+    public static long deleteBatched(
+            Connection connection,
+            String fullTable,
+            String whereClause,
+            long timeStartInclusive,
+            long timeEndExclusive,
+            int batchSize,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
         int limit = Math.max(1, batchSize);
-        String sql = "DELETE FROM " + fullTable + " WHERE (time, rowid) IN (SELECT time, rowid FROM " + fullTable
+        String outerTimeBound = buildOuterTimeBounds(timeStartInclusive, timeEndExclusive);
+        String sql = "DELETE FROM " + fullTable + " WHERE "
+                + (outerTimeBound.isEmpty() ? "" : outerTimeBound + " AND ")
+                + "(time, rowid) IN (SELECT time, rowid FROM " + fullTable
                 + " WHERE " + whereClause + " LIMIT " + limit + ")";
         long total = 0L;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -247,6 +286,19 @@ public final class PostgresPurgeExecutor {
             }
         }
         return total;
+    }
+
+    static String buildOuterTimeBounds(long timeStartInclusive, long timeEndExclusive) {
+        if (timeStartInclusive > 0L && timeEndExclusive > 0L) {
+            return "time >= " + timeStartInclusive + " AND time < " + timeEndExclusive;
+        }
+        if (timeEndExclusive > 0L) {
+            return "time < " + timeEndExclusive;
+        }
+        if (timeStartInclusive > 0L) {
+            return "time >= " + timeStartInclusive;
+        }
+        return "";
     }
 
     /**
@@ -311,14 +363,35 @@ public final class PostgresPurgeExecutor {
      * Batched orphan GC for {@code <prefix>skull_profile_map} and {@code <prefix>item_meta_map}.
      * Must only be invoked while Consumer writes are paused so in-memory {@link DeduplicationStore} caches can be
      * cleared safely without racing concurrent {@code WriteDictionary} inserts.
+     *
+     * <p>On TimescaleDB hypertables that already have compressed cold chunks, {@code item_meta_map} GC is skipped
+     * to prevent 4 unindexed full-hypertable {@code NOT EXISTS} scans from decompressing all cold chunks while
+     * Consumer writes are paused.
      */
     public static long gcOrphanedDedupMaps(Connection connection, String prefix, CancellationCheck cancellationCheck)
             throws SQLException, InterruptedException {
-        return gcOrphanedDedupMaps(connection, prefix, cancellationCheck, Database.deduplicationStore()::clearCaches);
+        return gcOrphanedDedupMaps(connection, ConfigHandler.databaseType, prefix, cancellationCheck, Database.deduplicationStore()::clearCaches);
+    }
+
+    public static long gcOrphanedDedupMaps(
+            Connection connection,
+            DatabaseType databaseType,
+            String prefix,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        return gcOrphanedDedupMaps(connection, databaseType, prefix, cancellationCheck, Database.deduplicationStore()::clearCaches);
     }
 
     static long gcOrphanedDedupMaps(
             Connection connection,
+            String prefix,
+            CancellationCheck cancellationCheck,
+            Runnable clearDictionaryCaches) throws SQLException, InterruptedException {
+        return gcOrphanedDedupMaps(connection, ConfigHandler.databaseType, prefix, cancellationCheck, clearDictionaryCaches);
+    }
+
+    static long gcOrphanedDedupMaps(
+            Connection connection,
+            DatabaseType databaseType,
             String prefix,
             CancellationCheck cancellationCheck,
             Runnable clearDictionaryCaches) throws SQLException, InterruptedException {
@@ -334,6 +407,12 @@ public final class PostgresPurgeExecutor {
             removed += deleteBatchedByKey(connection, skullMapTable, "id", skullOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
 
             checkCancelled(cancellationCheck);
+            if (shouldSkipItemMetaGcForCompressedChunks(connection, databaseType, p)) {
+                LOGGER.info("[HyperProtect] Skipping " + p + "item_meta_map orphan GC on TimescaleDB because compressed cold chunks exist "
+                        + "(avoids 4 unindexed full-hypertable cold-chunk decompression scans while Consumer is paused).");
+                return removed;
+            }
+
             String itemMapTable = p + "item_meta_map";
             String itemOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.meta_id = " + itemMapTable + ".id)"
                     + " AND NOT EXISTS (SELECT 1 FROM " + p + "container c WHERE c.meta_id = " + itemMapTable + ".id)"
@@ -346,6 +425,35 @@ public final class PostgresPurgeExecutor {
         finally {
             // Earlier batches may have committed even if a later DELETE fails or is cancelled.
             clearDictionaryCaches.run();
+        }
+    }
+
+    static boolean shouldSkipItemMetaGcForCompressedChunks(Connection connection, DatabaseType databaseType, String prefix) {
+        if (databaseType == null || !databaseType.isTimescaleDB()) {
+            return false;
+        }
+        String sql = "SELECT 1 FROM timescaledb_information.chunks "
+                + "WHERE hypertable_schema = current_schema() "
+                + "AND hypertable_name IN (?, ?, ?, ?) "
+                + "AND COALESCE(is_compressed, false) = true LIMIT 1";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            if (ps == null) {
+                return true;
+            }
+            String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+            ps.setString(1, lowerPrefix + "block");
+            ps.setString(2, lowerPrefix + "container");
+            ps.setString(3, lowerPrefix + "item");
+            ps.setString(4, lowerPrefix + "entity_container");
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs != null && rs.next();
+            }
+        }
+        catch (SQLException e) {
+            // Fail-safe: if chunk compression status cannot be verified on TimescaleDB, skip the cold-chunk scan.
+            LOGGER.warning("[HyperProtect] Unable to inspect TimescaleDB chunk compression state before item_meta_map GC ("
+                    + e.getMessage() + "); skipping item_meta_map GC to protect availability.");
+            return true;
         }
     }
 
@@ -451,6 +559,110 @@ public final class PostgresPurgeExecutor {
         try (PreparedStatement ps = connection.prepareStatement(sql);
                 ResultSet rs = ps.executeQuery()) {
             return rs != null && rs.next();
+        }
+    }
+
+    /**
+     * Recompresses a TimescaleDB compressed chunk after targeted DML deletes so columnstore staging rows
+     * do not accumulate unbounded bloat. Version-safe across TimescaleDB 2.15–2.26+; never fails the purge.
+     */
+    static boolean recompressTimescaleChunkQuietly(Connection connection, TimescaleChunk chunk) {
+        if (connection == null || chunk == null) {
+            return false;
+        }
+        if (chunk.chunkSchema() == null || chunk.chunkName() == null
+                || !SAFE_PG_IDENTIFIER.matcher(chunk.chunkSchema()).matches()
+                || !SAFE_PG_IDENTIFIER.matcher(chunk.chunkName()).matches()) {
+            return false;
+        }
+        String qualifiedChunk = chunk.chunkSchema() + "." + chunk.chunkName();
+        String[] candidates = {
+                "SELECT recompress_chunk(?::regclass)",
+                "CALL convert_to_columnstore(?::regclass, recompress => true)",
+                "SELECT compress_chunk(?::regclass, if_not_compressed => true)"
+        };
+        for (String sql : candidates) {
+            if (tryExecuteOptionalChunkSql(connection, sql, qualifiedChunk)) {
+                return true;
+            }
+        }
+        LOGGER.fine("Optional TimescaleDB chunk recompression skipped for " + qualifiedChunk);
+        return false;
+    }
+
+    private static boolean tryExecuteOptionalChunkSql(Connection connection, String sql, String qualifiedChunk) {
+        boolean useSavepoint = false;
+        Statement spStmt = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                spStmt = connection.createStatement();
+                if (spStmt != null) {
+                    spStmt.execute("SAVEPOINT hp_recompress_chunk");
+                    useSavepoint = true;
+                }
+            }
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (ps == null) {
+                    if (useSavepoint) {
+                        spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
+                    }
+                    return false;
+                }
+                ps.setString(1, qualifiedChunk);
+                ps.execute();
+            }
+            if (useSavepoint) {
+                spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
+            }
+            return true;
+        }
+        catch (SQLException e) {
+            if (useSavepoint && spStmt != null) {
+                try {
+                    spStmt.execute("ROLLBACK TO SAVEPOINT hp_recompress_chunk");
+                    spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
+                }
+                catch (SQLException ignored) {
+                }
+            }
+            return false;
+        }
+        finally {
+            if (spStmt != null) {
+                try {
+                    spStmt.close();
+                }
+                catch (SQLException ignored) {
+                }
+            }
+        }
+    }
+
+    private static void recompressCompressedChunksInRangeQuietly(
+            Connection connection,
+            String fullTable,
+            long startInclusive,
+            long endExclusive,
+            CancellationCheck cancellationCheck) throws InterruptedException {
+        if (endExclusive <= 0L) {
+            return;
+        }
+        List<TimescaleChunk> chunks;
+        try {
+            chunks = findTimescaleChunksBefore(connection, fullTable, endExclusive);
+        }
+        catch (SQLException ignored) {
+            return;
+        }
+        for (TimescaleChunk chunk : chunks) {
+            checkCancelled(cancellationCheck);
+            if (!chunk.compressed()) {
+                continue;
+            }
+            if (startInclusive > 0L && chunk.toExclusive() <= startInclusive) {
+                continue;
+            }
+            recompressTimescaleChunkQuietly(connection, chunk);
         }
     }
 

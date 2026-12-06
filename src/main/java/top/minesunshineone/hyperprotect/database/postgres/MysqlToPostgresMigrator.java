@@ -33,6 +33,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.Database;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
 
@@ -152,7 +153,10 @@ public final class MysqlToPostgresMigrator {
 
         try (HikariDataSource mysqlPool = new HikariDataSource(mysqlCfg);
                 Connection mysql = mysqlPool.getConnection();
-                Connection pg = ConfigHandler.hikariDataSource.getConnection()) {
+                Connection pg = Database.openMaintenanceConnection(true)) {
+            if (pg == null) {
+                throw new SQLException("Unable to open PostgreSQL maintenance connection for migration");
+            }
             execute(mysql, pg, ConfigHandler.prefix, ConfigHandler.databaseType.isTimescaleDB(), options, logger);
             if (!CANCEL_REQUESTED.get()) {
                 completed = true;

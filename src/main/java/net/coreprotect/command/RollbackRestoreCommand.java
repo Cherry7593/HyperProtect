@@ -420,7 +420,7 @@ public class RollbackRestoreCommand {
                                         return;
                                     }
                                 }
-                                try (Connection connection = Database.getConnection(false, 1000);
+                                try (Connection connection = Database.openMaintenanceConnection(false);
                                         Statement statement = connection == null ? null : connection.createStatement()) {
                                     int action = finalAction;
                                     Location location = locationFinal;

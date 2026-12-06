@@ -47,6 +47,8 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     public static final int DEFAULT_FLUSH_THRESHOLD = 1000;
     public static final int COPY_BINARY_MIN_ROWS = 64;
+    /** Maximum high-volume flushes amortized under a single cycle-level SAVEPOINT (~16k rows). */
+    public static final int MAX_REPLAY_CHUNKS_PER_SAVEPOINT = 16;
 
     private static final PostgresHiLoSequence SHARED_HI_LO = new PostgresHiLoSequence();
 
@@ -85,8 +87,16 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     private final DeduplicationStore.WriteDictionary dictionary;
     private record SkullRow(int rowId, long time, DeduplicationStore.SkullProfile profile) {}
+    private record ReplayChunk<T>(String tableName, List<T> rows, ChunkWriter<T> writer) {
+        void replay() throws SQLException {
+            writer.write(rows);
+        }
+    }
     private final java.util.ArrayDeque<Integer> skullIds = new java.util.ArrayDeque<>();
     private final List<SkullRow> skullBuffer = new ArrayList<>();
+    private final List<ReplayChunk<?>> cycleReplayLog = new ArrayList<>();
+    private boolean inTransaction = false;
+    private String cycleSavepointName = null;
     private int savepointCounter = 0;
 
     public PostgresCopyWriteBatch(Connection connection, DatabaseType databaseType) throws SQLException {
@@ -118,20 +128,28 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     @Override
     public void begin() throws Exception {
         clearBuffers();
+        cycleSavepointName = null;
+        cycleReplayLog.clear();
         delegate.begin();
+        inTransaction = true;
     }
 
     @Override
     public boolean commit() throws Exception {
         try {
             flushAllHighVolumeBuffers();
+            releaseCycleSavepoint();
         }
         catch (SQLException exception) {
             clearBuffers();
+            cycleSavepointName = null;
+            cycleReplayLog.clear();
+            inTransaction = false;
             delegate.rollback();
             throw exception;
         }
         boolean committed = delegate.commit();
+        inTransaction = false;
         dictionary.finished(committed && delegate.writesCommitted());
         return committed;
     }
@@ -159,20 +177,27 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     @Override
     public void rollback() {
         clearBuffers();
+        cycleSavepointName = null;
+        cycleReplayLog.clear();
+        inTransaction = false;
         delegate.rollback();
     }
 
     @Override
     public void executeAtomically(String name, Database.SavepointOperation operation) throws Exception {
         flushAllHighVolumeBuffers();
+        releaseCycleSavepoint();
         try {
             delegate.executeAtomically(name, () -> {
                 operation.execute();
                 flushAllHighVolumeBuffers();
+                releaseCycleSavepoint();
             });
         }
         catch (Exception exception) {
             clearBuffers();
+            cycleSavepointName = null;
+            cycleReplayLog.clear();
             throw exception;
         }
     }
@@ -221,7 +246,11 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         blockBuffer.add(new BlockRow(
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
-        flushBlocks();
+        // rowId is allocated client-side via Hi-Lo and no FK or same-tx SELECT requires premature
+        // visibility before executeAtomically/commit; preserve full binary COPY batches.
+        if (blockBuffer.size() >= flushThreshold) {
+            flushBlocks();
+        }
         return rowId;
     }
 
@@ -350,6 +379,9 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     @Override
     public void close() throws Exception {
         clearBuffers();
+        cycleSavepointName = null;
+        cycleReplayLog.clear();
+        inTransaction = false;
         delegate.close();
     }
 
@@ -424,10 +456,126 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     /**
-     * Executes a batch flush with SAVEPOINT binary-split isolation: if a multi-row batch fails due to a single bad row,
-     * rolls back to the savepoint and bisects the batch recursively so all valid rows still persist.
+     * Executes a high-volume batch flush without happy-path per-flush {@code SAVEPOINT} overhead while
+     * preserving 100% {@code 22*} poison-row isolation.
+     *
+     * <p><b>Subtransaction &amp; Recovery Invariant:</b>
+     * <ul>
+     *   <li>Outside an explicit transaction ({@code inTransaction == false}), executes {@code COPY}/{@code UNNEST}
+     *       directly with <b>0 savepoints</b> on the happy path; only on a {@code 22*} data exception does it bisect
+     *       recursively to isolate the bad row.</li>
+     *   <li>Inside a multi-table Consumer transaction ({@code inTransaction == true}), lazily establishes at most
+     *       <b>1 outer cycle savepoint</b> per window of {@value #MAX_REPLAY_CHUNKS_PER_SAVEPOINT} flushes
+     *       (~16,000 rows), reducing a 16k-row cycle from 16+ savepoints (32+ RTTs &amp; 16 subtx XIDs) to 1.</li>
+     *   <li>If any flush fails inside a transaction, rolls back to the cycle savepoint (keeping earlier
+     *       {@code delegate} writes intact) and clears uncommitted dictionary entries:
+     *       non-{@code 22*} systemic failures (e.g. {@code 40001}) propagate immediately; {@code 22*} data
+     *       exceptions replay prior good chunks in the window and bisect only the failing chunk via
+     *       {@link #bisectWithSavepoint}.</li>
+     * </ul>
      */
     <T> void flushWithBisect(String tableName, List<T> rows, ChunkWriter<T> writer) throws SQLException {
+        if (rows.isEmpty()) {
+            return;
+        }
+        if (!inTransaction) {
+            flushDirectWithAutoCommitBisect(tableName, rows, writer);
+            return;
+        }
+        ensureCycleSavepoint();
+        try {
+            writer.write(rows);
+            cycleReplayLog.add(new ReplayChunk<>(tableName, rows, writer));
+            if (cycleReplayLog.size() >= MAX_REPLAY_CHUNKS_PER_SAVEPOINT) {
+                releaseCycleSavepoint();
+            }
+            return;
+        }
+        catch (SQLException failure) {
+            rollbackAndReleaseCycleSavepoint(failure);
+            String state = failure.getSQLState();
+            if (state == null || !state.startsWith("22")) {
+                cycleReplayLog.clear();
+                throw failure;
+            }
+            List<ReplayChunk<?>> priorGoodChunks = new ArrayList<>(cycleReplayLog);
+            cycleReplayLog.clear();
+            for (ReplayChunk<?> prior : priorGoodChunks) {
+                prior.replay();
+            }
+            if (rows.size() == 1) {
+                LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
+                return;
+            }
+            int mid = rows.size() / 2;
+            bisectWithSavepoint(tableName, rows.subList(0, mid), writer);
+            bisectWithSavepoint(tableName, rows.subList(mid, rows.size()), writer);
+        }
+    }
+
+    private void ensureCycleSavepoint() throws SQLException {
+        if (cycleSavepointName != null) {
+            return;
+        }
+        String spName = "hp_hv_cycle_" + (++savepointCounter);
+        try (Statement sp = connection.createStatement()) {
+            sp.execute("SAVEPOINT " + spName);
+        }
+        cycleSavepointName = spName;
+    }
+
+    private void releaseCycleSavepoint() throws SQLException {
+        String spName = cycleSavepointName;
+        cycleSavepointName = null;
+        cycleReplayLog.clear();
+        if (spName == null) {
+            return;
+        }
+        try (Statement sp = connection.createStatement()) {
+            sp.execute("RELEASE SAVEPOINT " + spName);
+        }
+    }
+
+    private void rollbackAndReleaseCycleSavepoint(SQLException failure) throws SQLException {
+        String spName = cycleSavepointName;
+        cycleSavepointName = null;
+        if (spName == null) {
+            dictionary.finished(false);
+            return;
+        }
+        try (Statement sp = connection.createStatement()) {
+            sp.execute("ROLLBACK TO SAVEPOINT " + spName);
+            dictionary.finished(false);
+            sp.execute("RELEASE SAVEPOINT " + spName);
+        }
+        catch (SQLException rollbackError) {
+            failure.addSuppressed(rollbackError);
+            throw failure;
+        }
+    }
+
+    private <T> void flushDirectWithAutoCommitBisect(String tableName, List<T> rows, ChunkWriter<T> writer) throws SQLException {
+        try {
+            writer.write(rows);
+            return;
+        }
+        catch (SQLException failure) {
+            dictionary.finished(false);
+            String state = failure.getSQLState();
+            if (state == null || !state.startsWith("22")) {
+                throw failure;
+            }
+            if (rows.size() == 1) {
+                LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
+                return;
+            }
+        }
+        int mid = rows.size() / 2;
+        flushDirectWithAutoCommitBisect(tableName, rows.subList(0, mid), writer);
+        flushDirectWithAutoCommitBisect(tableName, rows.subList(mid, rows.size()), writer);
+    }
+
+    private <T> void bisectWithSavepoint(String tableName, List<T> rows, ChunkWriter<T> writer) throws SQLException {
         if (rows.isEmpty()) {
             return;
         }
@@ -449,8 +597,6 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                     failure.addSuppressed(rollbackError);
                     throw failure;
                 }
-                // Do not acknowledge a deadlock, missing partition/table, cancellation or
-                // connection failure as a batch of individually malformed events.
                 String state = failure.getSQLState();
                 if (state == null || !state.startsWith("22")) {
                     throw failure;
@@ -462,8 +608,8 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             }
         }
         int mid = rows.size() / 2;
-        flushWithBisect(tableName, rows.subList(0, mid), writer);
-        flushWithBisect(tableName, rows.subList(mid, rows.size()), writer);
+        bisectWithSavepoint(tableName, rows.subList(0, mid), writer);
+        bisectWithSavepoint(tableName, rows.subList(mid, rows.size()), writer);
     }
 
     private void writeBlocksChunk(List<BlockRow> rows) throws SQLException {

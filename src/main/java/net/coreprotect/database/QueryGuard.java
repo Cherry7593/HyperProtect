@@ -45,6 +45,19 @@ public final class QueryGuard {
     }
 
     /**
+     * Aligns the concurrent read permit budget with the configured read-only Hikari pool size
+     * so excess concurrent queries fail fast instead of stalling behind Hikari's connection queue.
+     */
+    public static void alignWithReadPoolSize(int readPoolSize) {
+        int clamped = Math.max(1, Math.min(32, readPoolSize));
+        if (clamped == maxConcurrentQueries) {
+            return;
+        }
+        maxConcurrentQueries = clamped;
+        readPermits = new Semaphore(clamped, true);
+    }
+
+    /**
      * Acquires a concurrent read permit, waiting up to {@code timeoutMillis} before rejecting.
      *
      * @throws QueryBusyException if the read concurrency budget is exhausted
@@ -132,6 +145,120 @@ public final class QueryGuard {
 
     public static PreparedStatement prepareRead(Connection connection, String sql) throws SQLException {
         return prepareRead(connection, sql, DEFAULT_QUERY_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Prepares a forward-only, read-only statement with an explicit fetch size for server-side cursor
+     * streaming. On PostgreSQL (pgjdbc), callers should wrap execution in {@link #beginStreamingRead(Connection)}
+     * or {@link #withStreamingRead(Connection, SqlFunction)} so {@code autoCommit} is {@code false} while the
+     * cursor is open; otherwise pgjdbc silently buffers the entire result set in memory.
+     */
+    public static PreparedStatement prepareStreamingRead(Connection connection, String sql, int timeoutSeconds, int fetchSize) throws SQLException {
+        PreparedStatement statement;
+        try {
+            statement = connection.prepareStatement(sql, java.sql.ResultSet.TYPE_FORWARD_ONLY, java.sql.ResultSet.CONCUR_READ_ONLY);
+        }
+        catch (SQLFeatureNotSupportedException unsupported) {
+            statement = connection.prepareStatement(sql);
+        }
+        if (timeoutSeconds > 0) {
+            applyTimeout(statement, timeoutSeconds);
+        }
+        int resolvedFetch = fetchSize > 0 ? fetchSize : DEFAULT_FETCH_SIZE;
+        try {
+            statement.setFetchSize(resolvedFetch);
+        }
+        catch (SQLException ignored) {
+            // Driver rejected fetch size hint; continue safely.
+        }
+        return statement;
+    }
+
+    public static PreparedStatement prepareStreamingRead(Connection connection, String sql, int timeoutSeconds) throws SQLException {
+        return prepareStreamingRead(connection, sql, timeoutSeconds, DEFAULT_FETCH_SIZE);
+    }
+
+    /**
+     * Enters a pgjdbc-compatible streaming cursor scope by disabling {@code autoCommit} when it was enabled.
+     * Closing the returned {@link StreamingScope} ends the read transaction cleanly and restores the previous
+     * {@code autoCommit} setting so the connection never leaks an open transaction back to HikariCP.
+     */
+    public static StreamingScope beginStreamingRead(Connection connection) throws SQLException {
+        if (connection == null) {
+            return new StreamingScope(null, false);
+        }
+        boolean previousAutoCommit = connection.getAutoCommit();
+        if (previousAutoCommit) {
+            connection.setAutoCommit(false);
+        }
+        return new StreamingScope(connection, previousAutoCommit);
+    }
+
+    /**
+     * Runs {@code work} inside a {@link #beginStreamingRead(Connection)} scope so pgjdbc honours
+     * {@link Statement#setFetchSize(int)} via server-side portal cursors and restores {@code autoCommit} on exit.
+     */
+    public static <T> T withStreamingRead(Connection connection, SqlFunction<T> work) throws SQLException {
+        try (StreamingScope ignored = beginStreamingRead(connection)) {
+            return work.execute(connection);
+        }
+    }
+
+    @FunctionalInterface
+    public interface SqlFunction<T> {
+        T execute(Connection connection) throws SQLException;
+    }
+
+    public static final class StreamingScope implements AutoCloseable {
+        private final Connection connection;
+        private final boolean restoreAutoCommit;
+        private boolean closed;
+
+        private StreamingScope(Connection connection, boolean restoreAutoCommit) {
+            this.connection = connection;
+            this.restoreAutoCommit = restoreAutoCommit;
+        }
+
+        @Override
+        public void close() throws SQLException {
+            if (closed || connection == null || !restoreAutoCommit) {
+                closed = true;
+                return;
+            }
+            closed = true;
+            if (connection.isClosed()) {
+                return;
+            }
+            SQLException failure = null;
+            try {
+                connection.commit();
+            }
+            catch (SQLException commitError) {
+                failure = commitError;
+                try {
+                    connection.rollback();
+                }
+                catch (SQLException rollbackError) {
+                    failure.addSuppressed(rollbackError);
+                }
+            }
+            finally {
+                try {
+                    connection.setAutoCommit(true);
+                }
+                catch (SQLException restoreError) {
+                    if (failure == null) {
+                        failure = restoreError;
+                    }
+                    else {
+                        failure.addSuppressed(restoreError);
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
+            }
+        }
     }
 
     public static RowBudget newRowBudget(int maxRows, long maxEstimatedBytes) {

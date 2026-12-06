@@ -39,6 +39,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     private static final int CHAT_BATCH = 7;
     private static final int COMMAND_BATCH = 8;
     private static final int SESSION_BATCH = 9;
+    private static final int ENTITY_INTERACTION_BATCH = 10;
     private static final int MATERIAL_BATCH = 11;
     private static final int ART_BATCH = 12;
     private static final int ENTITY_MAP_BATCH = 13;
@@ -69,7 +70,6 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     private PreparedStatement entitySpawnBlockLinkStatement;
     private PreparedStatement entitySpawnCheckpointStatement;
     private PreparedStatement entitySpawnCheckpointStateStatement;
-    private PreparedStatement entityInteractionStatement;
     private PreparedStatement usernameHistoryStatement;
     private PreparedStatement usernameHistoryInsertStatement;
     private PreparedStatement databaseLockStatement;
@@ -758,28 +758,19 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addEntityInteraction(int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int action, byte[] metadata, int rolledBack) throws Exception {
-        if (entityInteractionStatement == null) {
-            entityInteractionStatement = own(Database.prepareStatement(connection, Database.ENTITY_INTERACTION, false, tables, databaseType));
-        }
-        entityInteractionStatement.setInt(1, time);
-        entityInteractionStatement.setInt(2, userId);
-        entityInteractionStatement.setInt(3, entitySpawnRowId);
-        entityInteractionStatement.setInt(4, worldId);
-        entityInteractionStatement.setInt(5, x);
-        entityInteractionStatement.setInt(6, adaptY("entity_interaction", y));
-        entityInteractionStatement.setInt(7, z);
-        entityInteractionStatement.setInt(8, type);
-        entityInteractionStatement.setInt(9, action);
-        if (metadata == null) {
-            entityInteractionStatement.setNull(10, Types.BINARY);
-        }
-        else {
-            entityInteractionStatement.setBytes(10, metadata);
-        }
-        entityInteractionStatement.setInt(11, rolledBack);
-        if (entityInteractionStatement.executeUpdate() != 1) {
-            throw new SQLException("Entity interaction insert did not insert one row");
-        }
+        PreparedStatement statement = batchStatement(Database.ENTITY_INTERACTION, ENTITY_INTERACTION_BATCH);
+        statement.setInt(1, time);
+        statement.setInt(2, userId);
+        statement.setInt(3, entitySpawnRowId);
+        statement.setInt(4, worldId);
+        statement.setInt(5, x);
+        statement.setInt(6, adaptY("entity_interaction", y));
+        statement.setInt(7, z);
+        statement.setInt(8, type);
+        statement.setInt(9, action);
+        setNullableBytes(statement, 10, metadata);
+        statement.setInt(11, rolledBack);
+        addBatch(ENTITY_INTERACTION_BATCH);
     }
 
     @Override

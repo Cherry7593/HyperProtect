@@ -21,7 +21,9 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Logger;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 
@@ -38,6 +40,7 @@ import net.coreprotect.consumer.process.Process;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import net.coreprotect.language.Phrase;
@@ -96,6 +99,8 @@ public class Database extends Queue {
     private static volatile RelationalDatabaseLock activeRelationalLock;
     private static volatile PostgresAdvisoryLock activePostgresAdvisoryLock;
     private static volatile boolean migrationLeaseActive;
+    private static final AtomicBoolean AUTO_PURGE_RUNNING = new AtomicBoolean(false);
+    private static final Logger LOGGER = Logger.getLogger("HyperProtect");
 
     static {
         SQL_QUERIES.put(SIGN, "INSERT INTO %sprefix%sign (time, %user%, wid, x, y, z, action, color, color_secondary, data, waxed, face, line_1, line_2, line_3, line_4, line_5, line_6, line_7, line_8) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
@@ -526,6 +531,64 @@ public class Database extends Queue {
                 && !ConfigHandler.hikariDataSource.isClosed();
     }
 
+    public static Connection openMaintenanceConnection() {
+        return openMaintenanceConnection(false);
+    }
+
+    /**
+     * Opens a dedicated connection for long-running maintenance, purge, migration, or rollback reads.
+     * On PostgreSQL / TimescaleDB this opens a direct JDBC connection outside the 4-connection Consumer
+     * write pool with {@code socketTimeout=0}, {@code statement_timeout=0}, {@code jit=off},
+     * {@code plan_cache_mode=force_custom_plan} (and {@code timescaledb.enable_chunk_skipping=on} on TimescaleDB).
+     * On non-PostgreSQL backends, falls back cleanly to {@link #getConnection(boolean, int)}.
+     */
+    public static Connection openMaintenanceConnection(boolean force) {
+        if (!databaseAccessAllowed(force)) {
+            return null;
+        }
+        DatabaseType type = ConfigHandler.databaseType;
+        if (type == null || !type.isPostgreSQL()) {
+            return getConnection(force, 1000);
+        }
+        try {
+            Consumer.lockDatabaseAccess();
+            try {
+                if (!databaseAccessAllowed(force)) {
+                    return null;
+                }
+                Connection connection = openDirectPostgresMaintenanceConnection(type);
+                if (connection != null) {
+                    registerConnection(connection);
+                    ConfigHandler.databaseReachable = true;
+                }
+                return connection;
+            }
+            finally {
+                Consumer.unlockDatabaseAccess();
+            }
+        }
+        catch (Exception exception) {
+            ConfigHandler.databaseReachable = false;
+            ErrorReporter.report(exception);
+            return null;
+        }
+    }
+
+    private static Connection openDirectPostgresMaintenanceConnection(DatabaseType type) throws SQLException {
+        String url = ConfigHandler.postgresJdbcUrl();
+        Properties properties = ConfigHandler.postgresMaintenanceProperties(type);
+        try {
+            return DriverManager.getConnection(url, properties);
+        }
+        catch (SQLException exception) {
+            if (type == DatabaseType.POSTGRESQL_TIMESCALEDB && ConfigHandler.isUnrecognizedPostgresGucError(exception)) {
+                Properties fallback = ConfigHandler.postgresMaintenanceProperties(DatabaseType.POSTGRESQL);
+                return DriverManager.getConnection(url, fallback);
+            }
+            throw exception;
+        }
+    }
+
     public static Connection openRelationalLockConnection() throws SQLException {
         DatabaseType type = ConfigHandler.databaseType;
         if (type == null) {
@@ -734,6 +797,7 @@ public class Database extends Queue {
             }
             finally {
                 ConfigHandler.readOnlyHikariDataSource = null;
+                ConfigHandler.clearReadOnlyPoolMode();
             }
         }
         if (ConfigHandler.hikariDataSource != null) {
@@ -1092,6 +1156,84 @@ public class Database extends Queue {
                 PostgresSchema.SchemaOptions.defaults(true));
     }
 
+    /**
+     * Executes scheduled online auto-purge when {@code auto-purge} is enabled on PostgreSQL / TimescaleDB.
+     * Runs on a dedicated maintenance connection without pausing the Consumer write loop.
+     */
+    public static void runAutoPurgeIfEnabled() {
+        Config global = Config.getGlobal();
+        long retentionSeconds = global != null ? global.autoPurgeRetentionSeconds() : 0L;
+        DatabaseType dbType = ConfigHandler.databaseType;
+        if (retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
+                || dbType == null || !dbType.isPostgreSQL()
+                || !ConfigHandler.serverRunning
+                || ConfigHandler.purgeRunning
+                || ConfigHandler.converterRunning
+                || ConfigHandler.migrationRunning
+                || Consumer.isPersistenceHalted()
+                || Consumer.isDatabaseReloadBlocked()) {
+            return;
+        }
+        if (!AUTO_PURGE_RUNNING.compareAndSet(false, true)) {
+            return;
+        }
+        try (Connection connection = openMaintenanceConnection(false)) {
+            if (connection == null) {
+                return;
+            }
+            PostgresPurgeExecutor.PurgeSummary summary = runAutoPurge(
+                    connection,
+                    dbType,
+                    ConfigHandler.prefix,
+                    retentionSeconds,
+                    System.currentTimeMillis() / 1000L,
+                    () -> {
+                        if (!ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
+                            throw new InterruptedException("Scheduled auto-purge interrupted");
+                        }
+                    });
+            if (summary != null) {
+                long purged = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
+                if (purged > 0L) {
+                    ConfigHandler.autoPurgeRowsPurged.addAndGet(purged);
+                    LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + summary.chunksOrPartitionsDropped()
+                            + " expired slices, deleted " + summary.rowsDeleted()
+                            + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
+                }
+            }
+        }
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
+        }
+        finally {
+            AUTO_PURGE_RUNNING.set(false);
+        }
+    }
+
+    public static PostgresPurgeExecutor.PurgeSummary runAutoPurge(
+            Connection connection,
+            DatabaseType databaseType,
+            String prefix,
+            long retentionSeconds,
+            long nowEpochSeconds,
+            PostgresPurgeExecutor.CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        if (connection == null || databaseType == null || !databaseType.isPostgreSQL()
+                || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS) {
+            return null;
+        }
+        long cutoff = nowEpochSeconds - retentionSeconds;
+        if (cutoff <= 0L) {
+            return null;
+        }
+        PurgeFilter filter = new PurgeFilter(
+                0L, cutoff, 0, null,
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), false);
+        return PostgresPurgeExecutor.executeOnlinePurge(connection, databaseType, prefix, filter, cancellationCheck);
+    }
+
     private static void createPostgreSQLTables(String prefix, Connection forceConnection, DatabaseType databaseType, boolean purge, boolean createIndexes) {
         try (Connection openedConnection = forceConnection == null ? Database.getConnection(true, true, true, 0) : null) {
             Connection connection = forceConnection == null ? openedConnection : forceConnection;
@@ -1102,6 +1244,9 @@ public class Database extends Queue {
             PostgresSchema.InitializationResult result = PostgresSchema.initialize(connection, prefix, databaseType, options, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();
+            }
+            if (forceConnection == null) {
+                ConfigHandler.reconfigurePostgresReadOnlyPoolIfNeeded(result.effectiveMode());
             }
             if (!purge && forceConnection == null) {
                 try (Statement statement = connection.createStatement()) {

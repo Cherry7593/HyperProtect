@@ -20,6 +20,7 @@ import net.coreprotect.CoreProtect;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.command.CommandThrottle;
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
 import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
@@ -422,6 +423,18 @@ public class CacheHandler implements Runnable {
         else if (databaseType == DatabaseType.POSTGRESQL) {
             asyncExecutor.accept(Database::ensureNativePartitions);
         }
+        Config global = Config.getGlobal();
+        dispatchPeriodicAutoPurge(tick, databaseType, global != null ? global.autoPurgeRetentionSeconds() : 0L, asyncExecutor);
+    }
+
+    public static void dispatchPeriodicAutoPurge(int tick, DatabaseType databaseType, long retentionSeconds, Consumer<Runnable> asyncExecutor) {
+        if (tick <= 0 || tick % POSTGRES_MAINTENANCE_INTERVAL_TICKS != 0
+                || databaseType == null || !databaseType.isPostgreSQL()
+                || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
+                || asyncExecutor == null) {
+            return;
+        }
+        asyncExecutor.accept(Database::runAutoPurgeIfEnabled);
     }
 
     private static void cleanupEntityBlockMapper() {

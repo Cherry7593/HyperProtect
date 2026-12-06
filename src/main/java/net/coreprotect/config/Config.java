@@ -28,6 +28,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 
 import net.coreprotect.CoreProtect;
+import net.coreprotect.command.parser.TimeParser;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.thread.Scheduler;
@@ -78,9 +79,11 @@ public class Config {
     public String POSTGRES_USERNAME;
     public String POSTGRES_PASSWORD;
     public String POSTGRES_SSL_MODE;
+    public boolean POSTGRES_ASYNC_COMMIT = true;
     public String LANGUAGE;
     public String AUTO_PURGE;
     public String AUTO_PURGE_TIME;
+    public long AUTO_PURGE_RETENTION_SECONDS;
     public boolean ENABLE_SSL;
     public boolean MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
     public boolean HOVER_EVENTS;
@@ -158,6 +161,7 @@ public class Config {
         DEFAULT_VALUES.put("postgresql-username", "hyperprotect");
         DEFAULT_VALUES.put("postgresql-password", "");
         DEFAULT_VALUES.put("postgresql-sslmode", "prefer");
+        DEFAULT_VALUES.put("postgres-async-commit", "true");
         DEFAULT_VALUES.put("language", "zh-cn");
         DEFAULT_VALUES.put("auto-purge", "false");
         DEFAULT_VALUES.put("check-updates", "false");
@@ -210,6 +214,7 @@ public class Config {
         HEADERS.put("table-prefix", new String[] { "# 数据表前缀" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）" });
         HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）" });
+        HEADERS.put("postgres-async-commit", new String[] { "# PostgreSQL 异步提交（synchronous_commit=off）：约 600ms WAL 刷盘窗口，零数据库损坏风险，显著提升写入吞吐" });
         HEADERS.put("language", new String[] { "# 语言：zh-cn | zh-tw | en" });
         HEADERS.put("auto-purge", new String[] { "# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）" });
         HEADERS.put("check-updates", new String[] { "# 启动检查更新" });
@@ -294,9 +299,11 @@ public class Config {
                 ? envPgPassword
                 : this.getCredentialString("postgresql-password");
         this.POSTGRES_SSL_MODE = this.getString("postgresql-sslmode", "prefer");
+        this.POSTGRES_ASYNC_COMMIT = this.getBooleanAny(true, "postgres-async-commit", "postgresql-async-commit");
         this.LANGUAGE = this.getString("language");
         this.AUTO_PURGE = this.getString("auto-purge");
         this.AUTO_PURGE_TIME = this.getString("auto-purge-time");
+        this.AUTO_PURGE_RETENTION_SECONDS = parseAutoPurgeRetentionSeconds(this.AUTO_PURGE, this.AUTO_PURGE_TIME);
         this.CHECK_UPDATES = this.getBoolean("check-updates");
         this.ERROR_REPORTING = this.getBoolean("error-reporting");
         this.API_ENABLED = this.getBoolean("api-enabled");
@@ -387,6 +394,58 @@ public class Config {
                 || normalized.equals("1")
                 || normalized.equals("yes")
                 || normalized.equals("y");
+    }
+
+    public static final long MIN_AUTO_PURGE_RETENTION_SECONDS = 86_400L; // 24 hours safety floor
+
+    /**
+     * Parses {@code auto-purge} (e.g. {@code 30d}, {@code 90d}, {@code 12w}, {@code 6mo}, or {@code false})
+     * and legacy {@code auto-purge: true} + {@code auto-purge-time: 30d} into whole retention seconds.
+     * Returns {@code 0} when disabled or invalid (or below the 24-hour safety floor).
+     */
+    public static long parseAutoPurgeRetentionSeconds(final String autoPurgeRaw, final String legacyAutoPurgeTimeRaw) {
+        if (isBlank(autoPurgeRaw)) {
+            return 0L;
+        }
+        final String normalized = autoPurgeRaw.strip().toLowerCase(Locale.ROOT);
+        if (normalized.equals("false") || normalized.equals("off") || normalized.equals("0")
+                || normalized.equals("no") || normalized.equals("none") || normalized.equals("disabled")) {
+            return 0L;
+        }
+        String spec = normalized;
+        if (normalized.equals("true") || normalized.equals("on") || normalized.equals("yes")) {
+            if (isBlank(legacyAutoPurgeTimeRaw)) {
+                return 0L;
+            }
+            spec = legacyAutoPurgeTimeRaw.strip().toLowerCase(Locale.ROOT);
+        }
+        long seconds;
+        if (spec.matches("\\d+")) {
+            try {
+                seconds = Math.multiplyExact(Long.parseLong(spec), 86_400L);
+            }
+            catch (ArithmeticException | NumberFormatException ignored) {
+                seconds = 0L;
+            }
+        }
+        else {
+            seconds = TimeParser.parseDurationSeconds(spec);
+        }
+        if (seconds <= 0L) {
+            java.util.logging.Logger.getLogger("HyperProtect")
+                    .warning("auto-purge: invalid duration '" + autoPurgeRaw + "'; auto-purge disabled");
+            return 0L;
+        }
+        if (seconds < MIN_AUTO_PURGE_RETENTION_SECONDS) {
+            java.util.logging.Logger.getLogger("HyperProtect")
+                    .warning("auto-purge: duration '" + autoPurgeRaw + "' is below the 24h safety minimum; auto-purge disabled");
+            return 0L;
+        }
+        return seconds;
+    }
+
+    public long autoPurgeRetentionSeconds() {
+        return this.AUTO_PURGE_RETENTION_SECONDS;
     }
 
     TablePrefix validatedTablePrefix() {

@@ -75,6 +75,7 @@ import net.coreprotect.database.ConsumerWriteBatch.ReferenceKind;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseMappingCache;
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.RelationalConsumerWriteBatch;
 import net.coreprotect.database.RelationalDatabaseLock;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
@@ -147,6 +148,7 @@ public class ConfigHandler {
     public static String postgresUsername = "postgres";
     private static String postgresPassword = "";
     public static String postgresSslMode = "prefer";
+    public static boolean postgresAsyncCommit = true;
     public static String prefix = "hp_";
     public static String prefixConfig = "hp_";
     public static int maximumPoolSize = 10;
@@ -200,6 +202,7 @@ public class ConfigHandler {
 
     public static HikariDataSource hikariDataSource = null;
     public static HikariDataSource readOnlyHikariDataSource = null;
+    private static volatile DatabaseType postgresReadOnlyPoolMode = null;
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
     public static final boolean isFolia = VersionUtils.isFolia();
@@ -1522,7 +1525,9 @@ public class ConfigHandler {
         ConfigHandler.postgresUsername = global.POSTGRES_USERNAME;
         ConfigHandler.postgresPassword = global.POSTGRES_PASSWORD;
         ConfigHandler.postgresSslMode = global.POSTGRES_SSL_MODE;
+        ConfigHandler.postgresAsyncCommit = global.POSTGRES_ASYNC_COMMIT;
         ConfigHandler.maximumPoolSize = global.MAXIMUM_POOL_SIZE;
+        QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
         String previousPrefix = ConfigHandler.prefix;
         ConfigHandler.prefixConfig = validatedPrefix;
         ConfigHandler.prefix = validatedPrefix;
@@ -1732,7 +1737,8 @@ public class ConfigHandler {
 
     public static final long HIKARI_MAX_LIFETIME_MS = 1_200_000L; // 20 minutes (15-25 min optimal window)
     public static final long HIKARI_KEEPALIVE_MS = 300_000L; // 5 minutes
-    public static final int READ_STATEMENT_TIMEOUT_MS = 15_000;
+    /** Server-side read statement_timeout (35s): unblocks #summary (30s JDBC queryTimeout) while normal lookups enforce 15s via QueryGuard. */
+    public static final int READ_STATEMENT_TIMEOUT_MS = 35_000;
     public static final int READ_LOCK_TIMEOUT_MS = 5_000;
     public static final int READ_IDLE_IN_TX_TIMEOUT_MS = 30_000;
     /** PG read socketTimeout (seconds): strictly greater than statement_timeout (+10s headroom) so PG aborts cleanly server-side. */
@@ -1855,6 +1861,61 @@ public class ConfigHandler {
         return properties;
     }
 
+    public static String buildPostgresWriteOptions(boolean asyncCommit) {
+        StringBuilder options = new StringBuilder();
+        options.append("-c idle_in_transaction_session_timeout=").append(WRITE_IDLE_IN_TX_TIMEOUT_MS);
+        if (asyncCommit) {
+            options.append(" -c synchronous_commit=off");
+        }
+        return options.toString();
+    }
+
+    public static String buildPostgresReadOnlyOptions(DatabaseType mode) {
+        StringBuilder options = new StringBuilder();
+        options.append("-c jit=off")
+                .append(" -c plan_cache_mode=force_custom_plan")
+                .append(" -c statement_timeout=").append(READ_STATEMENT_TIMEOUT_MS)
+                .append(" -c lock_timeout=").append(READ_LOCK_TIMEOUT_MS)
+                .append(" -c idle_in_transaction_session_timeout=").append(READ_IDLE_IN_TX_TIMEOUT_MS);
+        if (mode == DatabaseType.POSTGRESQL_TIMESCALEDB) {
+            options.append(" -c timescaledb.enable_chunk_skipping=on");
+        }
+        return options.toString();
+    }
+
+    public static String buildPostgresMaintenanceOptions(DatabaseType mode) {
+        StringBuilder options = new StringBuilder();
+        options.append("-c jit=off")
+                .append(" -c plan_cache_mode=force_custom_plan")
+                .append(" -c statement_timeout=0");
+        if (mode == DatabaseType.POSTGRESQL_TIMESCALEDB) {
+            options.append(" -c timescaledb.enable_chunk_skipping=on");
+        }
+        return options.toString();
+    }
+
+    public static Properties postgresMaintenanceProperties() {
+        return postgresMaintenanceProperties(ConfigHandler.databaseType);
+    }
+
+    public static Properties postgresMaintenanceProperties(DatabaseType mode) {
+        Properties properties = postgresConnectionProperties();
+        properties.setProperty("ApplicationName", "HyperProtect-Maintenance");
+        properties.setProperty("socketTimeout", "0");
+        properties.setProperty("options", buildPostgresMaintenanceOptions(mode));
+        return properties;
+    }
+
+    public static boolean isUnrecognizedPostgresGucError(Throwable failure) {
+        return Throwables.anyMatch(failure, current -> {
+            if (current instanceof SQLException sqlException && "42704".equals(sqlException.getSQLState())) {
+                return true;
+            }
+            String message = current.getMessage();
+            return message != null && message.toLowerCase(Locale.ROOT).contains("unrecognized configuration parameter");
+        });
+    }
+
     public static HikariConfig createPostgresHikariConfig() {
         HikariConfig config = new HikariConfig();
         config.setDriverClassName(org.postgresql.Driver.class.getName());
@@ -1870,13 +1931,16 @@ public class ConfigHandler {
         props.remove("user");
         props.remove("password");
         props.setProperty("ApplicationName", "HyperProtect-Write");
-        props.setProperty("options",
-                "-c idle_in_transaction_session_timeout=" + WRITE_IDLE_IN_TX_TIMEOUT_MS);
+        props.setProperty("options", buildPostgresWriteOptions(postgresAsyncCommit));
         config.setDataSourceProperties(props);
         return config;
     }
 
     public static HikariConfig createPostgresReadOnlyHikariConfig() {
+        return createPostgresReadOnlyHikariConfig(ConfigHandler.databaseType);
+    }
+
+    public static HikariConfig createPostgresReadOnlyHikariConfig(DatabaseType mode) {
         HikariConfig config = new HikariConfig();
         config.setDriverClassName(org.postgresql.Driver.class.getName());
         config.setPoolName("HyperProtect-PostgreSQL-Read");
@@ -1894,12 +1958,53 @@ public class ConfigHandler {
         props.setProperty("ApplicationName", "HyperProtect-Read");
         props.setProperty("socketTimeout", Integer.toString(READ_SOCKET_TIMEOUT_SECONDS));
         props.setProperty("cancelSignalTimeout", "5");
-        props.setProperty("options",
-                "-c statement_timeout=" + READ_STATEMENT_TIMEOUT_MS
-                        + " -c lock_timeout=" + READ_LOCK_TIMEOUT_MS
-                        + " -c idle_in_transaction_session_timeout=" + READ_IDLE_IN_TX_TIMEOUT_MS);
+        props.setProperty("options", buildPostgresReadOnlyOptions(mode));
         config.setDataSourceProperties(props);
         return config;
+    }
+
+    public static void clearReadOnlyPoolMode() {
+        postgresReadOnlyPoolMode = null;
+    }
+
+    /**
+     * Reconfigures the PostgreSQL read-only Hikari pool after {@code PostgresSchema.initialize(...)} resolves
+     * {@code effectiveMode}. Initial pool bootstrap uses native PG17-safe options so a missing TimescaleDB
+     * extension never crashes startup; once TimescaleDB is confirmed, this swaps in a pool with
+     * {@code timescaledb.enable_chunk_skipping=on} (falling back cleanly if the server runs TimescaleDB &lt; 2.17.1).
+     */
+    public static synchronized void reconfigurePostgresReadOnlyPoolIfNeeded(DatabaseType effectiveMode) {
+        if (effectiveMode == null || !effectiveMode.isPostgreSQL()) {
+            return;
+        }
+        HikariDataSource current = ConfigHandler.readOnlyHikariDataSource;
+        if (current == null || current.isClosed()) {
+            return;
+        }
+        if (postgresReadOnlyPoolMode == effectiveMode) {
+            return;
+        }
+        HikariDataSource replacement;
+        try {
+            replacement = new HikariDataSource(createPostgresReadOnlyHikariConfig(effectiveMode));
+        }
+        catch (RuntimeException e) {
+            if (effectiveMode == DatabaseType.POSTGRESQL_TIMESCALEDB && isUnrecognizedPostgresGucError(e)) {
+                java.util.logging.Logger.getLogger("HyperProtect").warning(
+                        "TimescaleDB server does not recognize timescaledb.enable_chunk_skipping; keeping standard PG read pool options.");
+                postgresReadOnlyPoolMode = DatabaseType.POSTGRESQL;
+                return;
+            }
+            throw e;
+        }
+        ConfigHandler.readOnlyHikariDataSource = replacement;
+        postgresReadOnlyPoolMode = effectiveMode;
+        try {
+            current.close();
+        }
+        catch (Exception closeError) {
+            ErrorReporter.report(closeError);
+        }
     }
 
     private static boolean initializeDatabase(boolean startup) throws SQLException {
@@ -1907,13 +2012,17 @@ public class ConfigHandler {
     }
 
     private static boolean initializeDatabase(boolean startup, boolean createIndexes) throws SQLException {
+        QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
         if (ConfigHandler.databaseType.isMySQL()) {
             ConfigHandler.hikariDataSource = new HikariDataSource(createMysqlHikariConfig());
             ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createMysqlReadOnlyHikariConfig());
+            postgresReadOnlyPoolMode = null;
         }
         else {
             ConfigHandler.hikariDataSource = new HikariDataSource(createPostgresHikariConfig());
-            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createPostgresReadOnlyHikariConfig());
+            // Start with native PG17-safe read pool options until PostgresSchema.initialize confirms TimescaleDB.
+            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createPostgresReadOnlyHikariConfig(DatabaseType.POSTGRESQL));
+            postgresReadOnlyPoolMode = DatabaseType.POSTGRESQL;
         }
         return initializeSchema(startup, createIndexes);
     }

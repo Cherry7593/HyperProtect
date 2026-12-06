@@ -531,7 +531,7 @@ public class PurgeCommand {
             }
             for (int i = 0; i <= 5; i++) {
                 requirePurgeNotCancelled();
-                connection = Database.getConnection(false, 500);
+                connection = Database.openMaintenanceConnection(false);
                 if (connection != null) {
                     break;
                 }
@@ -599,6 +599,7 @@ public class PurgeCommand {
                 else if (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
                     removed = PostgresPurgeExecutor.executeScopedPurge(
                             connection,
+                            ConfigHandler.databaseType,
                             retainedPrefix,
                             filter,
                             ConfigHandler.databaseTables,
@@ -621,7 +622,7 @@ public class PurgeCommand {
                 boolean pgDedupGcRan = false;
                 if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL() && consumerPaused) {
                     removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
-                            connection, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
+                            connection, ConfigHandler.databaseType, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
                     pgDedupGcRan = true;
                 }
                 deletesCompleted = true;

@@ -17,6 +17,8 @@ postgresql-username: hyperprotect
 postgresql-password: ""
 # TLS 模式：disable | allow | prefer | require | verify-ca | verify-full
 postgresql-sslmode: prefer
+# PostgreSQL 异步提交（synchronous_commit=off）：仅在数据库宿主机意外断电时存在约 600ms WAL 刷盘窗口，零数据库损坏风险，可大幅提升写入吞吐
+postgres-async-commit: true
 
 # TimescaleDB 转冷压缩期限（不删历史）：auto 按近一天的数据量和数据库内存调整；也可填 12h、3d。
 timescaledb-hot-window: auto

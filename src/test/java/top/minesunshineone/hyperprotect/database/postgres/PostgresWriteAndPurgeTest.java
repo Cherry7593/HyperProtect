@@ -10,11 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -24,14 +27,23 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 import java.util.UUID;
+
+import com.zaxxer.hikari.HikariConfig;
 
 import org.junit.jupiter.api.Test;
 
 import net.coreprotect.command.PurgeCommand;
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
+import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.RelationalConsumerWriteBatch;
+import net.coreprotect.database.TablePrefix;
+import net.coreprotect.thread.CacheHandler;
 
 class PostgresWriteAndPurgeTest {
 
@@ -469,10 +481,13 @@ class PostgresWriteAndPurgeTest {
         assertTrue(executedSql.stream().anyMatch(s -> s.contains("UNION ALL") && s.contains("es.block_rowid IS NOT NULL") && s.contains("es.kill_rowid IS NOT NULL")));
         assertFalse(executedSql.stream().anyMatch(s -> s.contains("es.block_rowid = b.rowid OR")));
 
-        // Targeted delete is strictly bounded to protected chunk 1 only
+        // Targeted delete is strictly bounded to protected chunk 1 only (outer AND inner time bounds!)
         List<String> blockDeletes = executedSql.stream().filter(s -> s.startsWith("DELETE FROM co_block ")).toList();
         assertEquals(1, blockDeletes.size());
-        assertTrue(blockDeletes.get(0).contains("time >= 1600000000 AND time < 1600043200"));
+        assertTrue(blockDeletes.get(0).startsWith("DELETE FROM co_block WHERE time >= 1600000000 AND time < 1600043200 AND (time, rowid) IN ("),
+                "Outer DELETE must include explicit time bounds for partition/chunk pruning: " + blockDeletes.get(0));
+        assertTrue(executedSql.stream().anyMatch(s -> s.contains("recompress_chunk")),
+                "Compressed chunk with deleted rows should trigger optional recompress_chunk hygiene");
         verify(dropPs).setLong(2, 1_600_086_400L);
         verify(dropPs).setLong(3, 1_600_043_199L);
         verify(dropPs).setLong(2, 1_600_129_600L);
@@ -617,8 +632,9 @@ class PostgresWriteAndPurgeTest {
         assertTrue(executedSql.get(0).startsWith("DELETE FROM hp_entity WHERE rowid IN (SELECT rowid FROM hp_entity WHERE rowid IN (SELECT data FROM hp_block WHERE ")
                 && executedSql.get(0).endsWith("LIMIT 10000)"));
         assertTrue(executedSql.get(0).contains("grid_x BETWEEN 0 AND 1"));
-        assertTrue(executedSql.get(1).startsWith("DELETE FROM hp_block WHERE (time, rowid) IN (SELECT time, rowid FROM hp_block WHERE ")
-                && executedSql.get(1).endsWith("LIMIT 10000)"));
+        assertTrue(executedSql.get(1).startsWith("DELETE FROM hp_block WHERE time >= 1600000000 AND time < 1700000000 AND (time, rowid) IN (SELECT time, rowid FROM hp_block WHERE ")
+                && executedSql.get(1).endsWith("LIMIT 10000)"),
+                "Scoped purge DELETE must push outer time bounds for PG17/TimescaleDB pruning: " + executedSql.get(1));
         assertTrue(executedSql.get(2).startsWith("DELETE FROM hp_rollback_state rs WHERE rs.table_id = ? AND rs.event_time >= ? AND rs.event_time < ?")
                 && executedSql.get(2).contains("e.time = rs.event_time AND e.rowid = rs.event_rowid"));
     }
@@ -729,10 +745,328 @@ class PostgresWriteAndPurgeTest {
         when(conn.createStatement()).thenReturn(sp);
         var batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64);
         SQLException failure = new SQLException("serialization failure", "40001");
+
+        // Outside explicit transaction: zero happy-path savepoints and systemic 40001 fails immediately without bisecting
         assertEquals(failure, assertThrows(SQLException.class, () -> batch.flushWithBisect("block", List.of(1, 2), rows -> { throw failure; })));
-        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT "));
+        verify(sp, never()).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT "));
+
+        // Inside explicit transaction: rolls back single cycle savepoint and still rethrows systemic 40001 without bisecting
+        batch.begin();
+        assertEquals(failure, assertThrows(SQLException.class, () -> batch.flushWithBisect("block", List.of(1, 2), rows -> { throw failure; })));
+        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT hp_hv_cycle_"));
+        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_"));
+
         assertThrows(SQLException.class, () -> PostgresCopyWriteBatch.smallint(32768));
         assertEquals(-32768, PostgresCopyWriteBatch.smallint(-32768));
+        batch.close();
+    }
+
+    @Test
+    void postgresPoolGucsConfigureJitPlanCacheConditionalChunkSkippingAsyncCommitAndMaintenance() throws Exception {
+        DatabaseType prevType = ConfigHandler.databaseType;
+        boolean prevAsyncCommit = ConfigHandler.postgresAsyncCommit;
+        try {
+            // Native PG17 read pool: jit=off, plan_cache_mode=force_custom_plan, statement_timeout=35000, NO chunk_skipping!
+            ConfigHandler.databaseType = DatabaseType.POSTGRESQL;
+            HikariConfig pgRead = ConfigHandler.createPostgresReadOnlyHikariConfig();
+            String pgReadOpts = pgRead.getDataSourceProperties().getProperty("options");
+            assertTrue(pgReadOpts.contains("-c jit=off"), pgReadOpts);
+            assertTrue(pgReadOpts.contains("-c plan_cache_mode=force_custom_plan"), pgReadOpts);
+            assertTrue(pgReadOpts.contains("-c statement_timeout=35000"), pgReadOpts);
+            assertTrue(pgReadOpts.contains("-c lock_timeout=5000"), pgReadOpts);
+            assertTrue(pgReadOpts.contains("-c idle_in_transaction_session_timeout=30000"), pgReadOpts);
+            assertFalse(pgReadOpts.contains("timescaledb.enable_chunk_skipping"),
+                    "Native PG17 read pool MUST NOT send timescaledb.enable_chunk_skipping: " + pgReadOpts);
+            assertEquals("45", pgRead.getDataSourceProperties().getProperty("socketTimeout"));
+
+            // TimescaleDB read pool: includes conditional timescaledb.enable_chunk_skipping=on
+            ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+            HikariConfig tsRead = ConfigHandler.createPostgresReadOnlyHikariConfig();
+            String tsReadOpts = tsRead.getDataSourceProperties().getProperty("options");
+            assertTrue(tsReadOpts.contains("-c jit=off"), tsReadOpts);
+            assertTrue(tsReadOpts.contains("-c plan_cache_mode=force_custom_plan"), tsReadOpts);
+            assertTrue(tsReadOpts.contains("-c statement_timeout=35000"), tsReadOpts);
+            assertTrue(tsReadOpts.contains("-c timescaledb.enable_chunk_skipping=on"), tsReadOpts);
+
+            // Maintenance properties: socketTimeout=0, statement_timeout=0, conditional chunk_skipping
+            Properties pgMaint = ConfigHandler.postgresMaintenanceProperties(DatabaseType.POSTGRESQL);
+            assertEquals("0", pgMaint.getProperty("socketTimeout"));
+            assertTrue(pgMaint.getProperty("options").contains("-c statement_timeout=0"));
+            assertTrue(pgMaint.getProperty("options").contains("-c jit=off"));
+            assertTrue(pgMaint.getProperty("options").contains("-c plan_cache_mode=force_custom_plan"));
+            assertFalse(pgMaint.getProperty("options").contains("timescaledb.enable_chunk_skipping"));
+
+            Properties tsMaint = ConfigHandler.postgresMaintenanceProperties(DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertEquals("0", tsMaint.getProperty("socketTimeout"));
+            assertTrue(tsMaint.getProperty("options").contains("-c timescaledb.enable_chunk_skipping=on"));
+
+            // Write pool optional synchronous_commit=off
+            ConfigHandler.postgresAsyncCommit = true;
+            String asyncWriteOpts = ConfigHandler.createPostgresHikariConfig().getDataSourceProperties().getProperty("options");
+            assertTrue(asyncWriteOpts.contains("-c synchronous_commit=off"), asyncWriteOpts);
+            assertTrue(asyncWriteOpts.contains("-c idle_in_transaction_session_timeout=60000"), asyncWriteOpts);
+
+            ConfigHandler.postgresAsyncCommit = false;
+            String syncWriteOpts = ConfigHandler.createPostgresHikariConfig().getDataSourceProperties().getProperty("options");
+            assertFalse(syncWriteOpts.contains("synchronous_commit=off"), syncWriteOpts);
+
+            // Config YAML parsing for postgres-async-commit
+            Config cfgEnabled = new Config();
+            cfgEnabled.loadDefaults();
+            assertTrue(cfgEnabled.POSTGRES_ASYNC_COMMIT);
+
+            Config cfgDisabled = new Config();
+            cfgDisabled.load(new ByteArrayInputStream("postgres-async-commit: false\n".getBytes(StandardCharsets.UTF_8)));
+            assertFalse(cfgDisabled.POSTGRES_ASYNC_COMMIT);
+
+            // Unrecognized GUC detection helper
+            assertTrue(ConfigHandler.isUnrecognizedPostgresGucError(
+                    new SQLException("FATAL: unrecognized configuration parameter \"timescaledb.enable_chunk_skipping\"", "42704")));
+            assertFalse(ConfigHandler.isUnrecognizedPostgresGucError(
+                    new SQLException("connection refused", "08001")));
+        }
+        finally {
+            ConfigHandler.databaseType = prevType;
+            ConfigHandler.postgresAsyncCommit = prevAsyncCommit;
+        }
+    }
+
+    @Test
+    void queryGuardAlignsWithReadPoolSizeAndManagesStreamingAutoCommitScope() throws Exception {
+        try {
+            QueryGuard.alignWithReadPoolSize(6);
+            assertEquals(6, QueryGuard.maxConcurrentQueries());
+            QueryGuard.alignWithReadPoolSize(64);
+            assertEquals(32, QueryGuard.maxConcurrentQueries());
+
+            // Streaming read scope disables autoCommit when enabled, commits & restores autoCommit on close
+            Connection conn = mock(Connection.class);
+            PreparedStatement ps = mock(PreparedStatement.class);
+            when(conn.getAutoCommit()).thenReturn(true);
+            when(conn.isClosed()).thenReturn(false);
+            when(conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)).thenReturn(ps);
+
+            String result = QueryGuard.withStreamingRead(conn, c -> {
+                try (PreparedStatement stmt = QueryGuard.prepareStreamingRead(c, "SELECT 1", 30, 256)) {
+                    assertNotNull(stmt);
+                }
+                return "ok";
+            });
+            assertEquals("ok", result);
+            verify(conn).setAutoCommit(false);
+            verify(ps).setQueryTimeout(30);
+            verify(ps).setFetchSize(256);
+            verify(conn).commit();
+            verify(conn).setAutoCommit(true);
+
+            // When autoCommit was already false, scope leaves transaction management to caller
+            Connection txConn = mock(Connection.class);
+            when(txConn.getAutoCommit()).thenReturn(false);
+            try (QueryGuard.StreamingScope ignored = QueryGuard.beginStreamingRead(txConn)) {
+                // no-op
+            }
+            verify(txConn, never()).setAutoCommit(false);
+            verify(txConn, never()).commit();
+            verify(txConn, never()).setAutoCommit(true);
+        }
+        finally {
+            QueryGuard.resetForTesting();
+        }
+    }
+
+    @Test
+    void addBlockReturningIdDoesNotPrematurelyFlushAndAmortizesCycleSavepoints() throws Exception {
+        Connection conn = mock(Connection.class);
+        Statement txStmt = mock(Statement.class);
+        PreparedStatement seqPs = mock(PreparedStatement.class);
+        ResultSet seqRs = mock(ResultSet.class);
+        PreparedStatement unnestPs = mock(PreparedStatement.class);
+        Array mockArray = mock(Array.class);
+
+        when(conn.createStatement()).thenReturn(txStmt);
+        when(conn.isWrapperFor(any())).thenReturn(false);
+        when(conn.createArrayOf(anyString(), any())).thenReturn(mockArray);
+        when(conn.prepareStatement("SELECT nextval(?)")).thenReturn(seqPs);
+        when(seqPs.executeQuery()).thenReturn(seqRs);
+        when(seqRs.next()).thenReturn(true);
+        when(seqRs.getLong(1)).thenReturn(1000L);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("UNNEST"))).thenReturn(unnestPs);
+        when(unnestPs.executeUpdate()).thenReturn(2);
+
+        List<String> txSqls = new ArrayList<>();
+        when(txStmt.execute(anyString())).thenAnswer(inv -> {
+            txSqls.add(inv.getArgument(0));
+            return false;
+        });
+
+        try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 4, 64)) {
+            batch.begin();
+            long id1 = batch.addBlockReturningId(1_700_000_000, 1, 1, 1, 64, 1, 1, 0, null, null, 1, 0);
+            long id2 = batch.addBlockReturningId(1_700_000_001, 1, 1, 2, 64, 1, 1, 0, null, null, 1, 0);
+            assertEquals(1L, id1);
+            assertEquals(2L, id2);
+            // Neither call should have flushed prematurely (threshold = 4)
+            verify(unnestPs, never()).executeUpdate();
+
+            // Trigger 3 flushes (12 rows / threshold 4 = 3 flushes) inside one commit cycle
+            for (int i = 0; i < 10; i++) {
+                batch.addBlock(i, 1_700_000_002 + i, 1, 1, 3 + i, 64, 1, 1, 0, null, null, 1, 0);
+            }
+            assertTrue(batch.commit());
+        }
+
+        // All 3 flushes happened via UNNEST, but ONLY 1 cycle SAVEPOINT + 1 RELEASE was emitted!
+        verify(unnestPs, times(3)).executeUpdate();
+        long savepointCount = txSqls.stream().filter(s -> s.startsWith("SAVEPOINT ")).count();
+        long releaseCount = txSqls.stream().filter(s -> s.startsWith("RELEASE SAVEPOINT ")).count();
+        assertEquals(1L, savepointCount, "Expected 1 amortized cycle SAVEPOINT across 3 flushes, got: " + txSqls);
+        assertEquals(1L, releaseCount, "Expected 1 RELEASE SAVEPOINT across 3 flushes, got: " + txSqls);
+    }
+
+    @Test
+    void copyWriteBatchInTransactionReplaysPriorGoodChunksAndIsolatesPoisonRow() throws Exception {
+        Connection conn = mock(Connection.class);
+        Statement txStmt = mock(Statement.class);
+        when(conn.createStatement()).thenReturn(txStmt);
+
+        List<String> controlSql = new ArrayList<>();
+        when(txStmt.execute(anyString())).thenAnswer(inv -> {
+            controlSql.add(inv.getArgument(0));
+            return false;
+        });
+
+        List<Integer> persisted = new ArrayList<>();
+        try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64)) {
+            batch.begin();
+            // Chunk 1 succeeds under cycle savepoint
+            batch.flushWithBisect("block", List.of(10, 20), rows -> persisted.addAll(rows));
+            // Simulate rollback of chunk 1 when cycle savepoint rolls back on chunk 2 poison row
+            org.mockito.Mockito.doAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                controlSql.add(sql);
+                if (sql.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_")) {
+                    persisted.clear();
+                }
+                return false;
+            }).when(txStmt).execute(anyString());
+
+            // Chunk 2 contains poison row -999 -> triggers rollback to cycle savepoint, replays chunk 1, bisects chunk 2!
+            batch.flushWithBisect("block", List.of(30, -999, 40), rows -> {
+                if (rows.contains(-999)) {
+                    throw new SQLException("Simulated bad value", "22003");
+                }
+                persisted.addAll(rows);
+            });
+            assertTrue(batch.commit());
+        }
+
+        assertEquals(List.of(10, 20, 30, 40), persisted);
+        assertTrue(controlSql.stream().anyMatch(s -> s.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_")));
+    }
+
+    @Test
+    void relationalConsumerWriteBatchBatchesEntityInteractionWrites() throws Exception {
+        Connection conn = mock(Connection.class);
+        Statement txStmt = mock(Statement.class);
+        PreparedStatement eiPs = mock(PreparedStatement.class);
+        when(conn.createStatement()).thenReturn(txStmt);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("entity_interaction"))).thenReturn(eiPs);
+        when(eiPs.executeBatch()).thenReturn(new int[] { 1, 1, 1 });
+
+        try (RelationalConsumerWriteBatch batch = new RelationalConsumerWriteBatch(conn, DatabaseType.POSTGRESQL, TablePrefix.of("hp_"))) {
+            batch.begin();
+            batch.addEntityInteraction(1_700_000_000, 1, 10, 1, 5, 64, 5, 2, 1, null, 0);
+            batch.addEntityInteraction(1_700_000_001, 1, 11, 1, 6, 64, 6, 2, 1, new byte[] { 1, 2 }, 0);
+            batch.addEntityInteraction(1_700_000_002, 1, 12, 1, 7, 64, 7, 2, 1, null, 0);
+            verify(eiPs, times(3)).addBatch();
+            verify(eiPs, never()).executeUpdate();
+            verify(eiPs, never()).executeBatch();
+            assertTrue(batch.commit());
+        }
+
+        verify(eiPs, times(1)).executeBatch();
+        verify(eiPs, never()).executeUpdate();
+    }
+
+    @Test
+    void gcOrphanedDedupMapsSkipsItemMetaMapOnTimescaleWithCompressedChunks() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement skullPs = mock(PreparedStatement.class);
+        PreparedStatement chunkProbePs = mock(PreparedStatement.class);
+        ResultSet compressedRs = mock(ResultSet.class);
+        Runnable clearCache = mock(Runnable.class);
+        List<String> executedSql = new ArrayList<>();
+
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedSql.add(sql);
+            if (sql.contains("skull_profile_map")) {
+                return skullPs;
+            }
+            if (sql.contains("timescaledb_information.chunks")) {
+                return chunkProbePs;
+            }
+            throw new AssertionError("item_meta_map DELETE must NOT execute when compressed chunks exist: " + sql);
+        });
+        when(skullPs.executeUpdate()).thenReturn(7);
+        when(chunkProbePs.executeQuery()).thenReturn(compressedRs);
+        when(compressedRs.next()).thenReturn(true);
+
+        long removed = PostgresPurgeExecutor.gcOrphanedDedupMaps(
+                conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "hp_", () -> {}, clearCache);
+
+        assertEquals(7L, removed);
+        assertTrue(executedSql.stream().anyMatch(s -> s.contains("hp_skull_profile_map")));
+        assertFalse(executedSql.stream().anyMatch(s -> s.contains("hp_item_meta_map")));
+        verify(clearCache, times(1)).run();
+    }
+
+    @Test
+    void autoPurgeParsingAndPeriodicSchedulingWorkSafely() throws Exception {
+        // Config parsing: durations, disabled values, legacy true+auto-purge-time, 24h safety floor
+        assertEquals(0L, Config.parseAutoPurgeRetentionSeconds("false", null));
+        assertEquals(0L, Config.parseAutoPurgeRetentionSeconds("off", null));
+        assertEquals(0L, Config.parseAutoPurgeRetentionSeconds("12h", null)); // below 24h floor -> disabled
+        assertEquals(30L * 86_400L, Config.parseAutoPurgeRetentionSeconds("30d", null));
+        assertEquals(90L * 86_400L, Config.parseAutoPurgeRetentionSeconds("90", null));
+        assertEquals(12L * 7L * 86_400L, Config.parseAutoPurgeRetentionSeconds("12w", null));
+        assertEquals(6L * 30L * 86_400L, Config.parseAutoPurgeRetentionSeconds("6mo", null));
+        assertEquals(45L * 86_400L, Config.parseAutoPurgeRetentionSeconds("true", "45d"));
+
+        Config parsed = new Config();
+        parsed.load(new ByteArrayInputStream("auto-purge: 30d\n".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(30L * 86_400L, parsed.autoPurgeRetentionSeconds());
+
+        // Periodic dispatch in CacheHandler
+        List<Runnable> dispatched = new ArrayList<>();
+        CacheHandler.dispatchPeriodicAutoPurge(21_600, DatabaseType.POSTGRESQL, 0L, dispatched::add);
+        CacheHandler.dispatchPeriodicAutoPurge(21_600, DatabaseType.MYSQL, 30L * 86_400L, dispatched::add);
+        CacheHandler.dispatchPeriodicAutoPurge(100, DatabaseType.POSTGRESQL, 30L * 86_400L, dispatched::add);
+        assertEquals(0, dispatched.size());
+
+        CacheHandler.dispatchPeriodicAutoPurge(21_600, DatabaseType.POSTGRESQL, 30L * 86_400L, dispatched::add);
+        CacheHandler.dispatchPeriodicAutoPurge(43_200, DatabaseType.POSTGRESQL_TIMESCALEDB, 30L * 86_400L, dispatched::add);
+        assertEquals(2, dispatched.size());
+
+        // Database.runAutoPurge invokes PostgresPurgeExecutor.executeOnlinePurge with cutoff = now - retention
+        Connection conn = mock(Connection.class);
+        PreparedStatement chunkPs = mock(PreparedStatement.class);
+        ResultSet emptyChunkRs = mock(ResultSet.class);
+        PreparedStatement deletePs = mock(PreparedStatement.class);
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            return sql.contains("timescaledb_information.chunks") ? chunkPs : deletePs;
+        });
+        when(chunkPs.executeQuery()).thenReturn(emptyChunkRs);
+        when(emptyChunkRs.next()).thenReturn(false);
+        when(deletePs.executeUpdate()).thenReturn(0);
+
+        long now = 1_750_000_000L;
+        long retention = 30L * 86_400L;
+        PostgresPurgeExecutor.PurgeSummary summary = Database.runAutoPurge(
+                conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "hp_", retention, now, () -> {});
+        assertNotNull(summary);
+        verify(chunkPs, times(PostgresSchema.ALL_EVENT_TABLES.size())).setLong(2, now - retention);
     }
 
 }
