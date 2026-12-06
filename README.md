@@ -35,6 +35,37 @@
 - **Online CoreProtect Migration**: Built-in `/hp migrate` streams legacy CoreProtect MySQL databases directly into PostgreSQL/TimescaleDB with checkpoint resume and optional noise filtering.
 - **Multilingual & Modrinth Native**: Built-in `en` / `zh-cn` / `zh-tw` localization, Adventure native translatable components, clickable pagination, and Modrinth update notifications.
 
+## Why HyperProtect Is Fast & Storage-Efficient
+
+Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-table B-tree bloat, slow `UPDATE`/`DELETE` lock contention during rollbacks and purges, and repetitive NBT/skull storage. HyperProtect redesigns the storage and query engine from the ground up for **PostgreSQL 17 + TimescaleDB**:
+
+### Why It's Fast
+
+- **Binary `COPY` Batch Pipeline**: A lock-free MPSC queue (with bounded disk spill) batches events into PostgreSQL **Binary `COPY`** / `UNNEST` writes with Hi-Lo ID pre-allocation, eliminating per-row `INSERT` overhead and server tick spikes.
+- **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (12h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
+- **Deferred Joins & Base-Table Reads**: Lookup and inspector queries read base hypertables directly and defer `hp_item_meta_map` / `hp_rollback_state` joins to only the final page rows; `#rolledback` and container/sign restores reverse-drive directly from the tiny `hp_rollback_state` table.
+- **Millisecond Online Purges**: `/hp purge` drops expired chunks via TimescaleDB `drop_chunks` (per-chunk active-entity safe) or PG17 `DETACH PARTITION CONCURRENTLY`, replacing hours of table-locking `DELETE` scans.
+
+### Why It Saves Storage
+
+- **TimescaleDB Hypercore Columnar Compression**: Cold chunks automatically transition to columnar storage segmented by `(wid, grid_x, grid_z)` with Bloom & MinMax sparse indexes, delta-encoding timestamps and coordinates while allowing queries to skip irrelevant chunks without decompressing them.
+- **Append-Only Event Tables (Zero MVCC Bloat)**: Rollback flags live in a separate `hp_rollback_state` table instead of mutating historical event rows in place — keeping compressed chunks immutable and preventing dead-tuple bloat.
+- **LZ4 Codecs & SHA-256 Deduplication**: Item NBT metadata and skull profiles are LZ4-compressed and content-deduplicated into `hp_item_meta_map` and `hp_skull_profile_map`; repeated enchanted/custom items or skulls store only an 8-byte reference instead of duplicating kilobytes of binary data per row.
+- **`x9999` Machine Coalescing & Clean Defaults**: High-frequency farm containers (`#hopper`, `#dropper`, `#crafter`, `#copper_golem`) coalesce bulk transfers into compact records while keeping valuable/NBT/CraftEngine items logged individually.
+
+### Local Benchmark Reference (1,000,000 Block Events)
+
+Measured against PostgreSQL 17.12 & TimescaleDB with 1M synthetic block rows (full methodology & reproduction in [docs/second-review.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/second-review.md)):
+
+| Operation | Native PG 17 | TimescaleDB (Hypercore) |
+| :--- | ---: | ---: |
+| Hot data, unfiltered Page 1 lookup (P95) | 3.26 ms | 1.25 ms |
+| Multi-filter lookup (P95) | 1.36 ms | 1.48 ms |
+| Compressed + hot mixed, multi-filter lookup (P95) | — | 3.60 ms |
+| Compressed + hot mixed, real paginated detail query (P95) | — | 2.04 ms |
+| 128-row batch write visible to reader connection (P95) | 54.43 ms | 55.04 ms |
+| Publish & verify 3,200 rollback state flags | 62.31 ms | 90.94 ms |
+
 ## Requirements & Quick Start
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.3**

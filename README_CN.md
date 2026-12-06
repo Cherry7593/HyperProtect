@@ -35,6 +35,37 @@
 - **在线无痛迁移工具**：内置 `/hp migrate`，可将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB，支持断点续传与可选噪声过滤。
 - **中文优先与多语言体验**：内置 `zh-cn` / `zh-tw` / `en` 离线语言包、Adventure 原生可翻译组件、可点击分页、中文参数别名（如 `t:7天`、`a:容器`、`b:橡木楼梯`），更新检查直接对接 Modrinth。
 
+## 性能与存储优势：为什么更快、更省空间？
+
+传统 CoreProtect 在 MySQL / SQLite 上随着运行时间增长，容易出现单表 B-Tree 膨胀、回滚与清理锁表卡顿、以及大量重复 NBT/头颅数据占满磁盘的问题。HyperProtect 针对 **PostgreSQL 17 + TimescaleDB** 重构了整套存储与查询引擎：
+
+### 为什么更快？
+
+- **无锁队列 + 二进制 `COPY` 批量写入**：采用无锁 MPSC 队列（支持有界磁盘溢出）搭配 Hi-Lo 序列号预分配，走 PostgreSQL 原生 **Binary `COPY`** / `UNNEST` 批写，彻底告别逐行 `INSERT` 网络往返与主线程抖动。
+- **时间分片 + 128×128 空间网格索引**：所有事件表按时间自动切块（12h / 3d / 7d），配合 `(wid, grid_x, grid_z, time DESC, rowid DESC)` 与 `(wid, x, z, y, time DESC, rowid DESC)` 索引。`/co i`、`/co l`、`/co near` 可直接按时间裁剪分片、下推 `grid_x`/`grid_z` 精准命中索引；首页先探查近期热块，第 2 页起通过标量 `time <= ?` 游标继续裁剪历史分片。
+- **延迟关联 + 跳过无谓全表扫描**：查询内层直查基表、不展开视图，仅对最终返回的一页结果延迟关联元数据与回滚表；`#rolledback` 与容器/告示牌还原直接从体量极小的 `hp_rollback_state` 反查驱动。
+- **秒级在线清理**：`/hp purge` 直接调用 TimescaleDB `drop_chunks`（按块安全检测活跃实体引用）或 PG17 `DETACH PARTITION CONCURRENTLY` 整块卸载过期数据，替代耗时数小时的 `DELETE` 锁表扫描。
+
+### 为什么更省存储？
+
+- **TimescaleDB Hypercore 列式压缩**：冷数据自动转为按 `(wid, grid_x, grid_z)` 分段、`time DESC` 排序的列存压缩块，配合 Bloom / MinMax 稀疏索引与 Chunk Skipping，时间戳和坐标按差值位打包压缩，**查询时可直接跳过无关压缩块而无需解压**。
+- **事件表纯追加写入（零 MVCC 膨胀）**：回滚状态独立存放在 `hp_rollback_state`，绝不对历史事件表做原地 `UPDATE`，既保护压缩块不被反复解压重写，又避免产生大量死元组膨胀。
+- **LZ4 二进制编码 + SHA-256 去重字典**：物品 NBT 元数据与玩家头颅 Profile 经 LZ4 压缩并按 SHA-256 存入 `hp_item_meta_map` / `hp_skull_profile_map` 字典表，成千上万个相同的附魔物品、自定义物品或头颅在事件表中仅存 8 字节引用 ID。
+- **机器容器 `x9999` 合并与合理默认配置**：漏斗、投掷器、合成器、铜傀儡等刷石机/生电机器的高频批量传输自动合并压缩，同时保证贵重物品、带 NBT 物品与 CraftEngine 自定义物品逐条精确留痕。
+
+### 本机实测参考（1,000,000 条方块事件）
+
+在 PostgreSQL 17.12 与 TimescaleDB 上基于 100 万条合成方块事件实测（完整环境与复现脚本见 [docs/second-review.md](docs/second-review.md)）：
+
+| 测试项 | 原生 PG 17 | TimescaleDB (Hypercore) |
+| :--- | ---: | ---: |
+| 热数据、无筛选首屏查询（P95） | 3.26 ms | 1.25 ms |
+| 综合多条件筛选查询（P95） | 1.36 ms | 1.48 ms |
+| 压缩 + 热数据混合，综合筛选（P95） | — | 3.60 ms |
+| 压缩 + 热数据混合，真实明细分页（P95） | — | 2.04 ms |
+| 128 行批写到独立读连接可见（P95） | 54.43 ms | 55.04 ms |
+| 写入并确认 3,200 条回滚状态标记 | 62.31 ms | 90.94 ms |
+
 ## 运行要求与快速开始
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.3**
