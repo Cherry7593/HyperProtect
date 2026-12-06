@@ -96,12 +96,12 @@ public final class CraftEngineBridge {
             provider = hook;
             activeListener = listener;
             hook.refreshLocaleSnapshot();
-            LOGGER.info("[HyperProtect] CraftEngine integration enabled (0-NMS bridge).");
+            LOGGER.info("CraftEngine integration enabled (0-NMS bridge).");
         }
         catch (Throwable t) {
             provider = NoopCraftEngineProvider.INSTANCE;
             activeListener = null;
-            LOGGER.warning("[HyperProtect] Failed to enable CraftEngine integration: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            LOGGER.warning("Failed to enable CraftEngine integration: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 

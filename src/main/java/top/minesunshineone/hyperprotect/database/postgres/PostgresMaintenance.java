@@ -45,7 +45,7 @@ public final class PostgresMaintenance {
 
         public String toChineseWarning() {
             return String.format(
-                    "[HyperProtect] 警告：PostgreSQL 当前 max_locks_per_transaction = %d 偏低"
+                    "警告：PostgreSQL 当前 max_locks_per_transaction = %d 偏低"
                             + "（当前 TimescaleDB 已有 %d 个数据块，安全下限至少 %d）。"
                             + "执行跨时间段查询（如 /co near、/co l）时极易触发「共享内存不足: 可能需要增大 max_locks_per_transaction」错误！"
                             + "建议在 postgresql.conf（或 conf.d/99-hyperprotect.conf）中设置 max_locks_per_transaction = %d"

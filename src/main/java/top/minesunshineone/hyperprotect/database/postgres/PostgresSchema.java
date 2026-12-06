@@ -123,7 +123,7 @@ public final class PostgresSchema {
         if (requestedMode.isTimescaleDB()) {
             timescaleAvailable = detectAndEnsureTimescaleExtension(connection);
             if (!timescaleAvailable) {
-                LOGGER.warning("[HyperProtect] TimescaleDB extension is not installed or unavailable on this PostgreSQL server. "
+                LOGGER.warning("TimescaleDB extension is not installed or unavailable on this PostgreSQL server. "
                         + "Gracefully falling back to native PostgreSQL 17 declarative time partitioning.");
                 effectiveMode = DatabaseType.POSTGRESQL;
             }
@@ -205,7 +205,7 @@ public final class PostgresSchema {
             return optionalDdl(connection, statement, "CREATE EXTENSION IF NOT EXISTS timescaledb");
         }
         catch (SQLException exception) {
-            LOGGER.warning("[HyperProtect] Unable to probe TimescaleDB extension availability: " + exception.getMessage());
+            LOGGER.warning("Unable to probe TimescaleDB extension availability: " + exception.getMessage());
             return false;
         }
     }
@@ -762,7 +762,7 @@ public final class PostgresSchema {
             IndexTarget target = parseCreateIndexTarget(ddl);
             if (target != null && compressedHypertables.contains(target.tableName().toLowerCase(Locale.ROOT))) {
                 if (!indexExistsInCurrentSchema(connection, target.indexName())) {
-                    LOGGER.warning("[HyperProtect] 检测到超表 " + target.tableName()
+                    LOGGER.warning("检测到超表 " + target.tableName()
                             + " 已存在压缩数据块，启动阶段已跳过新建索引 " + target.indexName()
                             + " 以避免阻塞启动或触发锁表限制。请在维护窗口确认 max_locks_per_transaction >= 4096 后手动执行：" + ddl);
                 }
@@ -875,7 +875,7 @@ public final class PostgresSchema {
                 connection.rollback(savepoint);
                 connection.releaseSavepoint(savepoint);
             }
-            LOGGER.warning("[HyperProtect] Skipped optional TimescaleDB DDL: " + unsupported.getMessage());
+            LOGGER.warning("Skipped optional TimescaleDB DDL: " + unsupported.getMessage());
             return false;
         }
         if (savepoint != null) {

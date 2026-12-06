@@ -269,7 +269,7 @@ public final class PostgresPurgeExecutor {
                 if (!connection.getAutoCommit()) {
                     throw concurrentlyFailure;
                 }
-                LOGGER.warning("[HyperProtect] DETACH PARTITION CONCURRENTLY failed on " + safeChild
+                LOGGER.warning("DETACH PARTITION CONCURRENTLY failed on " + safeChild
                         + " (" + concurrentlyFailure.getMessage() + "); retrying standard DETACH PARTITION.");
                 stmt.execute("ALTER TABLE " + safeParent + " DETACH PARTITION " + safeChild);
             }

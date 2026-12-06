@@ -456,7 +456,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                     throw failure;
                 }
                 if (rows.size() == 1) {
-                    LOGGER.warning("[HyperProtect] Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
+                    LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
                     return;
                 }
             }
