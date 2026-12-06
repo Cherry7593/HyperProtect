@@ -14,8 +14,8 @@ class UnionCursorTest {
                 var sql = new LookupRaw.SqlBuilder();
                 LookupRaw.appendUnionArmCursor(sql, arm, "rowid", cursor, type);
                 assertEquals(arm == 0 ? "time <= ?" : arm == 2 ? "time < ?" : type.isMySQL()
-                        ? "(time < ? OR (time = ? AND rowid < ?))" : "(time, rowid) < (?, ?)", sql.rawSql());
-                assertEquals(arm != 1 ? List.of(123L) : type.isMySQL() ? List.of(123L, 123L, 41L) : List.of(123L, 41L), sql.rawParams());
+                        ? "(time < ? OR (time = ? AND rowid < ?))" : "time <= ? AND (time, rowid) < (?, ?)", sql.rawSql());
+                assertEquals(arm != 1 ? List.of(123L) : List.of(123L, 123L, 41L), sql.rawParams());
             }
         }
     }

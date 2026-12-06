@@ -36,13 +36,28 @@ class NearLookupSqlTest {
         // Must NEVER double-inline hypertables via sample/hits NOT MATERIALIZED CTEs (which 2-3x TimescaleDB chunk locks)
         assertFalse(tsSql.contains("sample AS MATERIALIZED"), tsSql);
         assertFalse(tsSql.contains("hits AS NOT MATERIALIZED"), tsSql);
+        // Must query base hypertables (never _read views) and defer item_meta_map join to outer page
+        assertFalse(tsSql.contains("_read"), tsSql);
+        assertTrue(tsSql.contains("LEFT JOIN hp_item_meta_map m ON m.id = q.meta_id"), tsSql);
+        assertTrue(tsSql.contains("COALESCE(m.data, q.raw_metadata) AS metadata"), tsSql);
 
         // Native PG also gets the single materialized fallback CTE
         String pgSql = sql(context, DatabaseType.POSTGRESQL);
         assertTrue(pgSql.startsWith("WITH hp_near_candidates AS MATERIALIZED ("), pgSql);
         assertFalse(pgSql.contains("sample AS MATERIALIZED"), pgSql);
+        assertFalse(pgSql.contains("_read"), pgSql);
 
         // MySQL never emits PG MATERIALIZED CTE syntax
         assertFalse(sql(context, DatabaseType.MYSQL).contains("AS MATERIALIZED"));
+    }
+
+    @Test
+    void worldOnlyFallbackCteRestrictsToCrossWorldMovers() throws Exception {
+        var context = EntityLookupContext.legacy(Set.of(), Set.of());
+        String worldOnlySql = LookupRaw.buildLookupSql(null, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(), List.of(),
+                EntityActionFilter.DEFAULT, List.of(), context, null, null, 0, 0,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 11, true, true, null, LookupRollbackState.ANY, null, 1),
+                TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB).sql();
+        assertTrue(worldOnlySql.contains("current_wid = ? AND wid <> current_wid"), worldOnlySql);
     }
 }

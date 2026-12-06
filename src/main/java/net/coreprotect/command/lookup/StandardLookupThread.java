@@ -328,44 +328,43 @@ public class StandardLookupThread implements Runnable {
 
                     LookupPage lookupPage = null;
                     boolean totalRowsLowerBound = false;
+                    boolean isPostgres = ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL();
                     if (outputMode == LookupOutputMode.DETAIL) {
-                        long cachedTotal = (previousSession != null && previousSession.request.outputMode == outputMode)
-                                ? previousSession.rowCounts()[4]
-                                : 0L;
+                        Long[] previousCounts = (previousSession != null && previousSession.request.outputMode == outputMode)
+                                ? previousSession.rowCounts()
+                                : null;
+                        long cachedTotal = previousCounts != null ? previousCounts[4] : 0L;
+                        boolean cachedLowerBound = isPostgres && previousCounts != null && previousCounts[3] == 1L;
                         lookupPage = Lookup.detailPage(statement, player, uuidList, userList, blockList, excludedBlocks,
                                 excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData,
                                 timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState,
                                 activeCursor, scopedWorldId, page);
                         long pageFloor = lookupPage.getTotalRows();
                         cursor = lookupPage.getNextCursor();
-                        if (cursor == null) {
-                            // Reached the true end of the result set on this page.
-                            rows = pageFloor;
-                            totalRowsLowerBound = false;
-                        }
-                        else if (cachedTotal > 0L && cachedTotal >= pageFloor) {
-                            totalRowsLowerBound = cachedTotal > LookupRaw.COUNT_CAP;
-                            rows = totalRowsLowerBound ? Math.max(LookupRaw.COUNT_CAP, pageFloor) : cachedTotal;
+                        final List<String> countUsers = userList;
+                        final EntityLookupContext countEntityContext = entityContext;
+                        final Location countLocation = finalLocation;
+                        final Long[] countRowData = rowData;
+                        final boolean countRestrictWorld = restrict_world;
+                        final int countScopedWorldId = scopedWorldId;
+                        DetailTotalResolution resolution = resolveDetailTotal(
+                                isPostgres,
+                                cursor != null,
+                                pageFloor,
+                                cachedTotal,
+                                cachedLowerBound,
+                                () -> Lookup.countLookupRows(statement, player, uuidList, countUsers, blockList, excludedBlocks,
+                                        excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext, countLocation, radius,
+                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId, false));
+                        rows = resolution.rows();
+                        totalRowsLowerBound = resolution.lowerBound();
+                        if (isPostgres) {
+                            rowData[4] = rows;
+                            rowData[3] = totalRowsLowerBound ? 1L : 0L;
                         }
                         else {
-                            // Fast bounded count (capped at LookupRaw.COUNT_CAP + 1 = 10,001 rows) so Page 1 immediately knows exact total pages.
-                            long counted = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks,
-                                    excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius,
-                                    rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, false);
-                            if (counted > LookupRaw.COUNT_CAP) {
-                                rows = Math.max(LookupRaw.COUNT_CAP, pageFloor);
-                                totalRowsLowerBound = true;
-                            }
-                            else if (counted >= pageFloor) {
-                                rows = counted;
-                                totalRowsLowerBound = false;
-                            }
-                            else {
-                                rows = pageFloor;
-                                totalRowsLowerBound = true;
-                            }
+                            rowData[4] = totalRowsLowerBound ? Math.max(rows, (long) LookupRaw.COUNT_CAP + 1L) : rows;
                         }
-                        rowData[4] = totalRowsLowerBound ? Math.max(rows, (long) LookupRaw.COUNT_CAP + 1L) : rows;
                         if (cursor != null) {
                             cursor = new LookupCursor(cursor.getPage(), cursor.getPageSize(), cursor.getTime(), cursor.getSource(),
                                     cursor.getRowId(), cursor.isOrderByTime(), rowData[4], cursor.getLookupBranch());
@@ -374,14 +373,21 @@ public class StandardLookupThread implements Runnable {
                     else if (checkRows) {
                         if (outputMode == LookupOutputMode.SUMMARY) {
                             rows = 0L;
-                            recordRows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
-                            if (recordRows > 0 && pageStart == 0 && Lookup.supportsSummaryWindowFunctions(statement)) {
-                                LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
+                            if (isPostgres || (pageStart == 0 && Lookup.supportsSummaryWindowFunctions(statement))) {
+                                long[] summaryRecordRows = new long[1];
+                                LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState, scopedWorldId, true, summaryRecordRows);
                                 rows = summaryPage.getTotalRows();
                                 summaryRows = summaryPage.getRows();
+                                recordRows = summaryRecordRows[0];
+                                if (rows == 0L && pageStart > 0L) {
+                                    rows = Lookup.countSummaryRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
+                                }
                             }
-                            else if (recordRows > 0) {
-                                rows = Lookup.countSummaryRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
+                            else {
+                                recordRows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
+                                if (recordRows > 0) {
+                                    rows = Lookup.countSummaryRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
+                                }
                             }
                             rowData[0] = recordRows;
                             rowData[1] = 0L;
@@ -454,8 +460,8 @@ public class StandardLookupThread implements Runnable {
                         saveSession(scopedWorldId, rowData, cursor, entityContainerId);
                         claim.close();
                         String totalBadge = LocalizedNames.isChineseMode()
-                                ? Color.GREY + " (" + (totalRowsLowerBound ? formatCount(LookupRaw.COUNT_CAP) + "+ 条" : "共 " + formatCount(rows) + " 条") + ")"
-                                : Color.GREY + " (" + (totalRowsLowerBound ? formatCount(LookupRaw.COUNT_CAP) + "+" : formatCount(rows)) + ")";
+                                ? Color.GREY + " (" + (totalRowsLowerBound ? formatCountLowerBound(rows) + " 条" : "共 " + formatCount(rows) + " 条") + ")"
+                                : Color.GREY + " (" + (totalRowsLowerBound ? formatCountLowerBound(rows) : formatCount(rows)) + ")";
                         Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
                         if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)) {
                             for (String[] data : lookupList) {
@@ -892,8 +898,43 @@ public class StandardLookupThread implements Runnable {
         });
     }
 
+    public record DetailTotalResolution(long rows, boolean lowerBound) {
+    }
+
+    public static DetailTotalResolution resolveDetailTotal(boolean isPostgres, boolean hasMore, long pageFloor,
+            long cachedTotal, boolean cachedLowerBound, java.util.function.LongSupplier countLookupRowsSupplier) {
+        if (!hasMore) {
+            return new DetailTotalResolution(pageFloor, false);
+        }
+        if (isPostgres) {
+            // On PostgreSQL/TimescaleDB, skip eager unbounded Page-1 countLookupRows so hot-chunk
+            // probing is never negated by scanning oldest compressed chunks. Exact totals remain
+            // available via explicit #count or once the final page is reached.
+            if (cachedTotal > 0L && cachedTotal >= pageFloor && !cachedLowerBound) {
+                return new DetailTotalResolution(cachedTotal, false);
+            }
+            return new DetailTotalResolution(Math.max(pageFloor, cachedTotal), true);
+        }
+        if (cachedTotal > 0L && cachedTotal >= pageFloor) {
+            boolean lowerBound = cachedTotal > LookupRaw.COUNT_CAP;
+            return new DetailTotalResolution(lowerBound ? Math.max(LookupRaw.COUNT_CAP, pageFloor) : cachedTotal, lowerBound);
+        }
+        long counted = countLookupRowsSupplier.getAsLong();
+        if (counted > LookupRaw.COUNT_CAP) {
+            return new DetailTotalResolution(Math.max(LookupRaw.COUNT_CAP, pageFloor), true);
+        }
+        if (counted >= pageFloor) {
+            return new DetailTotalResolution(counted, false);
+        }
+        return new DetailTotalResolution(pageFloor, true);
+    }
+
     private static String formatCount(long rows) {
         return NumberFormat.getInstance().format(Math.min(rows, LookupRaw.COUNT_CAP)) + (rows > LookupRaw.COUNT_CAP ? "+" : "");
+    }
+
+    private static String formatCountLowerBound(long rows) {
+        return NumberFormat.getInstance().format(Math.min(rows, LookupRaw.COUNT_CAP)) + "+";
     }
 
     private void outputRowCount(long rows) {

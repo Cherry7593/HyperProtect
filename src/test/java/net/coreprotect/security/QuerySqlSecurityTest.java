@@ -65,24 +65,33 @@ class QuerySqlSecurityTest {
     @Test
     void smallRadiusRewritesToDiscreteInAndPgAddsGridBounds() {
         // Radius 2 around (-1, 64, -129): x in [-3..1] (span 5 <= 21), z in [-131..-127] (span 5 <= 21)
+        // grid_x in [-1, 0] (span 2 <= 16 -> ANY), grid_z in [-2, -1] (span 2 <= 16 -> ANY)
         LookupRaw.BoundSql pgSmall = LookupRaw.buildSpatialPredicate(
                 "block", 1, -3, 1, 60, 68, -131, -127, DatabaseType.POSTGRESQL_TIMESCALEDB);
         assertTrue(pgSmall.sql().contains("wid = ?"));
         assertTrue(pgSmall.sql().contains("x = ANY(?::int[])"));
         assertTrue(pgSmall.sql().contains("z = ANY(?::int[])"));
         assertTrue(pgSmall.sql().contains("y >= ? AND y <= ?"));
-        assertTrue(pgSmall.sql().contains("grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?"));
+        assertTrue(pgSmall.sql().contains("grid_x = ANY(?::int[]) AND grid_z = ANY(?::int[])"), pgSmall.sql());
 
         List<Object> pgParams = pgSmall.parameters();
-        // wid=1, xArray, zArray, ymin=60, ymax=68, gridMinX=(-3>>7=-1), gridMaxX=(1>>7=0), gridMinZ=(-131>>7=-2), gridMaxZ=(-127>>7=-1)
-        assertEquals(9, pgParams.size());
+        // wid=1, xArray, zArray, ymin=60, ymax=68, gridXArray=[-1,0], gridZArray=[-2,-1]
+        assertEquals(7, pgParams.size());
         assertEquals(1, pgParams.get(0));
         assertEquals(60, pgParams.get(3));
         assertEquals(68, pgParams.get(4));
-        assertEquals(-1, pgParams.get(5));
-        assertEquals(0, pgParams.get(6));
-        assertEquals(-2, pgParams.get(7));
-        assertEquals(-1, pgParams.get(8));
+        LookupRaw.ArrayParam gridXArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(5));
+        assertArrayEquals(new Object[] { -1, 0 }, gridXArr.elements());
+        LookupRaw.ArrayParam gridZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(6));
+        assertArrayEquals(new Object[] { -2, -1 }, gridZArr.elements());
+
+        // Single grid cell (min == max): uses exact equality grid_x = ? AND grid_z = ?
+        LookupRaw.BoundSql pgSameGrid = LookupRaw.buildSpatialPredicate(
+                "block", 1, 100, 110, 60, 70, 200, 210, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgSameGrid.sql().contains("grid_x = ? AND grid_z = ?"), pgSameGrid.sql());
+        assertFalse(pgSameGrid.sql().contains("BETWEEN"), pgSameGrid.sql());
+        assertEquals(0, pgSameGrid.parameters().get(pgSameGrid.parameters().size() - 2));
+        assertEquals(1, pgSameGrid.parameters().get(pgSameGrid.parameters().size() - 1));
 
         // MySQL small radius: uses x IN (?,?,?,?,?) AND z IN (?,?,?,?,?), no grid_x/grid_z
         LookupRaw.BoundSql mysqlSmall = LookupRaw.buildSpatialPredicate(
@@ -92,12 +101,20 @@ class QuerySqlSecurityTest {
         assertFalse(mysqlSmall.sql().contains("grid_x"));
         assertEquals(List.of(1, 10, 11, 12, 20, 21, 22), mysqlSmall.parameters());
 
-        // Large radius (span 101 > 21): falls back to range predicates + grid_x/grid_z on PG
-        LookupRaw.BoundSql pgLarge = LookupRaw.buildSpatialPredicate(
+        // Medium radius (span 101 > 21, grid span <= 16): range x/z + grid_x = ? AND grid_z = ANY(?::int[])
+        LookupRaw.BoundSql pgMedium = LookupRaw.buildSpatialPredicate(
                 "block", 1, 0, 100, null, null, 0, 256, DatabaseType.POSTGRESQL_TIMESCALEDB);
-        assertTrue(pgLarge.sql().contains("x >= ? AND x <= ? AND z >= ? AND z <= ?"));
-        assertTrue(pgLarge.sql().contains("grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?"));
-        assertEquals(List.of(1, 0, 100, 0, 256, 0, 0, 0, 2), pgLarge.parameters());
+        assertTrue(pgMedium.sql().contains("x >= ? AND x <= ? AND z >= ? AND z <= ?"));
+        assertTrue(pgMedium.sql().contains("grid_x = ? AND grid_z = ANY(?::int[])"), pgMedium.sql());
+        assertEquals(0, pgMedium.parameters().get(5));
+        LookupRaw.ArrayParam medGridZ = assertInstanceOf(LookupRaw.ArrayParam.class, pgMedium.parameters().get(6));
+        assertArrayEquals(new Object[] { 0, 1, 2 }, medGridZ.elements());
+
+        // Huge radius (grid span > 16): falls back to grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?
+        LookupRaw.BoundSql pgHuge = LookupRaw.buildSpatialPredicate(
+                "block", 1, 0, 5000, null, null, 0, 5000, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgHuge.sql().contains("grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?"), pgHuge.sql());
+        assertEquals(List.of(1, 0, 5000, 0, 5000, 0, 39, 0, 39), pgHuge.parameters());
     }
 
     @Test
@@ -106,12 +123,12 @@ class QuerySqlSecurityTest {
 
         LookupRaw.BoundSql pgNotRolledBack = LookupRaw.buildRollbackStatePredicate(
                 "block", "", LookupRollbackState.NOT_ROLLED_BACK, false, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
-        assertTrue(pgNotRolledBack.sql().startsWith("NOT EXISTS (SELECT 1 FROM co_rollback_state rs WHERE rs.table_id = ?"));
+        assertTrue(pgNotRolledBack.sql().startsWith("NOT EXISTS (SELECT 1 FROM co_rollback_state rs WHERE rs.table_id = ? AND rs.event_time = time AND rs.event_rowid = rowid"));
         assertTrue(pgNotRolledBack.sql().contains("rs.rolled_back = ANY(?::smallint[])"));
 
         LookupRaw.BoundSql pgRolledBack = LookupRaw.buildRollbackStatePredicate(
-                "block", "", LookupRollbackState.ROLLED_BACK, false, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
-        assertTrue(pgRolledBack.sql().startsWith("EXISTS (SELECT 1 FROM co_rollback_state rs WHERE rs.table_id = ?"));
+                "block", "b", LookupRollbackState.ROLLED_BACK, false, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgRolledBack.sql().startsWith("EXISTS (SELECT 1 FROM co_rollback_state rs WHERE rs.table_id = ? AND rs.event_time = b.time AND rs.event_rowid = b.rowid"));
 
         LookupRaw.BoundSql mysqlNotRolledBack = LookupRaw.buildRollbackStatePredicate(
                 "block", "", LookupRollbackState.NOT_ROLLED_BACK, false, prefix, DatabaseType.MYSQL);
@@ -119,11 +136,17 @@ class QuerySqlSecurityTest {
         assertEquals(List.of((short) 0, (short) 2), mysqlNotRolledBack.parameters());
 
         LookupRaw.BoundSql inner = new LookupRaw.SqlBuilder()
-                .append("SELECT rowid as id, time FROM co_block LIMIT ?").addInt(10).build();
+                .append("SELECT rowid as id, time, meta_id, meta as raw_metadata FROM co_block LIMIT ?").addInt(10).build();
         LookupRaw.BoundSql wrapped = LookupRaw.wrapWithRollbackStateJoin(
                 inner, LookupRaw.ROLLBACK_TABLE_BLOCK, " ORDER BY q.time DESC, q.id DESC", prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
         assertTrue(wrapped.sql().contains("LEFT JOIN co_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"));
         assertTrue(wrapped.sql().contains("COALESCE(rs.rolled_back, 0) AS effective_rolled_back"));
+
+        LookupRaw.BoundSql wrappedWithMeta = LookupRaw.wrapWithRollbackStateJoin(
+                inner, true, LookupRaw.ROLLBACK_TABLE_BLOCK, "meta", " ORDER BY q.time DESC, q.id DESC", prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(wrappedWithMeta.sql().contains("COALESCE(m.data, q.raw_metadata) AS meta"), wrappedWithMeta.sql());
+        assertTrue(wrappedWithMeta.sql().contains("LEFT JOIN co_item_meta_map m ON m.id = q.meta_id"), wrappedWithMeta.sql());
+        assertTrue(wrappedWithMeta.sql().contains("LEFT JOIN co_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"), wrappedWithMeta.sql());
 
         LookupRaw.BoundSql restoreSql = LookupRaw.buildRestoreReverseLookupSql(
                 prefix, DatabaseType.POSTGRESQL_TIMESCALEDB, "block", 1000L, 2000L, false, 5000);
@@ -137,12 +160,12 @@ class QuerySqlSecurityTest {
         LookupCursor cursor = new LookupCursor(2, 10, 1700000000L, 1, 987654321L, true, 500L, 42);
 
         LookupRaw.BoundSql pgSingle = LookupRaw.buildKeysetPredicate("time", "rowid", null, cursor, DatabaseType.POSTGRESQL);
-        assertEquals("(time, rowid) < (?, ?)", pgSingle.sql());
-        assertEquals(List.of(1700000000L, 987654321L), pgSingle.parameters());
+        assertEquals("time <= ? AND (time, rowid) < (?, ?)", pgSingle.sql());
+        assertEquals(List.of(1700000000L, 1700000000L, 987654321L), pgSingle.parameters());
 
         LookupRaw.BoundSql pgMulti = LookupRaw.buildKeysetPredicate("time", "id", "tbl", cursor, DatabaseType.POSTGRESQL_TIMESCALEDB);
-        assertEquals("(time, tbl, id) < (?, ?, ?)", pgMulti.sql());
-        assertEquals(List.of(1700000000L, 1, 987654321L), pgMulti.parameters());
+        assertEquals("time <= ? AND (time, tbl, id) < (?, ?, ?)", pgMulti.sql());
+        assertEquals(List.of(1700000000L, 1700000000L, 1, 987654321L), pgMulti.parameters());
 
         LookupRaw.BoundSql mysqlSingle = LookupRaw.buildKeysetPredicate("time", "rowid", null, cursor, DatabaseType.MYSQL);
         assertEquals("(time < ? OR (time = ? AND rowid < ?))", mysqlSingle.sql());

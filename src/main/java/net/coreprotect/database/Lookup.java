@@ -173,12 +173,20 @@ public class Lookup extends Queue {
     }
 
     public static LookupSummaryPage performSummaryLookupPage(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, EntityLookupContext entityContext, Location location, Integer[] radius, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId, boolean failOnError) {
+        return performSummaryLookupPage(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, startTime, endTime, limitOffset, limitCount, restrictWorld, entityContainerId, rollbackState, explicitWorldId, failOnError, null);
+    }
+
+    public static LookupSummaryPage performSummaryLookupPage(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, EntityLookupContext entityContext, Location location, Integer[] radius, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId, boolean failOnError, long[] totalRecordRowsOut) {
         if (!hasSummaryActions(actionList)) {
+            if (totalRecordRowsOut != null && totalRecordRowsOut.length > 0) {
+                totalRecordRowsOut[0] = 0L;
+            }
             return new LookupSummaryPage(0L, Collections.emptyList());
         }
 
         List<LookupSummaryRow> rows = new ArrayList<>();
         long totalRows = 0L;
+        long totalRecordRows = 0L;
         try (QueryGuard.Permit ignored = QueryGuard.acquire();
                 ResultSet results = LookupRaw.rawSummaryPageResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, startTime, endTime, limitOffset, limitCount, restrictWorld, entityContainerId, rollbackState, explicitWorldId)) {
             if (!hasQueryResult(results, failOnError)) {
@@ -187,12 +195,18 @@ public class Lookup extends Queue {
             while (results.next()) {
                 if (rows.isEmpty()) {
                     totalRows = results.getLong("total_count");
+                    if (totalRecordRowsOut != null && totalRecordRowsOut.length > 0) {
+                        totalRecordRows = results.getLong("total_record_rows");
+                    }
                 }
                 rows.add(summaryRow(results));
             }
         }
         catch (Exception e) {
             handleQueryFailure(e, failOnError);
+        }
+        if (totalRecordRowsOut != null && totalRecordRowsOut.length > 0) {
+            totalRecordRowsOut[0] = totalRecordRows;
         }
         return new LookupSummaryPage(totalRows, rows);
     }
@@ -301,21 +315,25 @@ public class Lookup extends Queue {
             Integer[] radius, Long[] rowData, long startTime, long endTime, int offset, int size, boolean restrictWorld,
             Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int worldId, int page) {
         int[] source = {0};
+        LookupRaw.EntitySpawnCache entitySpawnCache = new LookupRaw.EntitySpawnCache(startTime, endTime);
         java.util.function.LongFunction<List<Object[]>> fetch = lowerBound -> LookupRaw.performLookupRawInternal(statement,
                 user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actions, entityActionFilter,
                 messageFilters, entityContext, location, radius, rowData, lowerBound, endTime, offset, size + 1, restrictWorld,
-                true, entityContainerId, rollbackState, cursor, worldId, value -> source[0] = value);
+                true, entityContainerId, rollbackState, cursor, worldId, value -> source[0] = value, entitySpawnCache);
         List<Object[]> raw = null;
-        // Chronological top-N on compressed TimescaleDB hypertables can lock and scan all historical
-        // chunks even when the newest rows already fill the requested page. Probe a narrow recent suffix
-        // first (5 min for global unfiltered, 24h for spatial/filtered lookups): a full page (> size rows)
-        // is mathematically guaranteed to be the exact global top-N. Sparse/old areas fall back seamlessly
-        // to the original unrestricted bounds.
-        if (net.coreprotect.config.ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && (offset == 0 || cursor != null)
+        // Chronological top-N on partitioned PostgreSQL 17 / compressed TimescaleDB hypertables can lock
+        // and scan all historical chunks even when the newest rows already fill the requested page. Probe a
+        // narrow recent suffix first (5 min for global high-volume unfiltered, 24h for spatial/filtered lookups):
+        // a full page (> size rows, even after OFFSET) is mathematically guaranteed to be the exact global top-N.
+        // Sparse/old areas fall back seamlessly to the original bounds while reusing pre-resolved entity spawns.
+        DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
+        boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
+                && LookupRaw.useRollbackStateTable(dbType);
+        if (dbType != null && dbType.isPostgreSQL()
+                && !rollbackStateDriven
                 && !actions.contains(LookupActions.USERNAME)) {
-            boolean isGlobalUnfiltered = radius == null && restrictList.isEmpty()
-                    && (checkUsers.isEmpty() || checkUsers.contains("#global"));
+            boolean isGlobalUnfiltered = isGlobalUnfilteredProbe(actions, checkUsers, restrictList, messageFilters,
+                    radius, restrictWorld, worldId, entityContainerId, rollbackState);
             long anchor = cursor != null ? cursor.getTime() : endTime > 0 ? endTime : System.currentTimeMillis() / 1000L;
             long probeWindowSeconds = isGlobalUnfiltered ? 300L : 86_400L;
             long probeStart = anchor - probeWindowSeconds;
@@ -342,6 +360,38 @@ public class Lookup extends Queue {
                     true, count, LookupRaw.resolveLookupBranch(actions, entityContainerId, true));
         }
         return new LookupPage(count, LookupConverter.convertRawLookup(statement, raw), next);
+    }
+
+    static boolean isGlobalUnfilteredProbe(List<Integer> actions, List<String> checkUsers, List<Object> restrictList,
+            List<String> messageFilters, Integer[] radius, boolean restrictWorld, int worldId,
+            Integer entityContainerId, LookupRollbackState rollbackState) {
+        if (radius != null || restrictWorld || worldId > 0 || entityContainerId != null) {
+            return false;
+        }
+        if (restrictList != null && !restrictList.isEmpty()) {
+            return false;
+        }
+        if (messageFilters != null && !messageFilters.isEmpty()) {
+            return false;
+        }
+        if (rollbackState != null && rollbackState != LookupRollbackState.ANY && rollbackState != LookupRollbackState.NOT_ROLLED_BACK) {
+            return false;
+        }
+        if (checkUsers != null && !checkUsers.isEmpty()) {
+            for (String u : checkUsers) {
+                if (!"#global".equals(u)) {
+                    return false;
+                }
+            }
+        }
+        if (actions != null && !actions.isEmpty()) {
+            for (Integer action : actions) {
+                if (action == null || (action != LookupActions.BLOCK_BREAK && action != LookupActions.BLOCK_PLACE)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     static boolean hasQueryResult(Object result, boolean failOnError) {
