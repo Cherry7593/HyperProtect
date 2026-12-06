@@ -5,15 +5,19 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.logging.Logger;
+
+import net.coreprotect.database.DatabaseType;
 
 /**
  * Runtime diagnostics and maintenance helpers for PostgreSQL 17 and TimescaleDB deployments.
  *
- * <p>On TimescaleDB startup, inspects {@code max_locks_per_transaction}, {@code max_connections},
- * and the current hypertable chunk count to warn administrators before cross-chunk queries
- * (e.g. {@code /co near}, {@code /co l}) exhaust PostgreSQL's shared lock table.
+ * <p>On startup, inspects {@code max_locks_per_transaction}, {@code max_connections},
+ * TimescaleDB chunk count, {@code jit}, {@code shared_buffers}, and {@code timescaledb.enable_chunk_skipping}
+ * to log concise, actionable tuning hints derived from {@link PostgresTuningGenerator}.
  */
 public final class PostgresMaintenance {
 
@@ -30,6 +34,27 @@ public final class PostgresMaintenance {
      * {@code LOCK} (~136 B) + 2×{@code PROCLOCK} (~128 B) + hash entries &amp; overhead (~86 B) ≈ 350 B.
      */
     public static final long ESTIMATED_BYTES_PER_LOCK_SLOT = 350L;
+
+    /** Minimum recommended {@code shared_buffers} before logging a startup tuning hint (256 MiB). */
+    public static final long MIN_RECOMMENDED_SHARED_BUFFERS_BYTES = 256L * PostgresTuningGenerator.MIB;
+
+    /**
+     * Snapshot of live PostgreSQL / TimescaleDB startup settings and actionable tuning hints
+     * produced via {@link PostgresTuningGenerator}.
+     */
+    public record StartupTuningDiagnostics(
+            DatabaseType effectiveMode,
+            String jitSetting,
+            String chunkSkippingSetting,
+            Integer maxLocksPerTransaction,
+            Long sharedBuffersBytes,
+            PostgresTuningGenerator.TuningRecommendation recommendation,
+            List<String> hints) {
+
+        public boolean hasHints() {
+            return hints != null && !hints.isEmpty();
+        }
+    }
 
     /**
      * Diagnostic snapshot of PostgreSQL's shared lock table capacity relative to TimescaleDB chunks.
@@ -149,7 +174,75 @@ public final class PostgresMaintenance {
         return diagnostic;
     }
 
-    private static Integer queryIntSetting(Connection connection, String sql) {
+    /**
+     * Inspects key live PostgreSQL / TimescaleDB settings at startup ({@code jit}, {@code shared_buffers},
+     * {@code max_locks_per_transaction}, and {@code timescaledb.enable_chunk_skipping} in TimescaleDB mode)
+     * and logs concise actionable tuning hints using {@link PostgresTuningGenerator}.
+     *
+     * <p>Never throws on missing permissions or mocked connections; uses {@code SAVEPOINT} protection
+     * whenever {@code autoCommit == false}.
+     */
+    public static StartupTuningDiagnostics checkStartupTuningDiagnostics(Connection connection, DatabaseType effectiveMode) {
+        return checkStartupTuningDiagnostics(connection, effectiveMode, LOGGER);
+    }
+
+    static StartupTuningDiagnostics checkStartupTuningDiagnostics(
+            Connection connection,
+            DatabaseType effectiveMode,
+            Logger logger) {
+        Objects.requireNonNull(connection, "connection");
+        DatabaseType resolvedMode = (effectiveMode != null && effectiveMode.isPostgreSQL())
+                ? effectiveMode
+                : DatabaseType.POSTGRESQL;
+        Logger targetLogger = logger != null ? logger : LOGGER;
+
+        String jit = queryStringSetting(connection, "SHOW jit");
+        String rawSharedBuffers = queryStringSetting(connection, "SHOW shared_buffers");
+        Long sharedBuffersBytes = PostgresTuningGenerator.parsePostgresSizeBytes(rawSharedBuffers);
+        Integer maxLocks = queryIntSetting(connection, "SHOW max_locks_per_transaction");
+        String chunkSkipping = resolvedMode.isTimescaleDB()
+                ? queryStringSetting(connection, "SHOW timescaledb.enable_chunk_skipping")
+                : null;
+
+        long estimatedBudgetBytes = (sharedBuffersBytes != null && sharedBuffersBytes >= 512L * PostgresTuningGenerator.MIB)
+                ? Math.max(4L * PostgresTuningGenerator.GIB, sharedBuffersBytes * 3L)
+                : 4L * PostgresTuningGenerator.GIB;
+        int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
+        PostgresTuningGenerator.TuningRecommendation rec =
+                PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, resolvedMode);
+
+        List<String> hints = new ArrayList<>(4);
+        if (jit != null && "on".equalsIgnoreCase(jit.trim())) {
+            hints.add("jit = on (set jit = off to avoid JIT compilation latency on short partitioned/hypertable lookups)");
+        }
+        if (resolvedMode.isTimescaleDB() && chunkSkipping != null && "off".equalsIgnoreCase(chunkSkipping.trim())) {
+            hints.add("timescaledb.enable_chunk_skipping = off (set timescaledb.enable_chunk_skipping = on for compressed chunk pruning)");
+        }
+        if (sharedBuffersBytes != null && sharedBuffersBytes < MIN_RECOMMENDED_SHARED_BUFFERS_BYTES) {
+            hints.add("shared_buffers = " + rawSharedBuffers.trim()
+                    + " is low (recommended >= " + PostgresTuningGenerator.formatPostgresSize(rec.sharedBuffersBytes()) + ")");
+        }
+        if (maxLocks != null && maxLocks > 0 && maxLocks < MIN_SAFE_MAX_LOCKS_PER_TRANSACTION) {
+            hints.add("max_locks_per_transaction = " + maxLocks
+                    + " (recommended >= " + rec.recommendedMaxLocksPerTransaction() + ")");
+        }
+
+        List<String> immutableHints = List.copyOf(hints);
+        if (!immutableHints.isEmpty()) {
+            targetLogger.warning("PostgreSQL startup tuning hints: " + String.join("; ", immutableHints)
+                    + ". " + rec.toConciseStartupHint());
+        }
+        return new StartupTuningDiagnostics(
+                resolvedMode,
+                jit,
+                chunkSkipping,
+                maxLocks,
+                sharedBuffersBytes,
+                rec,
+                immutableHints);
+    }
+
+    private static String queryStringSetting(Connection connection, String sql) {
         Savepoint savepoint = null;
         try {
             if (!connection.getAutoCommit()) {
@@ -157,21 +250,34 @@ public final class PostgresMaintenance {
             }
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
-                Integer value = null;
+                String value = null;
                 if (rs != null && rs.next()) {
                     String raw = rs.getString(1);
                     if (raw != null && !raw.isBlank()) {
-                        value = Integer.parseInt(raw.trim());
+                        value = raw.trim();
                     }
                 }
                 releaseQuietly(connection, savepoint);
                 return value;
             }
         }
-        catch (SQLException | NumberFormatException ignored) {
+        catch (SQLException ignored) {
             rollbackAndReleaseQuietly(connection, savepoint);
         }
         return null;
+    }
+
+    private static Integer queryIntSetting(Connection connection, String sql) {
+        String raw = queryStringSetting(connection, sql);
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(raw);
+        }
+        catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private static long queryChunkCount(Connection connection) {

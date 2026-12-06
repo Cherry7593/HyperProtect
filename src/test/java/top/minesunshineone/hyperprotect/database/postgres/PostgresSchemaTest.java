@@ -2,18 +2,22 @@ package top.minesunshineone.hyperprotect.database.postgres;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.zaxxer.hikari.HikariConfig;
 import org.junit.jupiter.api.Test;
@@ -89,23 +93,25 @@ class PostgresSchemaTest {
 
         List<String> hypertables = PostgresSchema.buildTimescaleHypertableStatements("co_", options);
         String htJoined = String.join("\n", hypertables);
-        assertTrue(htJoined.contains("create_hypertable('co_block', by_range('time', 43200), if_not_exists => TRUE)"));
+        assertTrue(htJoined.contains("create_hypertable('co_block', by_range('time', 86400), if_not_exists => TRUE)"));
         assertTrue(htJoined.contains("create_hypertable('co_sign', by_range('time', 604800), if_not_exists => TRUE)"));
         assertTrue(htJoined.contains("timescaledb.compress_segmentby = 'wid, grid_x, grid_z'"));
         assertTrue(htJoined.contains("timescaledb.compress_orderby = 'time DESC, rowid DESC, x, z'"));
+        assertFalse(htJoined.toLowerCase().contains("set access method hypercore"),
+                "Must never emit deprecated/removed SET ACCESS METHOD hypercore");
 
         List<String> colIdx = PostgresSchema.buildHypercoreSecondaryIndexStatements("co_");
         assertEquals(9, colIdx.size());
         String colIdxJoined = String.join("\n", colIdx);
         assertTrue(colIdxJoined.contains("ALTER TABLE co_block SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_item SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_sign SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_item SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_sign SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_chat SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_command SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_session SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_session SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), minmax(x), minmax(z), minmax(y)')"));
 
         List<String> chunkSkip = PostgresSchema.buildTimescaleChunkSkippingStatements("co_");
         assertTrue(chunkSkip.contains("SELECT enable_chunk_skipping('co_block', 'wid', if_not_exists => TRUE)"));
@@ -165,8 +171,9 @@ class PostgresSchemaTest {
         });
 
         PostgresSchema.initialize(connWithTrgm, "hp_", DatabaseType.POSTGRESQL, PostgresSchema.SchemaOptions.defaults(true));
-        assertTrue(executedWithTrgm.contains("CREATE INDEX IF NOT EXISTS hp_chat_msg_trgm_idx ON hp_chat USING gin (LOWER(message) gin_trgm_ops)"));
-        assertTrue(executedWithTrgm.contains("CREATE INDEX IF NOT EXISTS hp_command_msg_trgm_idx ON hp_command USING gin (LOWER(message) gin_trgm_ops)"));
+        assertTrue(executedWithTrgm.contains("CREATE INDEX IF NOT EXISTS hp_chat_msg_trgm_idx ON hp_chat USING gin (message gin_trgm_ops)"));
+        assertTrue(executedWithTrgm.contains("CREATE INDEX IF NOT EXISTS hp_command_msg_trgm_idx ON hp_command USING gin (message gin_trgm_ops)"));
+        assertFalse(executedWithTrgm.stream().anyMatch(s -> s.contains("LOWER(message) gin_trgm_ops")));
 
         Connection connWithoutTrgm = mock(Connection.class);
         Statement stmtWithoutTrgm = mock(Statement.class);
@@ -215,9 +222,11 @@ class PostgresSchemaTest {
         Connection conn = mock(Connection.class);
         Statement stmt = mock(Statement.class);
         ResultSet presentRs = mock(ResultSet.class);
+        when(conn.getAutoCommit()).thenReturn(true);
         when(conn.createStatement()).thenReturn(stmt);
-        when(stmt.executeQuery("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb' LIMIT 1")).thenReturn(presentRs);
+        when(stmt.executeQuery("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb' LIMIT 1")).thenReturn(presentRs);
         when(presentRs.next()).thenReturn(true);
+        when(presentRs.getString(1)).thenReturn("2.22.0");
 
         when(stmt.execute(anyString())).thenAnswer(inv -> {
             String sql = inv.getArgument(0);
@@ -295,6 +304,7 @@ class PostgresSchemaTest {
                 return null;
             });
             when(extRs.next()).thenReturn(true);
+            when(extRs.getString(1)).thenReturn("2.22.0");
             when(compressedRs.next()).thenReturn(true, false);
             when(compressedRs.getString(1)).thenReturn("hp_block");
             when(legacyTsRs.next()).thenReturn(true, true, false);
@@ -357,8 +367,308 @@ class PostgresSchemaTest {
         assertTrue(pgRead.isReadOnly());
         assertNull(pgRead.getConnectionTestQuery());
         String options = pgRead.getDataSourceProperties().getProperty("options");
-        assertTrue(options.contains("statement_timeout=15000"));
+        assertTrue(options.contains("statement_timeout=" + ConfigHandler.READ_STATEMENT_TIMEOUT_MS));
         assertTrue(options.contains("lock_timeout=5000"));
         assertTrue(options.contains("idle_in_transaction_session_timeout=30000"));
+    }
+
+    @Test
+    void timescaleVersionSemVerParsingAndFeatureGatingWorkAcross217To226() {
+        assertEquals(new PostgresSchema.TimescaleVersion(2, 17, 1), PostgresSchema.TimescaleVersion.parse("2.17.1"));
+        assertEquals(new PostgresSchema.TimescaleVersion(2, 22, 0), PostgresSchema.TimescaleVersion.parse("2.22.0"));
+        assertEquals(new PostgresSchema.TimescaleVersion(2, 26, 1), PostgresSchema.TimescaleVersion.parse("2.26.1-dev"));
+        assertEquals(new PostgresSchema.TimescaleVersion(2, 18, 0), PostgresSchema.TimescaleVersion.parse("2.18"));
+        assertNull(PostgresSchema.TimescaleVersion.parse(null));
+        assertNull(PostgresSchema.TimescaleVersion.parse(" "));
+        assertNull(PostgresSchema.TimescaleVersion.parse("invalid"));
+
+        var v2170 = new PostgresSchema.TimescaleVersion(2, 17, 0);
+        var v2171 = new PostgresSchema.TimescaleVersion(2, 17, 1);
+        var v2180 = new PostgresSchema.TimescaleVersion(2, 18, 0);
+        var v2220 = new PostgresSchema.TimescaleVersion(2, 22, 0);
+        var v2260 = new PostgresSchema.TimescaleVersion(2, 26, 0);
+
+        // enable_chunk_skipping gated on >= 2.17.1
+        assertTrue(PostgresSchema.buildTimescaleChunkSkippingStatements("hp_", v2170).isEmpty());
+        assertFalse(PostgresSchema.buildTimescaleChunkSkippingStatements("hp_", v2171).isEmpty());
+        assertFalse(PostgresSchema.buildTimescaleChunkSkippingStatements("hp_", v2260).isEmpty());
+
+        // timescaledb.sparse_index gated on >= 2.22.0
+        assertTrue(PostgresSchema.buildHypercoreSecondaryIndexStatements("hp_", v2171).isEmpty());
+        assertTrue(PostgresSchema.buildHypercoreSecondaryIndexStatements("hp_", v2180).isEmpty());
+
+        List<String> sparse222 = PostgresSchema.buildHypercoreSecondaryIndexStatements("hp_", v2220);
+        assertEquals(9, sparse222.size());
+        String joined222 = String.join("\n", sparse222);
+        assertTrue(joined222.contains("hp_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
+        assertFalse(joined222.contains("bloom(\"user\", type)"), "2.22 must not emit 2.26 composite bloom");
+        assertFalse(joined222.contains("bloom(\"user\", action)"), "2.22 must not emit 2.26 composite bloom");
+
+        // Composite multi-column bloom(col1, col2) gated on >= 2.26.0
+        List<String> sparse226 = PostgresSchema.buildHypercoreSecondaryIndexStatements("hp_", v2260);
+        assertEquals(9, sparse226.size());
+        String joined226 = String.join("\n", sparse226);
+        assertTrue(joined226.contains("hp_block SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
+        assertTrue(joined226.contains("hp_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
+        assertTrue(joined226.contains("hp_item SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
+        assertTrue(joined226.contains("hp_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)')"));
+        assertTrue(joined226.contains("hp_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(joined226.contains("hp_sign SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(joined226.contains("hp_session SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(joined226.contains("hp_chat SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(joined226.contains("hp_command SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
+    }
+
+    @Test
+    void applyTimescaleChunkSkippingContinuesPastPerStatementFailures() throws SQLException {
+        Connection conn = mock(Connection.class);
+        Statement stmt = mock(Statement.class);
+        when(conn.getAutoCommit()).thenReturn(true);
+
+        List<String> expected = PostgresSchema.buildTimescaleChunkSkippingStatements("hp_", PostgresSchema.CHUNK_SKIPPING_MIN_VERSION);
+        List<String> attempted = new ArrayList<>();
+        AtomicInteger callCount = new AtomicInteger();
+        when(stmt.execute(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            attempted.add(sql);
+            int n = callCount.incrementAndGet();
+            // Fail on the first enable_chunk_skipping statement and the 5th statement
+            if (n == 2 || n == 6) {
+                throw new SQLException("simulated per-column chunk skipping failure");
+            }
+            return false;
+        });
+
+        int applied = PostgresSchema.applyTimescaleChunkSkipping(conn, stmt, "hp_", new PostgresSchema.TimescaleVersion(2, 22, 0));
+        assertEquals(expected.size() + 1, attempted.size(),
+                "Must attempt SET GUC plus ALL chunk-skipping statements without early return");
+        assertEquals(expected.size() - 2, applied);
+
+        // Older TimescaleDB 2.17.0 skips cleanly without executing any statement
+        List<String> olderAttempted = new ArrayList<>();
+        Statement olderStmt = mock(Statement.class);
+        when(olderStmt.execute(anyString())).thenAnswer(inv -> {
+            olderAttempted.add(inv.getArgument(0));
+            return false;
+        });
+        assertEquals(0, PostgresSchema.applyTimescaleChunkSkipping(conn, olderStmt, "hp_", new PostgresSchema.TimescaleVersion(2, 17, 0)));
+        assertTrue(olderAttempted.isEmpty());
+    }
+
+    @Test
+    void freshInstallTupleAlignmentPlacesFixedSmallIntColumnsBeforeVariableLengthByteaAndText() {
+        List<String> core = PostgresSchema.buildCoreDdlStatements("hp_", DatabaseType.POSTGRESQL, PostgresSchema.SchemaOptions.defaults(false));
+        for (String ddl : core) {
+            if (ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_block ")) {
+                assertTrue(ddl.indexOf("action SMALLINT") < ddl.indexOf("meta BYTEA"), ddl);
+                assertTrue(ddl.indexOf("rolled_back SMALLINT") < ddl.indexOf("meta BYTEA"), ddl);
+                assertTrue(ddl.indexOf("rolled_back SMALLINT") < ddl.indexOf("blockdata BYTEA"), ddl);
+                assertTrue(ddl.contains("state_id INTEGER NOT NULL DEFAULT 0"), ddl);
+            }
+            else if (ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_container ")
+                    || ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_entity_container ")
+                    || ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_entity_interaction ")) {
+                assertTrue(ddl.indexOf("action SMALLINT") < ddl.indexOf("metadata BYTEA"), ddl);
+                assertTrue(ddl.indexOf("rolled_back SMALLINT") < ddl.indexOf("metadata BYTEA"), ddl);
+            }
+            else if (ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_item ")) {
+                assertTrue(ddl.indexOf("amount INTEGER") < ddl.indexOf("data BYTEA"), ddl);
+                assertTrue(ddl.indexOf("action SMALLINT") < ddl.indexOf("data BYTEA"), ddl);
+                assertTrue(ddl.indexOf("rolled_back SMALLINT") < ddl.indexOf("data BYTEA"), ddl);
+            }
+            else if (ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_sign ")) {
+                assertTrue(ddl.indexOf("rolled_back SMALLINT") < ddl.indexOf("line_1 TEXT"), ddl);
+            }
+            else if (ddl.startsWith("CREATE TABLE IF NOT EXISTS hp_entity_spawn ")) {
+                assertTrue(ddl.indexOf("removed SMALLINT") < ddl.indexOf("data BYTEA"), ddl);
+            }
+        }
+    }
+
+    @Test
+    void autoUpgradeMigrationsRunIdempotentlyAndHandleCompressedHypertablesSafely() throws SQLException {
+        // 1. Existing PG17 DB with legacy non-covering _grid_idx and legacy LOWER(message) trgm indexes
+        Connection conn = mock(Connection.class);
+        Statement stmt = mock(Statement.class);
+        ResultSet trgmRs = mock(ResultSet.class);
+        ResultSet emptyMigrationsRs = mock(ResultSet.class);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.createStatement()).thenReturn(stmt);
+        when(emptyMigrationsRs.next()).thenReturn(false);
+        when(trgmRs.next()).thenReturn(true);
+
+        when(stmt.executeQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.equals("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm' LIMIT 1")) {
+                return trgmRs;
+            }
+            if (sql.equals("SELECT name FROM hp_schema_migrations")) {
+                return emptyMigrationsRs;
+            }
+            if (sql.contains("pg_get_indexdef") && sql.contains("_grid_idx")) {
+                ResultSet rs = mock(ResultSet.class);
+                when(rs.next()).thenReturn(true);
+                when(rs.getString(1)).thenReturn("CREATE INDEX hp_block_grid_idx ON public.hp_block USING btree (wid, grid_x, grid_z, \"time\" DESC, rowid DESC)");
+                return rs;
+            }
+            if (sql.contains("pg_get_indexdef") && sql.contains("_msg_trgm_idx")) {
+                ResultSet rs = mock(ResultSet.class);
+                when(rs.next()).thenReturn(true);
+                when(rs.getString(1)).thenReturn("CREATE INDEX hp_chat_msg_trgm_idx ON public.hp_chat USING gin (lower(message) gin_trgm_ops)");
+                return rs;
+            }
+            return null;
+        });
+
+        List<String> executed = new ArrayList<>();
+        when(stmt.execute(anyString())).thenAnswer(inv -> {
+            executed.add(inv.getArgument(0));
+            return false;
+        });
+
+        PostgresSchema.initialize(conn, "hp_", DatabaseType.POSTGRESQL, PostgresSchema.SchemaOptions.defaults(true));
+
+        // Verify all 6 _rowid_idx dropped
+        for (String table : PostgresSchema.ROWID_INDEX_DROP_TABLES) {
+            assertTrue(executed.contains("DROP INDEX IF EXISTS hp_" + table + "_rowid_idx"), "Expected drop of " + table + "_rowid_idx");
+        }
+        // Verify covering _grid_idx rebuilt atomically
+        assertTrue(executed.stream().anyMatch(s -> s.contains("DROP INDEX IF EXISTS hp_block_grid_idx") && s.contains("INCLUDE (x, y, z)")));
+        // Verify legacy LOWER(message) trgm index rebuilt to message gin_trgm_ops
+        assertTrue(executed.stream().anyMatch(s -> s.contains("DROP INDEX IF EXISTS hp_chat_msg_trgm_idx") && s.contains("USING gin (message gin_trgm_ops)")));
+        // Verify storage params & extended stats executed
+        assertTrue(executed.contains("ALTER TABLE hp_rollback_state SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)"));
+        assertTrue(executed.contains("CREATE STATISTICS IF NOT EXISTS hp_entity_spawn_spatial_stats (dependencies, ndistinct, mcv) ON current_wid, x, z, removed FROM hp_entity_spawn"));
+        // Verify migrations recorded
+        assertTrue(executed.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_DROP_ROWID_IDX)));
+        assertTrue(executed.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_SKULL_PROFILE_IDX)));
+        assertTrue(executed.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_GRID_COVERING_IDX)));
+        assertTrue(executed.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_TRGM_MESSAGE_IDX)));
+        assertTrue(executed.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_STORAGE_PARAMS_AND_STATS)));
+
+        // 2. Idempotency: when all migrations are already in schema_migrations, none re-execute
+        Connection idempConn = mock(Connection.class);
+        Statement idempStmt = mock(Statement.class);
+        ResultSet appliedRs = mock(ResultSet.class);
+        ResultSet tsExtRs = mock(ResultSet.class);
+        when(idempConn.getAutoCommit()).thenReturn(true);
+        when(idempConn.createStatement()).thenReturn(idempStmt);
+        when(tsExtRs.next()).thenReturn(true);
+        when(tsExtRs.getString(1)).thenReturn("2.26.0");
+        when(appliedRs.next()).thenReturn(true, true, true, true, true, true, false);
+        when(appliedRs.getString(1)).thenReturn(
+                PostgresSchema.MIGRATION_BLOCK_CHUNK_24H,
+                PostgresSchema.MIGRATION_DROP_ROWID_IDX,
+                PostgresSchema.MIGRATION_SKULL_PROFILE_IDX,
+                PostgresSchema.MIGRATION_GRID_COVERING_IDX,
+                PostgresSchema.MIGRATION_TRGM_MESSAGE_IDX,
+                PostgresSchema.MIGRATION_STORAGE_PARAMS_AND_STATS);
+        when(idempStmt.executeQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("FROM pg_extension WHERE extname = 'timescaledb'")) {
+                return tsExtRs;
+            }
+            if (sql.equals("SELECT name FROM hp_schema_migrations")) {
+                return appliedRs;
+            }
+            return null;
+        });
+        List<String> idempExecuted = new ArrayList<>();
+        when(idempStmt.execute(anyString())).thenAnswer(inv -> {
+            idempExecuted.add(inv.getArgument(0));
+            return false;
+        });
+
+        PostgresSchema.initialize(idempConn, "hp_", DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
+        assertFalse(idempExecuted.stream().anyMatch(s -> s.startsWith("DROP INDEX IF EXISTS")));
+        assertFalse(idempExecuted.stream().anyMatch(s -> s.contains("set_chunk_time_interval")));
+        assertFalse(idempExecuted.stream().anyMatch(s -> s.contains("CREATE STATISTICS")));
+        assertFalse(idempExecuted.stream().anyMatch(s -> s.contains("pg_opt_v1_")));
+
+        // 3. Compressed legacy TimescaleDB hypertable rejecting grid index rebuild:
+        //    must NOT crash startup and must NOT record pg_opt_v1_grid_covering_idx as complete
+        Connection legacyTsConn = mock(Connection.class);
+        Statement legacyTsStmt = mock(Statement.class);
+        ResultSet legacyExtRs = mock(ResultSet.class);
+        ResultSet compressedRs = mock(ResultSet.class);
+        Savepoint sp = mock(Savepoint.class);
+        when(legacyTsConn.getAutoCommit()).thenReturn(false);
+        when(legacyTsConn.setSavepoint()).thenReturn(sp);
+        when(legacyTsConn.createStatement()).thenReturn(legacyTsStmt);
+        when(legacyExtRs.next()).thenReturn(true);
+        when(legacyExtRs.getString(1)).thenReturn("2.17.1");
+        when(compressedRs.next()).thenReturn(true, false);
+        when(compressedRs.getString(1)).thenReturn("hp_block");
+
+        when(legacyTsStmt.executeQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("FROM pg_extension WHERE extname = 'timescaledb'")) {
+                return legacyExtRs;
+            }
+            if (sql.startsWith("SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks")) {
+                return compressedRs;
+            }
+            if (sql.contains("pg_get_indexdef") && sql.contains("hp_block_grid_idx")) {
+                ResultSet rs = mock(ResultSet.class);
+                when(rs.next()).thenReturn(true);
+                when(rs.getString(1)).thenReturn("CREATE INDEX hp_block_grid_idx ON public.hp_block USING btree (wid, grid_x, grid_z, \"time\" DESC, rowid DESC)");
+                return rs;
+            }
+            return null;
+        });
+
+        List<String> legacyTsExecuted = new ArrayList<>();
+        when(legacyTsStmt.execute(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            legacyTsExecuted.add(sql);
+            if (sql.contains("DROP INDEX IF EXISTS hp_block_grid_idx")) {
+                throw new SQLException("cannot create index on compressed hypertable chunk");
+            }
+            return false;
+        });
+
+        PostgresSchema.InitializationResult tsRes = PostgresSchema.initialize(
+                legacyTsConn, "hp_", DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
+        assertEquals(DatabaseType.POSTGRESQL_TIMESCALEDB, tsRes.effectiveMode());
+        assertTrue(legacyTsExecuted.contains("SELECT set_chunk_time_interval('hp_block', 86400)"));
+        assertTrue(legacyTsExecuted.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_BLOCK_CHUNK_24H)));
+        assertFalse(legacyTsExecuted.stream().anyMatch(s -> s.contains(PostgresSchema.MIGRATION_GRID_COVERING_IDX)),
+                "Failed compressed-chunk index rebuild must NOT be recorded as completed migration");
+        verify(legacyTsConn, org.mockito.Mockito.atLeastOnce()).rollback(sp);
+    }
+
+    @Test
+    void ensureNativePartitionsGuardsDefaultPartitionConflictAndLegacyOverlap() throws SQLException {
+        Connection conn = mock(Connection.class);
+        Statement stmt = mock(Statement.class);
+        Savepoint sp = mock(Savepoint.class);
+        when(conn.getAutoCommit()).thenReturn(false);
+        when(conn.setSavepoint()).thenReturn(sp);
+        when(conn.createStatement()).thenReturn(stmt);
+
+        List<String> allPlanned = PostgresSchema.buildNativePartitionStatements(
+                "hp_", 1_700_000_000L, PostgresSchema.SchemaOptions.defaults(true));
+        AtomicInteger idx = new AtomicInteger();
+        List<String> attempted = new ArrayList<>();
+        when(stmt.execute(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            attempted.add(sql);
+            int n = idx.incrementAndGet();
+            if (n == 1) {
+                throw new SQLException("updated partition constraint for default partition \"hp_block_default\" would be violated by some row", "23514");
+            }
+            if (n == 2) {
+                throw new SQLException("partition \"hp_block_p_20231114_0000\" would overlap partition \"hp_block_p_20231114_1200\"", "42P17");
+            }
+            return false;
+        });
+
+        int succeeded = PostgresSchema.ensureNativePartitions(
+                conn, "hp_", 1_700_000_000L, PostgresSchema.SchemaOptions.defaults(true));
+        assertEquals(allPlanned.size(), attempted.size(),
+                "Default-partition and overlap conflicts must not abort remaining partition creation");
+        assertEquals(allPlanned.size() - 2, succeeded);
+        assertTrue(allPlanned.get(0).contains("WITH (fillfactor = 100, autovacuum_vacuum_insert_scale_factor = 0.02, autovacuum_vacuum_insert_threshold = 10000)"));
+        verify(conn, org.mockito.Mockito.times(2)).rollback(sp);
     }
 }

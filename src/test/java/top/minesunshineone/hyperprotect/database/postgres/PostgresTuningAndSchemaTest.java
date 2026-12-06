@@ -34,7 +34,7 @@ class PostgresTuningAndSchemaTest {
     void chunkIntervalsDifferentiateBlockMediumAndLowVolumeTables() {
         PostgresSchema.SchemaOptions defaults = PostgresSchema.SchemaOptions.defaults(true);
 
-        assertEquals(43_200L, PostgresSchema.chunkIntervalSecondsForTable("block", defaults));
+        assertEquals(86_400L, PostgresSchema.chunkIntervalSecondsForTable("block", defaults));
         assertEquals(259_200L, PostgresSchema.chunkIntervalSecondsForTable("container", defaults));
         assertEquals(259_200L, PostgresSchema.chunkIntervalSecondsForTable("item", defaults));
         assertEquals(604_800L, PostgresSchema.chunkIntervalSecondsForTable("entity_container", defaults));
@@ -49,7 +49,7 @@ class PostgresTuningAndSchemaTest {
 
         List<String> hypertables = PostgresSchema.buildTimescaleHypertableStatements("hp_", defaults);
         String joined = String.join("\n", hypertables);
-        assertTrue(joined.contains("create_hypertable('hp_block', by_range('time', 43200), if_not_exists => TRUE)"));
+        assertTrue(joined.contains("create_hypertable('hp_block', by_range('time', 86400), if_not_exists => TRUE)"));
         assertTrue(joined.contains("create_hypertable('hp_container', by_range('time', 259200), if_not_exists => TRUE)"));
         assertTrue(joined.contains("create_hypertable('hp_item', by_range('time', 259200), if_not_exists => TRUE)"));
         assertTrue(joined.contains("create_hypertable('hp_entity_container', by_range('time', 604800), if_not_exists => TRUE)"));
@@ -61,14 +61,17 @@ class PostgresTuningAndSchemaTest {
         List<String> indexes = PostgresSchema.buildStandardIndexStatements("hp_");
         String joined = String.join("\n", indexes);
 
-        // Hot-chunk zero-sort grid spatial+time indexes on all 4 grid-segmented tables
-        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_grid_idx ON hp_block (wid, grid_x, grid_z, time DESC, rowid DESC)"));
-        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_container_grid_idx ON hp_container (wid, grid_x, grid_z, time DESC, rowid DESC)"));
-        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_item_grid_idx ON hp_item (wid, grid_x, grid_z, time DESC, rowid DESC)"));
-        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_container_grid_idx ON hp_entity_container (wid, grid_x, grid_z, time DESC, rowid DESC)"));
+        // Hot-chunk zero-sort covering grid spatial+time indexes on all 4 grid-segmented tables
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_grid_idx ON hp_block (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_container_grid_idx ON hp_container (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_item_grid_idx ON hp_item (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_container_grid_idx ON hp_entity_container (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
 
-        // Redundant hp_block_time_idx removed (PRIMARY KEY (time, rowid) already covers time DESC scans)
+        // Redundant hp_block_time_idx and 6 per-event _rowid_idx removed (PRIMARY KEY (time, rowid) covers them)
         assertFalse(joined.contains("hp_block_time_idx"));
+        for (String table : PostgresSchema.ROWID_INDEX_DROP_TABLES) {
+            assertFalse(joined.contains("hp_" + table + "_rowid_idx"), "Obsolete _rowid_idx must be removed for " + table);
+        }
 
         // Point inspector spatial, spawn, user, type, and session action indexes all include rowid DESC tie-breaker
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_spatial_idx ON hp_block (wid, x, z, y, time DESC, rowid DESC)"));
@@ -88,18 +91,35 @@ class PostgresTuningAndSchemaTest {
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_chat_msg_prefix_idx ON hp_chat (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_command_msg_prefix_idx ON hp_command (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)"));
 
+        // Optional pg_trgm GIN indexes target raw message (matching ILIKE directly)
+        List<String> trgm = PostgresSchema.buildOptionalTrgmIndexStatements("hp_");
+        assertTrue(trgm.contains("CREATE INDEX IF NOT EXISTS hp_chat_msg_trgm_idx ON hp_chat USING gin (message gin_trgm_ops)"));
+        assertTrue(trgm.contains("CREATE INDEX IF NOT EXISTS hp_command_msg_trgm_idx ON hp_command USING gin (message gin_trgm_ops)"));
+
         // hp_entity_spawn has BOTH full spatial index, partial active index, and non-removed block_rowid index
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_spatial_idx ON hp_entity_spawn (current_wid, x, z)"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_active_spatial_idx ON hp_entity_spawn (current_wid, x, z) WHERE removed = 0"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_block_rowid_idx ON hp_entity_spawn (block_rowid) WHERE block_rowid IS NOT NULL"));
 
-        // Skull purge time index and username_log lookup indexes
+        // Skull purge time index, partial profile_id GC index, and username_log lookup indexes
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_skull_time_idx ON hp_skull (time DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_skull_profile_id_idx ON hp_skull (profile_id) WHERE profile_id IS NOT NULL"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_username_log_user_lower_idx ON hp_username_log (LOWER(\"user\"))"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_username_log_uuid_time_idx ON hp_username_log (uuid, time DESC, rowid DESC)"));
 
         // hp_rollback_state time index covers ORDER BY event_time DESC, event_rowid DESC
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_rollback_state_time_idx ON hp_rollback_state (table_id, event_time DESC, event_rowid DESC)"));
+
+        // Storage params & extended statistics
+        List<String> storageAndStats = PostgresSchema.buildStorageParamsAndStatsStatements("hp_");
+        assertEquals(PostgresSchema.ALL_EVENT_TABLES.size() + 3, storageAndStats.size());
+        for (String table : PostgresSchema.ALL_EVENT_TABLES) {
+            assertTrue(storageAndStats.contains("ALTER TABLE hp_" + table
+                    + " SET (fillfactor = 100, autovacuum_vacuum_insert_scale_factor = 0.02, autovacuum_vacuum_insert_threshold = 10000)"));
+        }
+        assertTrue(storageAndStats.contains("ALTER TABLE hp_rollback_state SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)"));
+        assertTrue(storageAndStats.contains("ALTER TABLE hp_entity_spawn SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)"));
+        assertTrue(storageAndStats.contains("CREATE STATISTICS IF NOT EXISTS hp_entity_spawn_spatial_stats (dependencies, ndistinct, mcv) ON current_wid, x, z, removed FROM hp_entity_spawn"));
     }
 
     @Test
@@ -272,7 +292,7 @@ class PostgresTuningAndSchemaTest {
             assertEquals("5", readCfg.getDataSourceProperties().getProperty("cancelSignalTimeout"));
             assertEquals("512", readCfg.getDataSourceProperties().getProperty("preparedStatementCacheQueries"));
             String readOpts = readCfg.getDataSourceProperties().getProperty("options");
-            assertTrue(readOpts.contains("statement_timeout=15000"));
+            assertTrue(readOpts.contains("statement_timeout=" + ConfigHandler.READ_STATEMENT_TIMEOUT_MS));
             assertTrue(readOpts.contains("lock_timeout=5000"));
             assertTrue(readOpts.contains("idle_in_transaction_session_timeout=30000"));
         }
@@ -320,6 +340,7 @@ class PostgresTuningAndSchemaTest {
             return null;
         });
         when(extRs.next()).thenReturn(true);
+        when(extRs.getString(1)).thenReturn("2.22.0");
         when(locksRs.next()).thenReturn(true);
         when(locksRs.getString(1)).thenReturn("64");
         when(connsRs.next()).thenReturn(true);
@@ -367,5 +388,78 @@ class PostgresTuningAndSchemaTest {
 
         // 4. Even when hp_container_grid_idx threw SQLException, optionalDdl caught it and initialize() succeeded
         assertTrue(executedDdl.stream().anyMatch(s -> s.contains("hp_container_grid_idx")));
+    }
+
+    @Test
+    void startupTuningDiagnosticsLogsActionableHintsFromTuningGeneratorAndStaysQuietWhenOptimal() throws SQLException {
+        // 1. Suboptimal live TimescaleDB settings trigger concise actionable hints
+        Connection badConn = mock(Connection.class);
+        Statement badStmt = mock(Statement.class);
+        when(badConn.getAutoCommit()).thenReturn(true);
+        when(badConn.createStatement()).thenReturn(badStmt);
+        when(badStmt.executeQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            ResultSet rs = mock(ResultSet.class);
+            when(rs.next()).thenReturn(true);
+            return switch (sql) {
+                case "SHOW jit" -> { when(rs.getString(1)).thenReturn("on"); yield rs; }
+                case "SHOW shared_buffers" -> { when(rs.getString(1)).thenReturn("128MB"); yield rs; }
+                case "SHOW max_locks_per_transaction" -> { when(rs.getString(1)).thenReturn("64"); yield rs; }
+                case "SHOW timescaledb.enable_chunk_skipping" -> { when(rs.getString(1)).thenReturn("off"); yield rs; }
+                default -> null;
+            };
+        });
+
+        Logger testLogger = Logger.getLogger("HyperProtect.StartupDiagTest");
+        testLogger.setUseParentHandlers(false);
+        List<String> logged = new ArrayList<>();
+        Handler capture = new Handler() {
+            @Override
+            public void publish(LogRecord record) { logged.add(record.getMessage()); }
+            @Override
+            public void flush() {}
+            @Override
+            public void close() {}
+        };
+        testLogger.addHandler(capture);
+        try {
+            PostgresMaintenance.StartupTuningDiagnostics diag =
+                    PostgresMaintenance.checkStartupTuningDiagnostics(badConn, DatabaseType.POSTGRESQL_TIMESCALEDB, testLogger);
+            assertTrue(diag.hasHints());
+            assertEquals(4, diag.hints().size());
+            assertEquals(1, logged.size());
+            String msg = logged.get(0);
+            assertTrue(msg.contains("jit = on"));
+            assertTrue(msg.contains("timescaledb.enable_chunk_skipping = off"));
+            assertTrue(msg.contains("shared_buffers = 128MB"));
+            assertTrue(msg.contains("max_locks_per_transaction = 64"));
+            assertTrue(msg.contains("plan_cache_mode='force_custom_plan'"));
+            assertTrue(msg.contains("timescaledb.enable_chunk_skipping=on"));
+
+            // 2. Well-tuned PG17 settings log zero warnings
+            logged.clear();
+            Connection goodConn = mock(Connection.class);
+            Statement goodStmt = mock(Statement.class);
+            when(goodConn.getAutoCommit()).thenReturn(true);
+            when(goodConn.createStatement()).thenReturn(goodStmt);
+            when(goodStmt.executeQuery(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                ResultSet rs = mock(ResultSet.class);
+                when(rs.next()).thenReturn(true);
+                return switch (sql) {
+                    case "SHOW jit" -> { when(rs.getString(1)).thenReturn("off"); yield rs; }
+                    case "SHOW shared_buffers" -> { when(rs.getString(1)).thenReturn("4GB"); yield rs; }
+                    case "SHOW max_locks_per_transaction" -> { when(rs.getString(1)).thenReturn("512"); yield rs; }
+                    default -> null;
+                };
+            });
+            PostgresMaintenance.StartupTuningDiagnostics goodDiag =
+                    PostgresMaintenance.checkStartupTuningDiagnostics(goodConn, DatabaseType.POSTGRESQL, testLogger);
+            assertFalse(goodDiag.hasHints());
+            assertTrue(logged.isEmpty());
+        }
+        finally {
+            testLogger.removeHandler(capture);
+        }
     }
 }

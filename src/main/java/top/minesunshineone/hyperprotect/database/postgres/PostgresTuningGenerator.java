@@ -6,7 +6,7 @@ import net.coreprotect.database.DatabaseType;
 
 /**
  * Proportional, self-adapting memory and concurrency configuration generator for PostgreSQL 17,
- * TimescaleDB 2.18+, and HyperProtect's JVM-side caches/queues.
+ * TimescaleDB 2.17–2.26+, and HyperProtect's JVM-side caches/queues.
  *
  * <p>All values are derived via percentage/ratio formulas with explicit {@code clamp(val, min, max)}
  * guardrails — never hardcoded to a single machine size.
@@ -24,6 +24,8 @@ public final class PostgresTuningGenerator {
     private static final long MAX_WORK_MEM = 64L * MIB;
     private static final long MIN_MAINTENANCE_WORK_MEM = 256L * MIB;
     private static final long MAX_MAINTENANCE_WORK_MEM = 2L * GIB;
+    private static final long MIN_MAX_WAL_SIZE = 2L * GIB;
+    private static final long MAX_MAX_WAL_SIZE = 16L * GIB;
     private static final int MIN_CACHED_CHUNKS = 32;
     private static final int MAX_CACHED_CHUNKS = 512;
     private static final int MAX_OPEN_CHUNKS_CAP = 16;
@@ -49,8 +51,27 @@ public final class PostgresTuningGenerator {
                     : PostgresMaintenance.MIN_SAFE_MAX_LOCKS_PER_TRANSACTION;
         }
 
+        public long recommendedMaxWalSizeBytes() {
+            return roundToMiB(clampLong(memoryBudgetBytes / 4L, MIN_MAX_WAL_SIZE, MAX_MAX_WAL_SIZE));
+        }
+
+        public String toConciseStartupHint() {
+            StringBuilder hint = new StringBuilder(256);
+            hint.append("Recommended postgresql.conf baseline (")
+                    .append(backendMode.getDisplayName()).append("): ")
+                    .append("shared_buffers=").append(formatPostgresSize(sharedBuffersBytes))
+                    .append(", max_locks_per_transaction=").append(recommendedMaxLocksPerTransaction())
+                    .append(", jit=off, plan_cache_mode='force_custom_plan'")
+                    .append(", max_wal_size=").append(formatPostgresSize(recommendedMaxWalSizeBytes()))
+                    .append(", autovacuum_vacuum_insert_scale_factor=0.02");
+            if (backendMode.isTimescaleDB()) {
+                hint.append(", timescaledb.enable_chunk_skipping=on");
+            }
+            return hint.toString();
+        }
+
         public String toPostgresqlConfSnippet() {
-            StringBuilder conf = new StringBuilder(1024);
+            StringBuilder conf = new StringBuilder(1280);
             conf.append("# HyperProtect Auto-Generated PostgreSQL Configuration\n");
             conf.append("# Mode: ").append(backendMode.getDisplayName())
                     .append(" | Budget: ").append(formatPostgresSize(memoryBudgetBytes))
@@ -62,11 +83,19 @@ public final class PostgresTuningGenerator {
             conf.append("max_connections = ").append(maxConnections).append('\n');
             conf.append("max_locks_per_transaction = ").append(recommendedMaxLocksPerTransaction()).append('\n');
             conf.append("max_parallel_workers_per_gather = ").append(maxParallelWorkersPerGather).append('\n');
+            conf.append("jit = off\n");
+            conf.append("plan_cache_mode = 'force_custom_plan'\n");
+            conf.append("max_wal_size = ").append(formatPostgresSize(recommendedMaxWalSizeBytes())).append('\n');
+            conf.append("autovacuum_vacuum_insert_scale_factor = 0.02\n");
+            conf.append("autovacuum_vacuum_insert_threshold = 10000\n");
             conf.append("default_toast_compression = 'lz4'\n");
             conf.append("wal_compression = 'lz4'\n");
             conf.append("random_page_cost = 1.1\n");
             conf.append("effective_io_concurrency = 200\n");
             conf.append("checkpoint_completion_target = 0.9\n");
+            conf.append("# Optional async commit: ~600ms WAL flush window on OS crash, zero DB corruption risk,\n");
+            conf.append("# major write-throughput boost for high-volume append-only audit logs.\n");
+            conf.append("synchronous_commit = off\n");
             if (backendMode.isTimescaleDB()) {
                 conf.append("shared_preload_libraries = 'timescaledb'\n");
                 conf.append("timescaledb.enable_chunk_skipping = on\n");
@@ -204,6 +233,49 @@ public final class PostgresTuningGenerator {
             return (mib / 1024L) + "GB";
         }
         return String.format(Locale.ROOT, "%dMB", mib);
+    }
+
+    /**
+     * Parses PostgreSQL {@code SHOW} memory size values (e.g. {@code "128MB"}, {@code "4GB"}, {@code "16384kB"},
+     * {@code "1TB"}, {@code "8192B"}) into bytes. Returns {@code null} when null, blank, or unparseable.
+     */
+    public static Long parsePostgresSizeBytes(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        int split = 0;
+        while (split < trimmed.length() && (Character.isDigit(trimmed.charAt(split)) || trimmed.charAt(split) == '.')) {
+            split++;
+        }
+        if (split == 0) {
+            return null;
+        }
+        try {
+            double value = Double.parseDouble(trimmed.substring(0, split));
+            if (value < 0.0d || Double.isNaN(value) || Double.isInfinite(value)) {
+                return null;
+            }
+            String unit = trimmed.substring(split).trim().toLowerCase(Locale.ROOT);
+            long multiplier = switch (unit) {
+                case "", "b" -> 1L;
+                case "kb", "k" -> 1024L;
+                case "mb", "m" -> MIB;
+                case "gb", "g" -> GIB;
+                case "tb", "t" -> 1024L * GIB;
+                default -> -1L;
+            };
+            if (multiplier < 0L) {
+                return null;
+            }
+            return (long) (value * multiplier);
+        }
+        catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private static long roundToMiB(long bytes) {

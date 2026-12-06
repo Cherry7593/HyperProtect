@@ -2,6 +2,7 @@ package top.minesunshineone.hyperprotect.database.postgres;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -75,13 +76,46 @@ class PostgresTuningGeneratorTest {
         String tsConf = ts.toPostgresqlConfSnippet();
         assertTrue(tsConf.contains("shared_buffers ="));
         assertTrue(tsConf.contains("effective_cache_size ="));
+        assertTrue(tsConf.contains("jit = off"));
+        assertTrue(tsConf.contains("plan_cache_mode = 'force_custom_plan'"));
+        assertTrue(tsConf.contains("max_wal_size = 3GB"));
+        assertTrue(tsConf.contains("autovacuum_vacuum_insert_scale_factor = 0.02"));
+        assertTrue(tsConf.contains("autovacuum_vacuum_insert_threshold = 10000"));
+        assertTrue(tsConf.contains("synchronous_commit = off"));
+        assertTrue(tsConf.contains("WAL flush window"));
+        assertTrue(tsConf.contains("timescaledb.enable_chunk_skipping = on"));
         assertTrue(tsConf.contains("timescaledb.max_cached_chunks_per_hypertable = 96"));
         assertTrue(tsConf.contains("default_toast_compression = 'lz4'"));
 
         TuningRecommendation pg = PostgresTuningGenerator.compute(12L * PostgresTuningGenerator.GIB, 16, DatabaseType.POSTGRESQL);
         String pgConf = pg.toPostgresqlConfSnippet();
         assertTrue(pgConf.contains("shared_buffers ="));
+        assertTrue(pgConf.contains("jit = off"));
+        assertTrue(pgConf.contains("plan_cache_mode = 'force_custom_plan'"));
+        assertTrue(pgConf.contains("max_wal_size = 3GB"));
+        assertTrue(pgConf.contains("autovacuum_vacuum_insert_scale_factor = 0.02"));
+        assertTrue(pgConf.contains("autovacuum_vacuum_insert_threshold = 10000"));
+        assertTrue(pgConf.contains("synchronous_commit = off"));
+        assertFalse(pgConf.contains("timescaledb.enable_chunk_skipping"));
         assertFalse(pgConf.contains("timescaledb.max_cached_chunks_per_hypertable"));
+
+        // max_wal_size clamping bounds [2GB, 16GB]
+        assertEquals(2L * PostgresTuningGenerator.GIB,
+                PostgresTuningGenerator.compute(1L * PostgresTuningGenerator.GIB, 2, DatabaseType.POSTGRESQL).recommendedMaxWalSizeBytes());
+        assertEquals(16L * PostgresTuningGenerator.GIB,
+                PostgresTuningGenerator.compute(128L * PostgresTuningGenerator.GIB, 64, DatabaseType.POSTGRESQL).recommendedMaxWalSizeBytes());
+    }
+
+    @Test
+    void parsesPostgresSizeStringsAccurately() {
+        assertEquals(128L * PostgresTuningGenerator.MIB, PostgresTuningGenerator.parsePostgresSizeBytes("128MB"));
+        assertEquals(4L * PostgresTuningGenerator.GIB, PostgresTuningGenerator.parsePostgresSizeBytes("4GB"));
+        assertEquals(16_384L * 1024L, PostgresTuningGenerator.parsePostgresSizeBytes("16384kB"));
+        assertEquals(8192L, PostgresTuningGenerator.parsePostgresSizeBytes("8192B"));
+        assertEquals(1024L * PostgresTuningGenerator.GIB, PostgresTuningGenerator.parsePostgresSizeBytes("1TB"));
+        assertNull(PostgresTuningGenerator.parsePostgresSizeBytes(null));
+        assertNull(PostgresTuningGenerator.parsePostgresSizeBytes(""));
+        assertNull(PostgresTuningGenerator.parsePostgresSizeBytes("auto"));
     }
 
     @Test
