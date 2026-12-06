@@ -102,7 +102,7 @@ public final class TablePrefix {
     public String readTable(String base, DatabaseType type) {
         String name = table(base);
         return type != null && type.isPostgreSQL() && switch (base) {
-            case "block", "container", "entity_container", "item", "skull" -> true;
+            case "block", "container", "entity_container", "item", "sign", "skull" -> true;
             default -> false;
         } ? name + "_read" : name;
     }

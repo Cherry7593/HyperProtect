@@ -151,6 +151,19 @@ public final class PostgresSchema {
                 executed++;
             }
 
+            if (options.createIndexes() && isExtensionInstalled(connection, "pg_trgm")) {
+                for (String trgmDdl : buildOptionalTrgmIndexStatements(safePrefix)) {
+                    if (effectiveMode.isTimescaleDB()) {
+                        if (executeTimescaleSafeIndexDdl(connection, statement, trgmDdl, compressedHypertables)) {
+                            executed++;
+                        }
+                    }
+                    else if (optionalDdl(connection, statement, trgmDdl)) {
+                        executed++;
+                    }
+                }
+            }
+
             if (effectiveMode.isTimescaleDB()) {
                 for (String tsDdl : buildTimescaleHypertableStatements(safePrefix, options)) {
                     statement.execute(tsDdl);
@@ -515,63 +528,66 @@ public final class PostgresSchema {
 
     /**
      * Generates unified spatial & secondary indexes across all PG tables.
-     * Spatial index column order is strictly {@code (wid, x, z, y, time DESC)}.
+     * Spatial index column order is strictly {@code (wid, x, z, y, time DESC, rowid DESC)}.
      * No redundant full-table {@code rolled_back} index is created on event tables.
      */
     public static List<String> buildStandardIndexStatements(String prefix) {
         String p = validatePrefix(prefix);
-        List<String> idx = new ArrayList<>(32);
+        List<String> idx = new ArrayList<>(48);
 
         // ID-only restore/override lookup cannot prune on time until it finds the source row.
         for (String table : List.of("block", "container", "entity_container", "item", "sign", "entity_interaction")) {
             idx.add("CREATE INDEX IF NOT EXISTS " + p + table + "_rowid_idx ON " + p + table + " (rowid)");
         }
-        // co_block: spatial (wid, x, z, y, time DESC) for point inspector, grid (wid, grid_x, grid_z, time DESC, rowid DESC)
-        // for zero-sort hot-chunk radius scans, plus user and type. Redundant (time DESC) index omitted because
-        // PRIMARY KEY (time, rowid) already serves backward time scans without extra disk/lock overhead.
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_spatial_idx ON " + p + "block (wid, x, z, y, time DESC)");
+        // co_block: spatial (wid, x, z, y, time DESC, rowid DESC) for point inspector, grid (wid, grid_x, grid_z, time DESC, rowid DESC)
+        // for zero-sort hot-chunk radius scans, plus user, type, and partial rare-action index (a:click=2, a:kill=3, a:spawn=13).
+        // Redundant (time DESC) index omitted because PRIMARY KEY (time, rowid) already serves backward time scans.
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_spatial_idx ON " + p + "block (wid, x, z, y, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_grid_idx ON " + p + "block (wid, grid_x, grid_z, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_user_idx ON " + p + "block (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_type_idx ON " + p + "block (type, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_user_idx ON " + p + "block (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_type_idx ON " + p + "block (type, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_rare_action_idx ON " + p + "block (action, time DESC, rowid DESC) WHERE action IN (2, 3, 13)");
 
         // co_container
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_spatial_idx ON " + p + "container (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_spatial_idx ON " + p + "container (wid, x, z, y, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_grid_idx ON " + p + "container (wid, grid_x, grid_z, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_user_idx ON " + p + "container (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_type_idx ON " + p + "container (type, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_user_idx ON " + p + "container (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_type_idx ON " + p + "container (type, time DESC, rowid DESC)");
 
         // co_entity_container
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spatial_idx ON " + p + "entity_container (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spatial_idx ON " + p + "entity_container (wid, x, z, y, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_grid_idx ON " + p + "entity_container (wid, grid_x, grid_z, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spawn_idx ON " + p + "entity_container (entity_spawn_rowid, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_user_idx ON " + p + "entity_container (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_type_idx ON " + p + "entity_container (type, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spawn_idx ON " + p + "entity_container (entity_spawn_rowid, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_user_idx ON " + p + "entity_container (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_type_idx ON " + p + "entity_container (type, time DESC, rowid DESC)");
 
         // co_item
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_spatial_idx ON " + p + "item (wid, x, z, y, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_spatial_idx ON " + p + "item (wid, x, z, y, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_grid_idx ON " + p + "item (wid, grid_x, grid_z, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_user_idx ON " + p + "item (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_type_idx ON " + p + "item (type, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_user_idx ON " + p + "item (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_type_idx ON " + p + "item (type, time DESC, rowid DESC)");
 
         // co_entity_interaction
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spatial_idx ON " + p + "entity_interaction (wid, x, z, y, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spawn_idx ON " + p + "entity_interaction (entity_spawn_rowid, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_user_idx ON " + p + "entity_interaction (\"user\", time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spatial_idx ON " + p + "entity_interaction (wid, x, z, y, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spawn_idx ON " + p + "entity_interaction (entity_spawn_rowid, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_user_idx ON " + p + "entity_interaction (\"user\", time DESC, rowid DESC)");
 
-        // co_chat & co_command
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_user_idx ON " + p + "chat (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_spatial_idx ON " + p + "chat (wid, x, z, y, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_user_idx ON " + p + "command (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_spatial_idx ON " + p + "command (wid, x, z, y, time DESC)");
+        // co_chat & co_command (prefix index serves LOWER(LEFT(message, 64)) LIKE LOWER(...) queries without extensions)
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_user_idx ON " + p + "chat (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_spatial_idx ON " + p + "chat (wid, x, z, y, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_msg_prefix_idx ON " + p + "chat (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_user_idx ON " + p + "command (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_spatial_idx ON " + p + "command (wid, x, z, y, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_msg_prefix_idx ON " + p + "command (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)");
 
         // co_session
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_user_idx ON " + p + "session (\"user\", time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_spatial_idx ON " + p + "session (wid, x, z, y, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_action_idx ON " + p + "session (action, time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_user_idx ON " + p + "session (\"user\", time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_spatial_idx ON " + p + "session (wid, x, z, y, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_action_idx ON " + p + "session (action, time DESC, rowid DESC)");
 
         // co_sign (8 prefix indexes removed!)
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_spatial_idx ON " + p + "sign (wid, x, z, y, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_user_idx ON " + p + "sign (\"user\", time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_spatial_idx ON " + p + "sign (wid, x, z, y, time DESC, rowid DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_user_idx ON " + p + "sign (\"user\", time DESC, rowid DESC)");
 
         // co_rollback_state: (table_id, event_time DESC, event_rowid DESC) supports sort-free /co restore reverse lookups
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "rollback_state_time_idx ON " + p + "rollback_state (table_id, event_time DESC, event_rowid DESC)");
@@ -581,16 +597,32 @@ public final class PostgresSchema {
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_spatial_idx ON " + p + "entity_spawn (current_wid, x, z)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_spatial_idx ON " + p + "entity_spawn (current_wid, x, z) WHERE removed = 0");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_block_idx ON " + p + "entity_spawn (block_rowid) WHERE removed = 0 AND block_rowid IS NOT NULL");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_block_rowid_idx ON " + p + "entity_spawn (block_rowid) WHERE block_rowid IS NOT NULL");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_kill_idx ON " + p + "entity_spawn (kill_rowid) WHERE removed = 0 AND kill_rowid IS NOT NULL");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_time_idx ON " + p + "entity_spawn (time DESC)");
 
-        // co_entity & co_user & co_username_log
+        // co_entity, co_skull, co_user & co_username_log
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_time_idx ON " + p + "entity (time DESC)");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "skull_time_idx ON " + p + "skull (time DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "user_lower_idx ON " + p + "user (LOWER(\"user\"))");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "user_uuid_idx ON " + p + "user (uuid) WHERE uuid IS NOT NULL");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_uuid_user_idx ON " + p + "username_log (uuid, \"user\")");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_user_lower_idx ON " + p + "username_log (LOWER(\"user\"))");
+        idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_uuid_time_idx ON " + p + "username_log (uuid, time DESC, rowid DESC)");
 
         return idx;
+    }
+
+    /**
+     * Generates optional {@code pg_trgm} GIN indexes on {@code chat.message} and {@code command.message}
+     * (applied automatically during initialization only when the {@code pg_trgm} extension is installed).
+     */
+    public static List<String> buildOptionalTrgmIndexStatements(String prefix) {
+        String p = validatePrefix(prefix);
+        return List.of(
+                "CREATE INDEX IF NOT EXISTS " + p + "chat_msg_trgm_idx ON " + p + "chat USING gin (LOWER(message) gin_trgm_ops)",
+                "CREATE INDEX IF NOT EXISTS " + p + "command_msg_trgm_idx ON " + p + "command USING gin (LOWER(message) gin_trgm_ops)"
+        );
     }
 
     /**
@@ -649,8 +681,11 @@ public final class PostgresSchema {
     /**
      * Generates TimescaleDB 2.18+ Hypercore columnstore sparse index DDL:
      * <ul>
-     *   <li>Large spatial tables: {@code bloom("user"), bloom(type), minmax(y)} for compressed-chunk pruning on player, block/item type, and Y-range queries.</li>
-     *   <li>Small event tables: {@code bloom("user")} for global player audit lookups.</li>
+     *   <li>{@code block}: {@code bloom("user"), bloom(type), bloom(action), minmax(y)} for player, type, action (click/kill/spawn), and Y-range pruning.</li>
+     *   <li>{@code container}, {@code item}: {@code bloom("user"), bloom(type), minmax(y)}.</li>
+     *   <li>{@code entity_container}: {@code bloom("user"), bloom(type), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)}.</li>
+     *   <li>{@code entity_interaction}: {@code bloom("user"), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)}.</li>
+     *   <li>{@code sign}, {@code chat}, {@code command}, {@code session}: {@code bloom("user"), minmax(x), minmax(z), minmax(y)} for spatial and player pruning.</li>
      * </ul>
      */
     public static List<String> buildHypercoreSecondaryIndexStatements(String prefix) {
@@ -658,31 +693,52 @@ public final class PostgresSchema {
         List<String> sql = new ArrayList<>(ALL_EVENT_TABLES.size());
         for (String table : LARGE_EVENT_TABLES) {
             String full = p + table;
-            sql.add("ALTER TABLE " + full + " SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), minmax(y)')");
+            String spec = switch (table) {
+                case "block" -> "bloom(\"user\"), bloom(type), bloom(action), minmax(y)";
+                case "entity_container" -> "bloom(\"user\"), bloom(type), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)";
+                default -> "bloom(\"user\"), bloom(type), minmax(y)";
+            };
+            sql.add("ALTER TABLE " + full + " SET (timescaledb.sparse_index = '" + spec + "')");
         }
         for (String table : SMALL_EVENT_TABLES) {
             String full = p + table;
-            sql.add("ALTER TABLE " + full + " SET (timescaledb.sparse_index = 'bloom(\"user\")')");
+            String spec = "entity_interaction".equals(table)
+                    ? "bloom(\"user\"), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)"
+                    : "bloom(\"user\"), minmax(x), minmax(z), minmax(y)";
+            sql.add("ALTER TABLE " + full + " SET (timescaledb.sparse_index = '" + spec + "')");
         }
         return sql;
     }
 
     /**
-     * Generates TimescaleDB 2.16+ chunk-skipping DDL on {@code wid}, {@code user}, and {@code type}
-     * so whole compressed chunks outside a query's world, player, or material range are pruned before scan.
+     * Generates TimescaleDB 2.16+ chunk-skipping DDL on {@code wid}, {@code user}, {@code type},
+     * {@code entity_spawn_rowid}, and {@code rowid} so whole compressed chunks outside a query's
+     * world, player, material, entity, or ID range are pruned before scan.
      */
     public static List<String> buildTimescaleChunkSkippingStatements(String prefix) {
         String p = validatePrefix(prefix);
-        List<String> sql = new ArrayList<>(LARGE_EVENT_TABLES.size() * 3 + SMALL_EVENT_TABLES.size());
+        List<String> sql = new ArrayList<>(32);
         for (String table : LARGE_EVENT_TABLES) {
             String full = p + table;
             sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
             sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
             sql.add("SELECT enable_chunk_skipping('" + full + "', 'type', if_not_exists => TRUE)");
+            if ("entity_container".equals(table)) {
+                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
+            }
+            sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
         }
         for (String table : SMALL_EVENT_TABLES) {
             String full = p + table;
+            sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
             sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
+            if ("entity_interaction".equals(table)) {
+                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
+                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
+            }
+            else if ("sign".equals(table)) {
+                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
+            }
         }
         return sql;
     }
@@ -732,6 +788,7 @@ public final class PostgresSchema {
         for (String table : LARGE_EVENT_TABLES) {
             ddl.add(eventReadView(p, table));
         }
+        ddl.add(signReadView(p));
         ddl.add("CREATE OR REPLACE VIEW " + p + "skull_read AS SELECT e.rowid,e.time,e.profile_id,COALESCE(m.owner,e.owner) AS owner,"
                 + "COALESCE(convert_from(m.skin_raw,'UTF8'),e.skin) AS skin FROM " + p + "skull e LEFT JOIN " + p
                 + "skull_profile_map m ON m.id=e.profile_id");
@@ -748,9 +805,18 @@ public final class PostgresSchema {
         };
         return "CREATE OR REPLACE VIEW " + p + table + "_read AS SELECT e.rowid,e.time,e.\"user\",e.wid,e.x,e.y,e.z,e.grid_x,e.grid_z,e.type,"
                 + extras + "e.action,e.meta_id,COALESCE(m.data,e." + payload + ") AS " + payload
-                + ",COALESCE(rs.rolled_back,e.rolled_back) AS rolled_back FROM " + p + table + " e LEFT JOIN " + p
+                + ",COALESCE(rs.rolled_back,0::smallint) AS rolled_back FROM " + p + table + " e LEFT JOIN " + p
                 + "item_meta_map m ON m.id=e.meta_id LEFT JOIN " + p + "rollback_state rs ON rs.table_id="
                 + PostgresRollbackState.tableIdForTableName(table) + " AND rs.event_rowid=e.rowid";
+    }
+
+    static String signReadView(String p) {
+        return "CREATE OR REPLACE VIEW " + p + "sign_read AS SELECT e.rowid,e.time,e.\"user\",e.wid,e.x,e.y,e.z,e.action,"
+                + "e.color,e.color_secondary,e.data,e.waxed,e.face,"
+                + "e.line_1,e.line_2,e.line_3,e.line_4,e.line_5,e.line_6,e.line_7,e.line_8,"
+                + "COALESCE(rs.rolled_back,0::smallint) AS rolled_back FROM " + p + "sign e LEFT JOIN " + p
+                + "rollback_state rs ON rs.table_id=" + PostgresRollbackState.TABLE_SIGN
+                + " AND rs.event_rowid=e.rowid";
     }
 
     private static boolean executeTimescaleSafeIndexDdl(
@@ -865,6 +931,37 @@ public final class PostgresSchema {
         }
     }
 
+    static boolean isExtensionInstalled(Connection connection, String extensionName) {
+        String safeName = validatePrefix(extensionName).toLowerCase(Locale.ROOT);
+        String sql = "SELECT 1 FROM pg_extension WHERE extname = '" + safeName + "' LIMIT 1";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            boolean installed;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                installed = rs != null && rs.next();
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return installed;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return false;
+        }
+    }
+
     private static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
@@ -931,6 +1028,32 @@ public final class PostgresSchema {
                     + " FOR VALUES FROM (" + from + ") TO (" + to + ")");
         }
         out.add("CREATE TABLE IF NOT EXISTS " + fullTable + "_default PARTITION OF " + fullTable + " DEFAULT");
+    }
+
+    /**
+     * Generates native PostgreSQL 17 declarative range partition DDL covering {@code [minEpochSeconds, maxEpochSeconds]}
+     * for a single event table using the same step interval and naming scheme as {@link #buildNativePartitionStatements}.
+     */
+    public static List<String> buildNativePartitionStatementsForRange(
+            String prefix, String table, long minEpochSeconds, long maxEpochSeconds, SchemaOptions options) {
+        String p = validatePrefix(prefix);
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(options, "options");
+        if (maxEpochSeconds < minEpochSeconds) {
+            return List.of();
+        }
+        long stepSeconds = chunkIntervalSecondsForTable(table, options);
+        long start = Math.floorDiv(minEpochSeconds, stepSeconds) * stepSeconds;
+        long end = Math.floorDiv(maxEpochSeconds, stepSeconds) * stepSeconds;
+        String fullTable = p + table;
+        List<String> sql = new ArrayList<>();
+        for (long from = start; from <= end; from += stepSeconds) {
+            long to = from + stepSeconds;
+            String partName = partitionName(fullTable, from);
+            sql.add("CREATE TABLE IF NOT EXISTS " + partName + " PARTITION OF " + fullTable
+                    + " FOR VALUES FROM (" + from + ") TO (" + to + ")");
+        }
+        return sql;
     }
 
     public static String partitionName(String fullTable, long rangeStartEpochSeconds) {

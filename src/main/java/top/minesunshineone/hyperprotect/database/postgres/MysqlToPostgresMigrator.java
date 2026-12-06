@@ -562,7 +562,7 @@ public final class MysqlToPostgresMigrator {
                 + (hasBlockData ? "blockdata" : "NULL")
                 + ", action, rolled_back FROM " + src + "block WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[], ?::smallint[]) "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -585,7 +585,9 @@ public final class MysqlToPostgresMigrator {
                 List<Long> metaIds = new ArrayList<>(options.batchSize());
                 List<byte[]> blockDatas = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
-                List<Short> rolledBacks = new ArrayList<>(options.batchSize());
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
                 long minT = Long.MAX_VALUE;
@@ -618,7 +620,7 @@ public final class MysqlToPostgresMigrator {
                         metaIds.add(metaId);
                         blockDatas.add(rs.getBytes(11));
                         actions.add(rs.getShort(12));
-                        rolledBacks.add(rs.getShort(13));
+                        collectRollbackState(rowId, time, rs.getShort(13), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -636,8 +638,8 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 10, "bigint", metaIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 11, "bytea", blockDatas.toArray(byte[][]::new));
                     bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
-                    bindUnnest(pg, write, 13, "int2", rolledBacks.toArray(Short[]::new));
                     write.executeUpdate();
+                    insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_BLOCK, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
                 saveCheckpoint(cp, options.checkpointFile(), "block", lastId);
@@ -661,7 +663,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, type, data, amount, metadata, action, rolled_back "
                 + "FROM " + src + "container WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[]) "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -684,7 +686,9 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
                 List<Long> metaIds = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
-                List<Short> rolledBacks = new ArrayList<>(options.batchSize());
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
                 long minT = Long.MAX_VALUE;
@@ -717,7 +721,7 @@ public final class MysqlToPostgresMigrator {
                         amounts.add(rs.getInt(10));
                         metaIds.add(metaId);
                         actions.add(rs.getShort(12));
-                        rolledBacks.add(rs.getShort(13));
+                        collectRollbackState(rowId, time, rs.getShort(13), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -735,8 +739,8 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
                     bindUnnest(pg, write, 11, "bigint", metaIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
-                    bindUnnest(pg, write, 13, "int2", rolledBacks.toArray(Short[]::new));
                     write.executeUpdate();
+                    insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_CONTAINER, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
                 saveCheckpoint(cp, options.checkpointFile(), "container", lastId);
@@ -760,7 +764,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, entity_spawn_rowid, wid, x, y, z, type, data, amount, metadata, action, rolled_back "
                 + "FROM " + src + "entity_container WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[]) "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -784,7 +788,9 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
                 List<Long> metaIds = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
-                List<Short> rolledBacks = new ArrayList<>(options.batchSize());
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
                 long minT = Long.MAX_VALUE;
@@ -818,7 +824,7 @@ public final class MysqlToPostgresMigrator {
                         amounts.add(rs.getInt(11));
                         metaIds.add(metaId);
                         actions.add(rs.getShort(13));
-                        rolledBacks.add(rs.getShort(14));
+                        collectRollbackState(rowId, time, rs.getShort(14), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -837,8 +843,8 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 11, "int4", amounts.toArray(Integer[]::new));
                     bindUnnest(pg, write, 12, "bigint", metaIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 13, "int2", actions.toArray(Short[]::new));
-                    bindUnnest(pg, write, 14, "int2", rolledBacks.toArray(Short[]::new));
                     write.executeUpdate();
+                    insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ENTITY_CONTAINER, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
                 saveCheckpoint(cp, options.checkpointFile(), "entity_container", lastId);
@@ -862,7 +868,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, type, data, amount, action, rolled_back "
                 + "FROM " + src + "item WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[], ?::smallint[]) "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -884,7 +890,9 @@ public final class MysqlToPostgresMigrator {
                 List<Long> metaIds = new ArrayList<>(options.batchSize());
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
-                List<Short> rolledBacks = new ArrayList<>(options.batchSize());
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
                 long minT = Long.MAX_VALUE;
@@ -916,7 +924,7 @@ public final class MysqlToPostgresMigrator {
                         metaIds.add(metaId);
                         amounts.add(rs.getInt(10));
                         actions.add(rs.getShort(11));
-                        rolledBacks.add(rs.getShort(12));
+                        collectRollbackState(rowId, time, rs.getShort(12), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -933,8 +941,8 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 9, "bigint", metaIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
                     bindUnnest(pg, write, 11, "int2", actions.toArray(Short[]::new));
-                    bindUnnest(pg, write, 12, "int2", rolledBacks.toArray(Short[]::new));
                     write.executeUpdate();
+                    insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ITEM, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
                 saveCheckpoint(cp, options.checkpointFile(), "item", lastId);
@@ -957,7 +965,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, entity_spawn_rowid, wid, x, y, z, type, action, metadata, rolled_back "
                 + "FROM " + src + "entity_interaction WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "entity_interaction (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, action, metadata, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::smallint[], ?::bytea[], ?::smallint[]) "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::smallint[], ?::bytea[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -979,7 +987,9 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
                 List<byte[]> metas = new ArrayList<>(options.batchSize());
-                List<Short> rolledBacks = new ArrayList<>(options.batchSize());
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
                 long minT = Long.MAX_VALUE;
@@ -1003,7 +1013,7 @@ public final class MysqlToPostgresMigrator {
                         types.add(rs.getInt(9));
                         actions.add(rs.getShort(10));
                         metas.add(rs.getBytes(11));
-                        rolledBacks.add(rs.getShort(12));
+                        collectRollbackState(rowId, time, rs.getShort(12), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -1019,8 +1029,8 @@ public final class MysqlToPostgresMigrator {
                 bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
                 bindUnnest(pg, write, 10, "int2", actions.toArray(Short[]::new));
                 bindUnnest(pg, write, 11, "bytea", metas.toArray(byte[][]::new));
-                bindUnnest(pg, write, 12, "int2", rolledBacks.toArray(Short[]::new));
                 write.executeUpdate();
+                insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ENTITY_INTERACTION, rbRowIds, rbTimes, rbStates);
                 MIGRATED_ROWS.addAndGet(rowIds.size());
                 saveCheckpoint(cp, options.checkpointFile(), "entity_interaction", lastId);
                 lastReportAt = maybeReportProgress(logger, lastReportAt);
@@ -1039,13 +1049,15 @@ public final class MysqlToPostgresMigrator {
         currentTable = "sign";
         long lastId = getCheckpoint(cp, "sign");
         boolean hasModernSign = mysqlColumnExists(mysql, src + "sign", "waxed");
+        boolean hasRolledBack = mysqlColumnExists(mysql, src + "sign", "rolled_back");
+        String rbSelect = hasRolledBack ? ", rolled_back " : ", 0 ";
         String timeFilter = options.minEpochSeconds() > 0L ? " AND time >= ?" : "";
         String sel = hasModernSign
                 ? "SELECT rowid, time, user, wid, x, y, z, action, color, color_secondary, data, waxed, face, "
-                        + "line_1, line_2, line_3, line_4, line_5, line_6, line_7, line_8 "
+                        + "line_1, line_2, line_3, line_4, line_5, line_6, line_7, line_8" + rbSelect
                         + "FROM " + src + "sign WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?"
                 : "SELECT rowid, time, user, wid, x, y, z, action, color, 0, data, 0, 0, "
-                        + "line_1, line_2, line_3, line_4, NULL, NULL, NULL, NULL "
+                        + "line_1, line_2, line_3, line_4, NULL, NULL, NULL, NULL" + rbSelect
                         + "FROM " + src + "sign WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "sign "
                 + "(rowid, time, \"user\", wid, x, y, z, action, color, color_secondary, data, waxed, face, "
@@ -1064,6 +1076,9 @@ public final class MysqlToPostgresMigrator {
                 long minT = Long.MAX_VALUE;
                 long maxT = Long.MIN_VALUE;
                 List<Object[]> rows = new ArrayList<>();
+                List<Long> rbRowIds = new ArrayList<>();
+                List<Long> rbTimes = new ArrayList<>();
+                List<Short> rbStates = new ArrayList<>();
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
@@ -1090,6 +1105,7 @@ public final class MysqlToPostgresMigrator {
                             row[13 + i] = BinaryCodecSupport.sanitizePostgresText(rs.getString(14 + i));
                         }
                         rows.add(row);
+                        collectRollbackState(rowId, time, rs.getShort(22), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
@@ -1116,6 +1132,7 @@ public final class MysqlToPostgresMigrator {
                     write.addBatch();
                 }
                 write.executeBatch();
+                insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_SIGN, rbRowIds, rbTimes, rbStates);
                 MIGRATED_ROWS.addAndGet(rows.size());
                 saveCheckpoint(cp, options.checkpointFile(), "sign", lastId);
                 lastReportAt = maybeReportProgress(logger, lastReportAt);
@@ -1272,7 +1289,47 @@ public final class MysqlToPostgresMigrator {
         return lastReportAt;
     }
 
-    private static void syncSequences(Connection pg, String dst) throws SQLException {
+    private static void collectRollbackState(
+            long rowId, long time, short rolledBack,
+            List<Long> rbRowIds, List<Long> rbTimes, List<Short> rbStates) {
+        if (rolledBack >= 1 && rolledBack <= 3) {
+            rbRowIds.add(rowId);
+            rbTimes.add(time);
+            rbStates.add(rolledBack);
+        }
+    }
+
+    private static void insertRollbackStates(
+            Connection pg, String dst, short tableId,
+            List<Long> rowIds, List<Long> times, List<Short> states) throws SQLException {
+        if (rowIds.isEmpty()) {
+            return;
+        }
+        String sql = "INSERT INTO " + dst + "rollback_state (table_id, event_rowid, event_time, rolled_back) "
+                + "SELECT ?, u.event_rowid, u.event_time, u.rolled_back "
+                + "FROM UNNEST(?::bigint[], ?::bigint[], ?::smallint[]) AS u(event_rowid, event_time, rolled_back) "
+                + "ON CONFLICT (table_id, event_rowid) DO UPDATE "
+                + "SET event_time = EXCLUDED.event_time, rolled_back = EXCLUDED.rolled_back";
+        try (PreparedStatement ps = pg.prepareStatement(sql)) {
+            ps.setShort(1, tableId);
+            Array idArr = pg.createArrayOf("bigint", rowIds.toArray(Long[]::new));
+            Array timeArr = pg.createArrayOf("bigint", times.toArray(Long[]::new));
+            Array stateArr = pg.createArrayOf("int2", states.toArray(Short[]::new));
+            try {
+                ps.setArray(2, idArr);
+                ps.setArray(3, timeArr);
+                ps.setArray(4, stateArr);
+                ps.executeUpdate();
+            }
+            finally {
+                idArr.free();
+                timeArr.free();
+                stateArr.free();
+            }
+        }
+    }
+
+    static void syncSequences(Connection pg, String dst) throws SQLException {
         try (Statement st = pg.createStatement()) {
             for (String table : SEQUENCE_EVENT_TABLES) {
                 st.execute("SELECT setval('" + dst + table + "_rowid_seq', GREATEST(COALESCE((SELECT MAX(rowid) FROM " + dst + table + "), 0), 1), true)");
@@ -1281,21 +1338,18 @@ public final class MysqlToPostgresMigrator {
                 st.execute("SELECT setval(pg_get_serial_sequence('" + dst + table + "', 'rowid'), GREATEST(COALESCE((SELECT MAX(rowid) FROM " + dst + table + "), 0), 1), true)");
             }
         }
+        PostgresCopyWriteBatch.sharedHiLo().reset();
     }
 
-    private static void ensureNativePartitions(Connection pg, String dst, String table, boolean isTimescale, long minEpoch, long maxEpoch) throws SQLException {
+    static void ensureNativePartitions(Connection pg, String dst, String table, boolean isTimescale, long minEpoch, long maxEpoch) throws SQLException {
         if (isTimescale || minEpoch == Long.MAX_VALUE || maxEpoch < minEpoch) {
             return;
         }
-        long stepSeconds = ("block".equals(table) || "container".equals(table) || "entity_container".equals(table) || "item".equals(table))
-                ? 86_400L : 7L * 86_400L;
-        long start = Math.floorDiv(minEpoch, stepSeconds) * stepSeconds;
-        long end = Math.floorDiv(maxEpoch, stepSeconds) * stepSeconds;
+        List<String> statements = PostgresSchema.buildNativePartitionStatementsForRange(
+                dst, table, minEpoch, maxEpoch, PostgresSchema.SchemaOptions.defaults(true));
         try (Statement st = pg.createStatement()) {
-            for (long t = start; t <= end; t += stepSeconds) {
-                String partName = dst + table + "_p_" + t;
-                st.execute("CREATE TABLE IF NOT EXISTS " + partName + " PARTITION OF " + dst + table
-                        + " FOR VALUES FROM (" + t + ") TO (" + (t + stepSeconds) + ")");
+            for (String sql : statements) {
+                st.execute(sql);
             }
         }
     }

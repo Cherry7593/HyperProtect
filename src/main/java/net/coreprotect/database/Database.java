@@ -1070,6 +1070,28 @@ public class Database extends Queue {
         }
     }
 
+    public static void ensureNativePartitions() {
+        if (ConfigHandler.databaseType != DatabaseType.POSTGRESQL) {
+            return;
+        }
+        try (Connection connection = getConnection(false)) {
+            if (connection != null && ConfigHandler.databaseType == DatabaseType.POSTGRESQL) {
+                ensureNativePartitions(connection, ConfigHandler.prefix, System.currentTimeMillis() / 1000L);
+            }
+        }
+        catch (SQLException e) {
+            ErrorReporter.report(e); // Retry on the next maintenance cycle; 7d precreate window provides ample buffer.
+        }
+    }
+
+    static int ensureNativePartitions(Connection connection, String prefix, long nowEpochSeconds) throws SQLException {
+        return PostgresSchema.ensureNativePartitions(
+                connection,
+                prefix,
+                nowEpochSeconds,
+                PostgresSchema.SchemaOptions.defaults(true));
+    }
+
     private static void createPostgreSQLTables(String prefix, Connection forceConnection, DatabaseType databaseType, boolean purge, boolean createIndexes) {
         try (Connection openedConnection = forceConnection == null ? Database.getConnection(true, true, true, 0) : null) {
             Connection connection = forceConnection == null ? openedConnection : forceConnection;

@@ -70,12 +70,33 @@ class PostgresTuningAndSchemaTest {
         // Redundant hp_block_time_idx removed (PRIMARY KEY (time, rowid) already covers time DESC scans)
         assertFalse(joined.contains("hp_block_time_idx"));
 
-        // Point inspector spatial index retained
-        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_spatial_idx ON hp_block (wid, x, z, y, time DESC)"));
+        // Point inspector spatial, spawn, user, type, and session action indexes all include rowid DESC tie-breaker
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_spatial_idx ON hp_block (wid, x, z, y, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_user_idx ON hp_block (\"user\", time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_type_idx ON hp_block (type, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_rare_action_idx ON hp_block (action, time DESC, rowid DESC) WHERE action IN (2, 3, 13)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_container_spatial_idx ON hp_container (wid, x, z, y, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_container_user_idx ON hp_container (\"user\", time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_container_type_idx ON hp_container (type, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_container_spawn_idx ON hp_entity_container (entity_spawn_rowid, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_interaction_spawn_idx ON hp_entity_interaction (entity_spawn_rowid, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_item_type_idx ON hp_item (type, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_session_action_idx ON hp_session (action, time DESC, rowid DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_sign_spatial_idx ON hp_sign (wid, x, z, y, time DESC, rowid DESC)"));
 
-        // hp_entity_spawn has BOTH full spatial index (for /co near without removed=0) and partial active index
+        // Chat & command prefix indexes (zero-extension LOWER(LEFT(message, 64)) text_pattern_ops)
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_chat_msg_prefix_idx ON hp_chat (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_command_msg_prefix_idx ON hp_command (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)"));
+
+        // hp_entity_spawn has BOTH full spatial index, partial active index, and non-removed block_rowid index
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_spatial_idx ON hp_entity_spawn (current_wid, x, z)"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_active_spatial_idx ON hp_entity_spawn (current_wid, x, z) WHERE removed = 0"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_spawn_block_rowid_idx ON hp_entity_spawn (block_rowid) WHERE block_rowid IS NOT NULL"));
+
+        // Skull purge time index and username_log lookup indexes
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_skull_time_idx ON hp_skull (time DESC)"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_username_log_user_lower_idx ON hp_username_log (LOWER(\"user\"))"));
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_username_log_uuid_time_idx ON hp_username_log (uuid, time DESC, rowid DESC)"));
 
         // hp_rollback_state time index covers ORDER BY event_time DESC, event_rowid DESC
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_rollback_state_time_idx ON hp_rollback_state (table_id, event_time DESC, event_rowid DESC)"));

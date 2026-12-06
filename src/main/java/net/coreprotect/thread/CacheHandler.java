@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -34,6 +35,7 @@ public class CacheHandler implements Runnable {
 
     private static final long HOPPER_CACHE_TTL_MILLIS = 60_000L;
     private static final long THROTTLE_CACHE_TTL_MILLIS = 60_000L;
+    static final int POSTGRES_MAINTENANCE_INTERVAL_TICKS = 21_600; // 6 hours
     private static final double DEFAULT_CACHE_MEMORY_PERCENT = 0.0008; // 0.08% of max heap
     private static final long MIN_CACHE_MEMORY_BYTES = 16L * 1024L * 1024L;
     private static final long MAX_CACHE_MEMORY_BYTES = 256L * 1024L * 1024L;
@@ -357,10 +359,9 @@ public class CacheHandler implements Runnable {
                     }
                     tick++;
 
-                    // Never run catalog sampling on the expiry worker or a Folia region thread.
-                    if (tick % 21600 == 0 && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB) {
-                        Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), Database::refreshAutoHotWindow);
-                    }
+                    // Never run catalog sampling or partition DDL on the expiry worker or a Folia region thread.
+                    dispatchPeriodicPostgresMaintenance(tick, ConfigHandler.databaseType,
+                            task -> Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), task));
                     MachineContainerCoalescer.active().flushExpired();
 
                     if (tick % 5 == 0) {
@@ -408,6 +409,18 @@ public class CacheHandler implements Runnable {
                     activeHandler = null;
                 }
             }
+        }
+    }
+
+    static void dispatchPeriodicPostgresMaintenance(int tick, DatabaseType databaseType, Consumer<Runnable> asyncExecutor) {
+        if (tick <= 0 || tick % POSTGRES_MAINTENANCE_INTERVAL_TICKS != 0 || databaseType == null || asyncExecutor == null) {
+            return;
+        }
+        if (databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB) {
+            asyncExecutor.accept(Database::refreshAutoHotWindow);
+        }
+        else if (databaseType == DatabaseType.POSTGRESQL) {
+            asyncExecutor.accept(Database::ensureNativePartitions);
         }
     }
 
