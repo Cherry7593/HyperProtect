@@ -1,8 +1,10 @@
 package net.coreprotect.services;
 
 import java.io.File;
+import java.util.Locale;
 
 import org.bstats.bukkit.Metrics;
+import org.bstats.charts.SimplePie;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -14,6 +16,8 @@ import net.coreprotect.command.TabHandler;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.database.DatabaseType;
+import net.coreprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.language.Language;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.ListenerHandler;
@@ -32,6 +36,8 @@ import net.coreprotect.utility.VersionUtils;
  * Service responsible for plugin initialization tasks
  */
 public class PluginInitializationService {
+
+    private static final int BSTATS_PLUGIN_ID = 35912;
 
     private static volatile Metrics metrics;
 
@@ -212,14 +218,29 @@ public class PluginInitializationService {
     }
 
     /**
-     * Enables metrics reporting
+     * Enables bStats metrics reporting for HyperProtect
      *
      * @param plugin
-     *            The CoreProtect plugin instance
+     *            The HyperProtect plugin instance
      */
     private static void enableMetrics(JavaPlugin plugin) {
         try {
-            metrics = new Metrics(plugin, 2876);
+            Metrics instance = new Metrics(plugin, BSTATS_PLUGIN_ID);
+            instance.addCustomChart(new SimplePie("database_type", () -> {
+                DatabaseType dbType = ConfigHandler.databaseType;
+                return dbType != null ? dbType.getDisplayName() : "Unknown";
+            }));
+            instance.addCustomChart(new SimplePie("server_platform", () -> ConfigHandler.isFolia ? "Folia" : "Paper"));
+            instance.addCustomChart(new SimplePie("craftengine_integration", () -> CraftEngineBridge.isAvailable() ? "Enabled" : "Disabled"));
+            instance.addCustomChart(new SimplePie("plugin_language", () -> {
+                Config global = Config.getGlobal();
+                String lang = global != null ? global.LANGUAGE : null;
+                if (lang == null || lang.isBlank()) {
+                    return "unknown";
+                }
+                return lang.trim().toLowerCase(Locale.ROOT);
+            }));
+            metrics = instance;
         }
         catch (Exception e) {
             // Failed to connect to bStats server or something else went wrong

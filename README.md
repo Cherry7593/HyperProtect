@@ -1,24 +1,40 @@
 # HyperProtect
 
-[![Artistic License 2.0](https://img.shields.io/badge/license-Artistic--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg)](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml)
+[![Modrinth Version](https://img.shields.io/modrinth/v/6QK7S0oH?logo=modrinth&label=Modrinth&color=1bd96a)](https://modrinth.com/project/hyperprotect)
+[![Modrinth Downloads](https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a)](https://modrinth.com/project/hyperprotect)
+[![bStats Servers](https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6)](https://bstats.org/plugin/bukkit/HyperProtect/35912)
+[![Artistic License 2.0](https://img.shields.io/badge/License-Artistic--2.0-blue.svg)](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE)
+![Platform](https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.3-orange)
 
-**HyperProtect** is a high-performance fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) (v25.0) built for modern **Paper / Folia 1.21–26.4** servers, featuring **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, zero-NMS **CraftEngine** integration, and full Chinese UX.
+**HyperProtect** is a high-performance fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) (v25.0) built for modern **Paper / Purpur / Folia 1.21–26.3** servers, featuring **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, zero-NMS **CraftEngine** integration, and first-class Chinese & English UX.
 
-> Based on [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** (original [LICENSE](LICENSE) preserved). Independent community fork, not affiliated with or endorsed by PlayPro.
+> **中文简介**：HyperProtect 是面向现代 **Paper / Purpur / Folia 1.21–26.3** 服务端的高性能 CoreProtect 分支，原生支持 **PostgreSQL 17 + TimescaleDB**（Hypercore 列式压缩与空间网格索引）、原生分区表、**MySQL 8+**、零 NMS **CraftEngine** 自定义方块/家具/物品联动、噪声过滤与机器容器合并，以及完整中文体验与 `/hp migrate` 在线迁移工具。
+>
+> Based on [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** (original [LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE) preserved). Independent community fork, not affiliated with or endorsed by PlayPro.
+
+---
 
 ## Core Features
 
-* **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, instant `drop_chunks` purge), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
-* **High-Throughput, Low-Footprint Pipeline**: Lock-free MPSC queue with bounded disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
-* **Paper & Folia 1.21–26.4**: Region-safe async lookups, keyset pagination with exact page counts, parallel region-scheduled rollbacks, and full 1.21–26.4 block/entity coverage.
-* **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for CraftEngine custom blocks, furniture, items, and localized Chinese names, plus WorldEdit / FAWE logging.
-* **Noise Reduction & `x9999` Coalescing**: Production-ready defaults (disables hopper transfer, chat, command, session, leaf decay, growth, and water flow spam out of the box), `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, and classic `#tnt`/`#creeper`/`#bed` explosion attribution.
-* **Drop-in Compatibility & Migration**: Keeps `provides: [CoreProtect]` and `net.coreprotect.CoreProtectAPI` for third-party plugins, and includes `/hp migrate` to stream legacy CoreProtect MySQL databases into PostgreSQL/TimescaleDB with checkpoint resume and noise filtering.
-* **Chinese-First UX**: Built-in `zh-cn` / `zh-tw` / `en` localization, Adventure native translatable components, clickable pagination, and Chinese command parameters (`b:`/`i:`/`u:`/`t:`/`a:`).
+- **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, instant `drop_chunks` purge), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility. *(Legacy SQLite is intentionally removed for production stability.)*
+- **High-Throughput, Low-Footprint Pipeline**: Lock-free MPSC queue with bounded disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
+- **Paper & Folia 1.21–26.3 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.3 block/entity coverage.
+- **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine** custom blocks, furniture, items, and localized names, plus **WorldEdit / FAWE** logging.
+- **Noise Reduction & `x9999` Coalescing**: Production-ready defaults (disables hopper transfer, chat, command, session, leaf decay, growth, and water flow spam out of the box), `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, and classic `#tnt`/`#creeper`/`#bed` explosion attribution.
+- **Drop-in CoreProtect Compatibility & Migration**: Keeps `provides: [CoreProtect]` and `net.coreprotect.CoreProtectAPI` for third-party plugins, and includes `/hp migrate` to stream legacy CoreProtect MySQL databases into PostgreSQL/TimescaleDB with checkpoint resume and noise filtering.
+- **Chinese-First & Multilingual UX**: Built-in `zh-cn` / `zh-tw` / `en` localization, Adventure native translatable components, clickable pagination, and Chinese command parameters (`b:`/`i:`/`u:`/`t:`/`a:`).
 
-## Quick Configuration
+---
 
-Edit `plugins/HyperProtect/config.yml` (see [src/main/resources/config.yml](src/main/resources/config.yml) and [docs/config.md](docs/config.md)):
+## Requirements & Quick Start
+
+- **Server**: Paper, Purpur, or Folia **1.21 – 26.3**
+- **Java**: **Java 21+** runtime
+- **Database**: **PostgreSQL 17 + TimescaleDB** (recommended), **PostgreSQL 17**, or **MySQL 8+**
+
+1. Download the latest JAR from [Modrinth](https://modrinth.com/project/hyperprotect) or [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) and place it in `plugins/`.
+2. Start the server once to generate `plugins/HyperProtect/config.yml`, then configure your database (see [config.yml](https://github.com/MineSunshineone/HyperProtect/blob/main/src/main/resources/config.yml) and [docs/config.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md)):
 
 ```yaml
 # timescaledb | postgresql | mysql
@@ -32,22 +48,41 @@ postgresql-username: hyperprotect
 postgresql-password: "" # or COREPROTECT_PG_PASSWORD env var
 ```
 
-For TimescaleDB, run `CREATE EXTENSION IF NOT EXISTS timescaledb;` on the target database before first startup.
+3. For **TimescaleDB**, enable the extension on your target database before first startup:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+```
+
+---
 
 ## Commands & Inspector
 
-Commands accept `/hp`, `/hyperprotect`, `/co`, or `/core`.
+Commands accept `/hp`, `/hyperprotect`, `/co`, or `/core` (full reference in [docs/commands.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/commands.md)).
 
-* `/hp inspect` (`/hp i`) — Toggle the block/container inspector:
-  * Left-click a block to see who placed it.
-  * Right-click a block to see what adjacent block was removed, or inspect a door/button/lever/container.
-* `/hp lookup <params>` (`/hp l`) — Query blocks, containers, items, kills, signs, and interactions (supports Chinese aliases like `t:7天`, `a:容器`, `b:橡木楼梯`, `u:#tnt`).
-* `/hp rollback <params>` / `/hp restore <params>` (`/hp rb` / `/hp rs`) — Roll back or restore changes (supports `#preview`, `/hp apply`, `/hp cancel`, `/hp undo`).
-* `/hp status` — Show database backend, queue watermark, connection pools, memory budget, and CraftEngine/WorldEdit status.
-* `/hp purge t:<time>` — Online purge of old history (`drop_chunks` on TimescaleDB, `DETACH PARTITION` on PG17).
-* `/hp migrate start [prefix:co_] [t:90d] [filter:clean|none]` — Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB (`status` / `stop` / `reset` supported).
+| Command | Alias | Description |
+| :--- | :--- | :--- |
+| `/hp inspect` | `/hp i` | Toggle the block/container inspector (left-click: placed; right-click: adjacent broken / container / door / button). |
+| `/hp lookup <params>` | `/hp l` | Query blocks, containers, items, kills, signs, and interactions (supports aliases like `t:7天`, `a:容器`, `b:橡木楼梯`, `u:#tnt`). |
+| `/hp rollback <params>` | `/hp rb` | Roll back changes (supports `#preview`, `/hp apply`, `/hp cancel`, `/hp undo`). |
+| `/hp restore <params>` | `/hp rs` | Restore previously rolled-back changes. |
+| `/hp status` | — | Show database backend, queue watermark, connection pools, memory budget, and CraftEngine/WorldEdit status. |
+| `/hp purge t:<time>` | — | Online purge of old history (`drop_chunks` on TimescaleDB, `DETACH PARTITION` on PG17). |
+| `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` | — | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB (`status` / `stop` / `reset` supported). |
 
-## Building
+See [docs/database-migration.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/database-migration.md) for the complete migration guide.
+
+---
+
+## Metrics (bStats)
+
+HyperProtect uses [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912) to collect anonymous usage statistics (database backend, Paper/Folia platform, CraftEngine integration, and language). You can opt out at any time in `plugins/bStats/config.yml`.
+
+[![bStats Graph](https://bstats.org/signatures/bukkit/HyperProtect.svg)](https://bstats.org/plugin/bukkit/HyperProtect/35912)
+
+---
+
+## Building & Automated Releases
 
 Requires **JDK 25** to compile against `paper-api:26.3` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
 
@@ -56,6 +91,11 @@ mvn test     # Run unit tests
 mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ```
 
+- **CI**: Every push and pull request to `main` is built and verified via [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml).
+- **Releases**: Pushing a version tag (e.g. `v26.12.2`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md` automatically (requires `MODRINTH_TOKEN` in repository Actions secrets).
+
+---
+
 ## License
 
-HyperProtect is licensed under **The Artistic License 2.0**. See [LICENSE](LICENSE) for full terms.
+HyperProtect is licensed under **The Artistic License 2.0**. See [LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE) for full terms.

@@ -107,7 +107,7 @@
               <relocations>
                 <relocation>
                   <pattern>org.bstats</pattern>
-                  <shadedPattern>net.coreprotect</shadedPattern>
+                  <shadedPattern>net.coreprotect.shaded.bstats</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>com.zaxxer</pattern>

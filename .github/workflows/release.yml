@@ -1,0 +1,162 @@
+name: Release & Modrinth Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_type:
+        description: 'Modrinth release channel'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - beta
+          - alpha
+      sync_modrinth_readme:
+        description: 'Sync README.md to Modrinth project description'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Release & Publish to Modrinth
+    runs-on: ubuntu-latest
+    env:
+      MODRINTH_PROJECT_ID: 6QK7S0oH
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          POM_VERSION=$(mvn -B help:evaluate -Dexpression=project.version -q -DforceStdout)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION="${POM_VERSION}"
+            TAG_NAME="v${POM_VERSION}"
+          fi
+
+          VERSION_TYPE="${{ inputs.version_type }}"
+          if [[ -z "${VERSION_TYPE}" ]]; then
+            if [[ "${VERSION}" == *alpha* ]]; then
+              VERSION_TYPE="alpha"
+            elif [[ "${VERSION}" == *beta* || "${VERSION}" == *rc* ]]; then
+              VERSION_TYPE="beta"
+            else
+              VERSION_TYPE="release"
+            fi
+          fi
+
+          echo "pom_version=${POM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_type=${VERSION_TYPE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and run unit tests
+        run: mvn -B package
+
+      - name: Generate release changelog
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          if [[ -n "${PREV_TAG}" ]]; then
+            echo "## Changes since ${PREV_TAG}" > changelog.md
+            echo "" >> changelog.md
+            git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" >> changelog.md
+          else
+            echo "## HyperProtect ${{ steps.meta.outputs.version }}" > changelog.md
+            echo "" >> changelog.md
+            git log -n 20 --pretty=format:"- %s (%h)" >> changelog.md
+          fi
+          cat changelog.md
+
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: HyperProtect ${{ steps.meta.outputs.version }}
+          body_path: changelog.md
+          prerelease: ${{ steps.meta.outputs.version_type != 'release' }}
+          files: target/HyperProtect-${{ steps.meta.outputs.pom_version }}.jar
+
+      - name: Publish to Modrinth
+        if: ${{ secrets.MODRINTH_TOKEN != '' }}
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          modrinth-id: ${{ env.MODRINTH_PROJECT_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          files: target/HyperProtect-${{ steps.meta.outputs.pom_version }}.jar
+          name: HyperProtect ${{ steps.meta.outputs.version }}
+          version: ${{ steps.meta.outputs.version }}
+          version-type: ${{ steps.meta.outputs.version_type }}
+          changelog-file: changelog.md
+          loaders: |
+            paper
+            purpur
+            folia
+          game-versions: |
+            1.21
+            1.21.1
+            1.21.2
+            1.21.3
+            1.21.4
+            1.21.5
+            1.21.6
+            1.21.7
+            1.21.8
+            1.21.9
+            1.21.10
+            1.21.11
+            26.1
+            26.1.1
+            26.1.2
+            26.2
+            26.3
+
+      - name: Sync README.md to Modrinth project description
+        if: ${{ secrets.MODRINTH_TOKEN != '' && (github.ref_type == 'tag' || inputs.sync_modrinth_readme) }}
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          with open("README.md", "r", encoding="utf-8") as f:
+              body = f.read()
+          payload = json.dumps({"body": body}).encode("utf-8")
+          req = urllib.request.Request(
+              f"https://api.modrinth.com/v2/project/{os.environ['MODRINTH_PROJECT_ID']}",
+              data=payload,
+              method="PATCH",
+              headers={
+                  "Authorization": os.environ["MODRINTH_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "MineSunshineone/HyperProtect (GitHub Actions)",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              print("Modrinth description sync status:", resp.status)
+          PY
+
+      - name: Notice if MODRINTH_TOKEN is not configured
+        if: ${{ secrets.MODRINTH_TOKEN == '' }}
+        run: |
+          echo "::warning::MODRINTH_TOKEN secret is not set. Skipped Modrinth publishing. Add MODRINTH_TOKEN in Repository Settings -> Secrets and variables -> Actions to enable automatic Modrinth releases."
