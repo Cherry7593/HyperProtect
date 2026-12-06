@@ -289,9 +289,10 @@ public final class PlayerInteractListener implements Listener {
                             interactionInspector.performInteractionLookup(player, interactBlock);
                         }
 
-                        if (!BlockGroup.SAFE_INTERACT_BLOCKS.contains(type) || player.isSneaking()) {
-                            event.setCancelled(true);
-                        }
+                        event.setCancelled(true);
+                    }
+                    else {
+                        event.setCancelled(true);
                     }
                 }
                 else {

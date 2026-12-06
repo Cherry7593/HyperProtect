@@ -185,16 +185,16 @@ class PostgresLookupOptimizationTest {
         assertEquals(2, countOccurrences(sql, "FROM hp_block_read"), sql);
         assertTrue(sql.contains("action = ? AND rowid = ANY(?::bigint[]) AND time BETWEEN ? AND ? AND NOT ("), sql);
 
-        // 2 direct hp_entity_container_read arms + 2 direct hp_entity_interaction arms
+        // 2 direct hp_entity_container_read arms + 2 direct hp_entity_interaction arms with time lower bound
         assertEquals(2, countOccurrences(sql, "FROM hp_entity_container_read"), sql);
         assertEquals(2, countOccurrences(sql, "FROM hp_entity_interaction"), sql);
-        assertEquals(2, countOccurrences(sql, "entity_spawn_rowid = ANY(?::int[]) AND NOT ("), sql);
+        assertEquals(2, countOccurrences(sql, "entity_spawn_rowid = ANY(?::int[]) AND time >= ? AND NOT ("), sql);
 
         // Every arm pushes down ORDER BY time DESC, id DESC LIMIT ?
         // 2 block + 1 container + 2 entity_container + 1 item + 2 entity_interaction = 8 inner LIMITs
         assertEquals(8, countOccurrences(sql, "ORDER BY time DESC, id DESC LIMIT ?"), sql);
 
-        // Verify bound parameter arrays and exact min/max time bounds for Arm 2
+        // Verify bound parameter arrays and ±1s safe min/max time bounds for Arm 2
         List<Object> params = bound.parameters();
         boolean foundBlockIds = false;
         boolean foundEntityIds = false;
@@ -203,13 +203,14 @@ class PostgresLookupOptimizationTest {
             if (p instanceof LookupRaw.ArrayParam arr) {
                 if ("int8".equals(arr.sqlTypeName())) {
                     assertArrayEquals(new Object[] { 50001L, 50002L }, arr.elements());
-                    assertEquals(1700001000L, params.get(i + 1));
-                    assertEquals(1700002500L, params.get(i + 2));
+                    assertEquals(1700000999L, params.get(i + 1));
+                    assertEquals(1700002501L, params.get(i + 2));
                     foundBlockIds = true;
                 }
                 else if ("int4".equals(arr.sqlTypeName()) && arr.elements().length == 2
                         && Integer.valueOf(101).equals(arr.elements()[0])) {
                     assertArrayEquals(new Object[] { 101, 102 }, arr.elements());
+                    assertEquals(1700000999L, params.get(i + 1));
                     foundEntityIds = true;
                 }
             }
@@ -256,9 +257,10 @@ class PostgresLookupOptimizationTest {
         assertEquals(2, countOccurrences(mixedSql.sql(), "FROM hp_block_read"), mixedSql.sql());
         assertTrue(mixedSql.sql().contains("action = ? AND rowid = ? AND time BETWEEN ? AND ? AND NOT ("), mixedSql.sql());
         assertTrue(mixedSql.parameters().contains(90001L));
-        assertTrue(mixedSql.parameters().contains(1700005555L));
+        assertTrue(mixedSql.parameters().contains(1700005554L));
+        assertTrue(mixedSql.parameters().contains(1700005556L));
         assertFalse(mixedSql.parameters().contains(1700009999L), "Null block_rowid row time must not widen block Arm 2 time range");
-        assertEquals(2, countOccurrences(mixedSql.sql(), "entity_spawn_rowid = ANY(?::int[]) AND NOT ("), mixedSql.sql());
+        assertEquals(2, countOccurrences(mixedSql.sql(), "entity_spawn_rowid = ANY(?::int[]) AND time >= ? AND NOT ("), mixedSql.sql());
     }
 
     @Test

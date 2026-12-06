@@ -57,7 +57,7 @@ public class LookupRaw extends Queue {
     public static final int MAX_PAGE_SIZE = 50;
 
     /** Maximum matched spatial {@code entity_spawn} rows pre-resolved in Java on PostgreSQL/TimescaleDB. */
-    public static final int ENTITY_SPAWN_PRERESOLVE_LIMIT = 500;
+    public static final int ENTITY_SPAWN_PRERESOLVE_LIMIT = 10_000;
 
     /** Table IDs for PostgreSQL/TimescaleDB Plan B {@code co_rollback_state}. */
     public static final short ROLLBACK_TABLE_BLOCK = 0;
@@ -2177,8 +2177,8 @@ public class LookupRaw extends Queue {
                 sb.appendLongList("rowid", ctx.resolvedEntitySpawns.spawnBlockRowIds, false, ctx.type);
                 if (ctx.resolvedEntitySpawns.hasBlockTimeBounds) {
                     sb.append(" AND time BETWEEN ? AND ?")
-                            .addLong(ctx.resolvedEntitySpawns.minBlockTime)
-                            .addLong(ctx.resolvedEntitySpawns.maxBlockTime);
+                            .addLong(Math.max(0L, ctx.resolvedEntitySpawns.minBlockTime - 1L))
+                            .addLong(ctx.resolvedEntitySpawns.maxBlockTime + 1L);
                 }
                 return;
             }
@@ -2192,6 +2192,9 @@ public class LookupRaw extends Queue {
         if (ctx.type.isPostgreSQL()) {
             if (ctx.resolvedEntitySpawns.isResolved()) {
                 sb.appendIntList("entity_spawn_rowid", ctx.resolvedEntitySpawns.entitySpawnRowIds, false, ctx.type);
+                if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
+                    sb.append(" AND time >= ?").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
+                }
                 return;
             }
             appendNearCandidatePredicate(sb, ctx, false);
@@ -2203,8 +2206,9 @@ public class LookupRaw extends Queue {
     /**
      * Fallback PostgreSQL predicate (when {@code connection == null} or more than
      * {@link #ENTITY_SPAWN_PRERESOLVE_LIMIT} entities match): materializes {@code hp_entity_spawn}
-     * once in {@code hp_near_candidates} and adds an {@code EXISTS} executor gate so zero-candidate
-     * arms short-circuit without probing event chunks.
+     * once in {@code hp_near_candidates}, adds an {@code EXISTS} executor gate, uses
+     * {@code = ANY(ARRAY(...))} to prevent PostgreSQL O(N*M) Nested Loop Semi Joins over
+     * {@code ORDER BY time DESC LIMIT k}, and binds runtime chunk-exclusion {@code time} bounds.
      */
     private static void appendNearCandidatePredicate(SqlBuilder sb, FilterContext ctx, boolean block) {
         ctx.needsCandidateCte = true;
@@ -2218,7 +2222,15 @@ public class LookupRaw extends Queue {
             eligible.append(" AND time <= ?").addLong(ctx.endTime);
         }
         sb.append("(EXISTS (SELECT 1").append(eligible).append(") AND ")
-                .append(key).append(" IN (SELECT ").append(column).append(eligible).append("))");
+                .append(key).append(" = ANY(ARRAY(SELECT ").append(column).append(eligible).append("))");
+        if (block) {
+            sb.append(" AND time >= (SELECT min(time) - 1").append(eligible).append(")")
+                    .append(" AND time <= (SELECT max(time) + 1").append(eligible).append(")");
+        }
+        else {
+            sb.append(" AND time >= (SELECT min(time) - 1").append(eligible).append(")");
+        }
+        sb.append(')');
     }
 
     private static void appendEntitySpawnRowIdIn(SqlBuilder sb, FilterContext ctx) {
@@ -2312,6 +2324,8 @@ public class LookupRaw extends Queue {
                 }
                 List<Integer> entityIds = new ArrayList<>();
                 Set<Long> blockIds = new LinkedHashSet<>();
+                long minEntityTime = Long.MAX_VALUE;
+                boolean allEntityTimesValid = true;
                 long minBlockTime = Long.MAX_VALUE;
                 long maxBlockTime = Long.MIN_VALUE;
                 boolean allBlockTimesValid = true;
@@ -2325,6 +2339,12 @@ public class LookupRaw extends Queue {
                     boolean blockRowNull = rs.wasNull();
                     long spawnTime = rs.getLong("time");
                     boolean timeNull = rs.wasNull();
+                    if (timeNull) {
+                        allEntityTimesValid = false;
+                    }
+                    else if (spawnTime < minEntityTime) {
+                        minEntityTime = spawnTime;
+                    }
 
                     if (!blockRowNull && blockRowId > 0L) {
                         boolean withinTime = timeNull
@@ -2351,9 +2371,11 @@ public class LookupRaw extends Queue {
                 }
                 int[] entityIdArr = toIntArray(entityIds);
                 long[] blockIdArr = toLongArray(blockIds);
+                boolean hasEntityTimeBound = allEntityTimesValid && minEntityTime < Long.MAX_VALUE;
                 boolean hasTimeBounds = blockIdArr.length > 0 && allBlockTimesValid && minBlockTime <= maxBlockTime;
-                return new ResolvedEntitySpawns(true, entityIdArr, blockIdArr, hasTimeBounds,
-                        hasTimeBounds ? minBlockTime : 0L, hasTimeBounds ? maxBlockTime : 0L);
+                return new ResolvedEntitySpawns(true, entityIdArr, blockIdArr,
+                        hasEntityTimeBound, hasEntityTimeBound ? minEntityTime : 0L,
+                        hasTimeBounds, hasTimeBounds ? minBlockTime : 0L, hasTimeBounds ? maxBlockTime : 0L);
             }
         }
     }
@@ -2860,21 +2882,26 @@ public class LookupRaw extends Queue {
     }
 
     private static final class ResolvedEntitySpawns {
-        static final ResolvedEntitySpawns UNRESOLVED = new ResolvedEntitySpawns(false, new int[0], new long[0], false, 0L, 0L);
-        static final ResolvedEntitySpawns EMPTY = new ResolvedEntitySpawns(true, new int[0], new long[0], false, 0L, 0L);
+        static final ResolvedEntitySpawns UNRESOLVED = new ResolvedEntitySpawns(false, new int[0], new long[0], false, 0L, false, 0L, 0L);
+        static final ResolvedEntitySpawns EMPTY = new ResolvedEntitySpawns(true, new int[0], new long[0], false, 0L, false, 0L, 0L);
 
         final boolean resolved;
         final int[] entitySpawnRowIds;
         final long[] spawnBlockRowIds;
+        final boolean hasEntityTimeBound;
+        final long minEntityTime;
         final boolean hasBlockTimeBounds;
         final long minBlockTime;
         final long maxBlockTime;
 
         ResolvedEntitySpawns(boolean resolved, int[] entitySpawnRowIds, long[] spawnBlockRowIds,
+                boolean hasEntityTimeBound, long minEntityTime,
                 boolean hasBlockTimeBounds, long minBlockTime, long maxBlockTime) {
             this.resolved = resolved;
             this.entitySpawnRowIds = entitySpawnRowIds;
             this.spawnBlockRowIds = spawnBlockRowIds;
+            this.hasEntityTimeBound = hasEntityTimeBound;
+            this.minEntityTime = minEntityTime;
             this.hasBlockTimeBounds = hasBlockTimeBounds;
             this.minBlockTime = minBlockTime;
             this.maxBlockTime = maxBlockTime;

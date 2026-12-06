@@ -26,6 +26,12 @@ class NearLookupSqlTest {
         assertEquals(2, tsSql.split("FROM hp_entity_spawn WHERE", -1).length, tsSql);
         assertTrue(tsSql.startsWith("WITH hp_near_candidates AS MATERIALIZED (SELECT rowid,block_rowid,time FROM hp_entity_spawn WHERE ("), tsSql);
         assertTrue(tsSql.contains("EXISTS (SELECT 1 FROM hp_near_candidates"), tsSql);
+        assertTrue(tsSql.contains("= ANY(ARRAY(SELECT block_rowid FROM hp_near_candidates"), tsSql);
+        assertTrue(tsSql.contains("= ANY(ARRAY(SELECT rowid FROM hp_near_candidates"), tsSql);
+        assertTrue(tsSql.contains("AND time >= (SELECT min(time) - 1 FROM hp_near_candidates"), tsSql);
+        assertTrue(tsSql.contains("AND time <= (SELECT max(time) + 1 FROM hp_near_candidates"), tsSql);
+        assertFalse(tsSql.contains("IN (SELECT rowid FROM hp_near_candidates"), tsSql);
+        assertFalse(tsSql.contains("IN (SELECT block_rowid FROM hp_near_candidates"), tsSql);
         assertFalse(tsSql.contains("time + 0"), tsSql);
         // Must NEVER double-inline hypertables via sample/hits NOT MATERIALIZED CTEs (which 2-3x TimescaleDB chunk locks)
         assertFalse(tsSql.contains("sample AS MATERIALIZED"), tsSql);
