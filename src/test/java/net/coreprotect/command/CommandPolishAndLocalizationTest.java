@@ -245,20 +245,12 @@ class CommandPolishAndLocalizationTest {
     }
 
     @Test
-    void paginationLinksNeverEmitBrokenLastPageJumpAboveMaxOffsetPage() {
+    void paginationLinksAllowDirectJumpToHighLastPage() {
         String navPage1 = net.coreprotect.utility.ChatUtils.getPageNavigation("hp", 1, 2500, true);
-        assertTrue(navPage1.contains("/hp l 100|100"), navPage1);
-        assertFalse(navPage1.contains("/hp l 2500"), "Must not emit unclickable jump above MAX_OFFSET_PAGE: " + navPage1);
+        assertTrue(navPage1.contains("/hp l 2500|2500"), navPage1);
 
-        String navPage100 = net.coreprotect.utility.ChatUtils.getPageNavigation("hp", 100, 2500, true);
-        assertTrue(navPage100.contains("/hp l 101|"), navPage100);
-        assertFalse(navPage100.contains("/hp l 102"), navPage100);
-        assertFalse(navPage100.contains("/hp l 2500"), navPage100);
-
-        String navPage102 = net.coreprotect.utility.ChatUtils.getPageNavigation("hp", 102, 2500, true);
-        assertTrue(navPage102.contains("/hp l 100|◀ "), navPage102);
-        assertTrue(navPage102.contains("/hp l 103|"), navPage102);
-        assertFalse(navPage102.contains("/hp l 101"), navPage102);
-        assertFalse(navPage102.contains("/hp l 2500"), navPage102);
+        String navPage2500 = net.coreprotect.utility.ChatUtils.getPageNavigation("hp", 2500, 2500, true);
+        assertTrue(navPage2500.contains("/hp l 2499|◀ "), navPage2500);
+        assertTrue(navPage2500.contains("/hp l 1|1 "), navPage2500);
     }
 }

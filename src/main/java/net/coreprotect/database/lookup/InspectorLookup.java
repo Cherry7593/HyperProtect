@@ -68,7 +68,7 @@ public final class InspectorLookup {
     }
 
     static int clampPage(int page) {
-        return Math.max(1, Math.min(LookupRaw.MAX_OFFSET_PAGE, page));
+        return Math.max(1, page);
     }
 
     static int clampLimit(int limit) {
