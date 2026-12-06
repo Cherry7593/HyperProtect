@@ -84,14 +84,16 @@ public class ChestTransactionLookup {
 
             String baseTable = "container";
             String index = WorldUtils.getWidIndex("container");
-            String order = ConfigHandler.getDescendingEventOrder();
-            LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+            String order = InspectorLookup.descendingEventOrder(type);
+            LookupRaw.BoundSql where;
 
             if (entitySpawnRowId != null) {
                 baseTable = "entity_container";
-                where.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId.intValue());
+                LookupRaw.SqlBuilder entityWhere = new LookupRaw.SqlBuilder();
+                entityWhere.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId.intValue());
+                where = entityWhere.build();
                 index = "";
-                order = "time DESC,rowid DESC";
+                order = type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC";
 
                 EntitySpawnRecord record = EntitySpawnStatement.loadLocationRecords(statement.getConnection(), Collections.singleton(entitySpawnRowId)).get(entitySpawnRowId);
                 if (record != null) {
@@ -110,33 +112,29 @@ public class ChestTransactionLookup {
                 }
             }
             else if (exact) {
-                int bx = l.getBlockX();
-                int bz = l.getBlockZ();
-                where.append("wid = ? AND x = ? AND z = ? AND y = ?")
-                        .addInt(worldId).addInt(bx).addInt(bz).addInt(y);
-                if (LookupRaw.supportsGridPruning(type, baseTable)) {
-                    where.append(" AND grid_x = ? AND grid_z = ?").addInt(bx >> 7).addInt(bz >> 7);
-                }
+                where = buildSpatialWhere(baseTable, worldId, l.getBlockX(), l.getBlockX(), y, l.getBlockZ(), l.getBlockZ(), true, type);
             }
             else {
-                where.append("wid = ? AND (x = ? OR x = ?) AND (z = ? OR z = ?) AND y = ?")
-                        .addInt(worldId).addInt(x).addInt(x2).addInt(z).addInt(z2).addInt(y);
-                if (LookupRaw.supportsGridPruning(type, baseTable)) {
-                    where.append(" AND grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?")
-                            .addInt(Math.min(x, x2) >> 7).addInt(Math.max(x, x2) >> 7)
-                            .addInt(Math.min(z, z2) >> 7).addInt(Math.max(z, z2) >> 7);
-                }
+                where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, type);
             }
 
-            String rolledBackExpr = LookupRaw.useRollbackStateTable(type) ? "0 as rolled_back" : "rolled_back";
-            String columns = "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,metadata," + rolledBackExpr;
-            InspectorLookup.Page pageQuery = InspectorLookup.queryPage(statement, baseTable, index, where.build(), columns, order, true, safePage, safeLimit);
-            long count = pageQuery.count;
+            boolean resolveItemMeta = type.isPostgreSQL();
+            String columns = resolveItemMeta
+                    ? "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,meta_id,metadata as raw_metadata,rolled_back"
+                    : "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,action,type,data,amount,metadata,rolled_back";
+            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit);
 
+            int rowsRead = 0;
+            boolean hasMore = false;
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = ps.executeQuery()) {
                 while (results.next()) {
+                    if (rowsRead >= safeLimit) {
+                        hasMore = true;
+                        break;
+                    }
+                    rowsRead++;
                     int resultUserId = results.getInt("user");
                     int resultAction = results.getInt("action");
                     int resultType = results.getInt("type");
@@ -192,6 +190,7 @@ public class ChestTransactionLookup {
                     PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_CONTAINER, selector, resultUser, target, resultAmount, displayX, displayY, displayZ, displayWorldId, rbFormat, true, tag.contains("+"));
                 }
             }
+            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
@@ -242,5 +241,49 @@ public class ChestTransactionLookup {
         }
 
         return result;
+    }
+
+    /**
+     * Builds the container spatial WHERE clause with exact equality on single axes and
+     * TimescaleDB Hypercore {@code grid_x}/{@code grid_z} equality pushdown (falling back to
+     * {@code BETWEEN} only when a double chest straddles a 128-block grid boundary).
+     */
+    public static LookupRaw.BoundSql buildSpatialWhere(String baseTable, int worldId, int x, int x2, int y,
+            int z, int z2, boolean exact, DatabaseType type) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.append("wid = ?").addInt(worldId);
+        if (exact || x == x2) {
+            where.append(" AND x = ?").addInt(x);
+        }
+        else {
+            where.append(" AND x IN (?, ?)").addInt(x).addInt(x2);
+        }
+        if (exact || z == z2) {
+            where.append(" AND z = ?").addInt(z);
+        }
+        else {
+            where.append(" AND z IN (?, ?)").addInt(z).addInt(z2);
+        }
+        where.append(" AND y = ?").addInt(y);
+
+        if (LookupRaw.supportsGridPruning(type, baseTable)) {
+            int minGridX = exact ? (x >> 7) : (Math.min(x, x2) >> 7);
+            int maxGridX = exact ? (x >> 7) : (Math.max(x, x2) >> 7);
+            int minGridZ = exact ? (z >> 7) : (Math.min(z, z2) >> 7);
+            int maxGridZ = exact ? (z >> 7) : (Math.max(z, z2) >> 7);
+            if (minGridX == maxGridX) {
+                where.append(" AND grid_x = ?").addInt(minGridX);
+            }
+            else {
+                where.append(" AND grid_x BETWEEN ? AND ?").addInt(minGridX).addInt(maxGridX);
+            }
+            if (minGridZ == maxGridZ) {
+                where.append(" AND grid_z = ?").addInt(minGridZ);
+            }
+            else {
+                where.append(" AND grid_z BETWEEN ? AND ?").addInt(minGridZ).addInt(maxGridZ);
+            }
+        }
+        return where.build();
     }
 }

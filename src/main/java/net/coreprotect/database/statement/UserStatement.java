@@ -240,7 +240,8 @@ public class UserStatement {
         String uuid = null;
 
         try {
-            String query = "SELECT " + ConfigHandler.databaseType.getUserColumn() + ",uuid FROM " + ConfigHandler.prefix + "user WHERE rowid=? LIMIT 1 OFFSET 0";
+            DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
+            String query = "SELECT " + type.getUserColumn() + ",uuid FROM " + ConfigHandler.prefix + "user WHERE rowid=? LIMIT 1 OFFSET 0";
             try (PreparedStatement statement = connection.prepareStatement(query)) {
                 statement.setInt(1, id);
                 try (ResultSet resultSet = statement.executeQuery()) {
@@ -285,7 +286,8 @@ public class UserStatement {
         }
 
         try {
-            String query = "SELECT rowid," + ConfigHandler.databaseType.getUserColumn() + " FROM " + ConfigHandler.prefix + "user WHERE uuid=? ORDER BY rowid LIMIT 1";
+            DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
+            String query = "SELECT rowid," + type.getUserColumn() + " FROM " + ConfigHandler.prefix + "user WHERE uuid=? ORDER BY rowid LIMIT 1";
             try (PreparedStatement statement = connection.prepareStatement(query)) {
                 statement.setString(1, uuid);
                 try (ResultSet resultSet = statement.executeQuery()) {

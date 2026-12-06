@@ -81,13 +81,31 @@ public class EntityStatement {
     public static Map<Integer, List<Object>> loadData(Connection connection, Collection<Integer> rowIds) throws SQLException {
         Map<Integer, List<Object>> result = new HashMap<>();
         String query = "SELECT rowid AS id,data FROM " + ConfigHandler.prefix + "entity WHERE rowid";
-        StatementBatches.selectIn(connection, query, rowIds, PreparedStatement::setInt, row -> {
+        StatementBatches.selectInInts(connection, query, rowIds, ConfigHandler.databaseType, row -> {
             List<Object> data = readData(row, "data", Kind.ENTITY);
             if (!data.isEmpty()) {
                 result.put(row.getInt("id"), data);
             }
         });
         return result;
+    }
+
+    /**
+     * Fast primary-key lookup of an entity snapshot's event timestamp so callers can prune
+     * TimescaleDB hypertable chunks instead of scanning {@code hp_block} without time bounds.
+     */
+    public static Long findTime(Connection connection, long rowId) throws SQLException {
+        String query = "SELECT time FROM " + ConfigHandler.prefix + "entity WHERE rowid = ? LIMIT 1";
+        try (PreparedStatement statement = connection.prepareStatement(query)) {
+            statement.setLong(1, rowId);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                if (resultSet.next()) {
+                    long value = resultSet.getLong("time");
+                    return resultSet.wasNull() ? null : Long.valueOf(value);
+                }
+            }
+        }
+        return null;
     }
 
     public static List<Object> deserializeData(byte[] data) {

@@ -115,7 +115,7 @@ public final class EntitySpawnStatement {
         String keyColumn = byKillRowId ? "kill_rowid" : "rowid";
         String columns = "rowid AS id,kill_rowid,uuid,wid,origin_x,origin_y,origin_z,current_wid,x,y,z,yaw,pitch,removed" + (includeState ? ",data" : "");
         String query = "SELECT " + columns + " FROM " + ConfigHandler.prefix + "entity_spawn WHERE " + keyColumn;
-        StatementBatches.selectIn(connection, query, rowIds, PreparedStatement::setInt, row -> {
+        StatementBatches.selectInInts(connection, query, rowIds, ConfigHandler.databaseType, row -> {
             int rowId = row.getInt("id");
             int killRowId = row.getInt("kill_rowid");
             List<Object> state = includeState ? EntityStatement.readData(row, "data", Kind.ENTITY_SPAWN) : null;
@@ -134,7 +134,7 @@ public final class EntitySpawnStatement {
     public static Map<UUID, EntitySpawnIdentity> loadIdentities(Connection connection, Collection<UUID> uuids) throws SQLException {
         Map<UUID, EntitySpawnIdentity> identities = new HashMap<>();
         String query = "SELECT " + SPAWN_IDENTITY_COLUMNS + " FROM " + ConfigHandler.prefix + "entity_spawn WHERE uuid";
-        StatementBatches.selectIn(connection, query, uuids, (statement, index, uuid) -> bindUuid(statement, index, uuid, ConfigHandler.databaseType), row -> {
+        StatementBatches.selectInUuids(connection, query, uuids, ConfigHandler.databaseType, row -> {
             EntitySpawnIdentity identity = readIdentity(row);
             identities.put(identity.getUuid(), identity);
         });
@@ -144,7 +144,7 @@ public final class EntitySpawnStatement {
     public static Map<Integer, EntitySpawnIdentity> loadIdentitiesByRowIds(Connection connection, Collection<Integer> rowIds) throws SQLException {
         Map<Integer, EntitySpawnIdentity> identities = new HashMap<>();
         String query = "SELECT " + SPAWN_IDENTITY_COLUMNS + " FROM " + ConfigHandler.prefix + "entity_spawn WHERE rowid";
-        StatementBatches.selectIn(connection, query, rowIds, PreparedStatement::setInt, row -> {
+        StatementBatches.selectInInts(connection, query, rowIds, ConfigHandler.databaseType, row -> {
             EntitySpawnIdentity identity = readIdentity(row);
             identities.put(identity.getRowId(), identity);
         });
@@ -213,10 +213,10 @@ public final class EntitySpawnStatement {
 
         try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
             statement.setInt(1, WorldUtils.getWorldId(location.getWorld().getName()));
-            statement.setLong(2, chunkStart(radius[1]));
-            statement.setLong(3, chunkStart(radius[2]) + 16L);
-            statement.setLong(4, chunkStart(radius[5]));
-            statement.setLong(5, chunkStart(radius[6]) + 16L);
+            statement.setDouble(2, (double) chunkStart(radius[1]));
+            statement.setDouble(3, (double) (chunkStart(radius[2]) + 16L));
+            statement.setDouble(4, (double) chunkStart(radius[5]));
+            statement.setDouble(5, (double) (chunkStart(radius[6]) + 16L));
             int parameterIndex = 6;
             if (startTime > 0L) {
                 statement.setLong(parameterIndex++, startTime);
@@ -235,7 +235,7 @@ public final class EntitySpawnStatement {
     private static List<EntityLookupContext.Row> loadLookupRows(Connection connection, Collection<UUID> uuids) throws SQLException {
         List<EntityLookupContext.Row> rows = new ArrayList<>();
         String query = "SELECT " + LOOKUP_COLUMNS + " FROM " + ConfigHandler.prefix + "entity_spawn WHERE uuid";
-        StatementBatches.selectIn(connection, query, uuids, (statement, index, uuid) -> bindUuid(statement, index, uuid, ConfigHandler.databaseType),
+        StatementBatches.selectInUuids(connection, query, uuids, ConfigHandler.databaseType,
                 row -> rows.add(lookupRow(row)));
         return rows;
     }
@@ -328,12 +328,14 @@ public final class EntitySpawnStatement {
                 killRestore = own(connection.prepareStatement("UPDATE " + tables.raw() + "entity_spawn SET current_wid=?,x=?,y=?,z=?,yaw=?,pitch=?,data=NULL,removed=1 WHERE rowid=? AND kill_rowid=?"));
                 compositeRollback = own(connection.prepareStatement("UPDATE " + tables.raw() + "entity_spawn SET current_wid=?,x=?,y=?,z=?,yaw=?,pitch=?,data=?,removed=1 WHERE rowid=? AND kill_rowid=?"));
                 compositeRestore = own(connection.prepareStatement("UPDATE " + tables.raw() + "entity_spawn SET data=NULL,removed=1 WHERE rowid=? AND kill_rowid=?"));
-                blockState = own(connection.prepareStatement("UPDATE " + tables.raw() + "block SET rolled_back=? WHERE rowid=? AND action=?"));
+                boolean isPostgres = databaseType != null && databaseType.isPostgreSQL();
+                // PostgreSQL/TimescaleDB event tables are 100% append-only; rollback overrides route exclusively through hp_rollback_state.
+                blockState = isPostgres ? null : own(connection.prepareStatement("UPDATE " + tables.raw() + "block SET rolled_back=? WHERE rowid=? AND action=?"));
                 exists = own(connection.prepareStatement("SELECT 1 FROM " + tables.raw() + "entity_spawn WHERE uuid=? AND removed=0 LIMIT 1"));
                 identity = own(connection.prepareStatement("SELECT rowid AS id,wid,origin_x,origin_y,origin_z,block_rowid FROM " + tables.raw() + "entity_spawn WHERE uuid=? LIMIT 2"));
                 trackingRowExists = own(connection.prepareStatement("SELECT 1 FROM " + tables.raw() + "entity_spawn WHERE rowid=? LIMIT 1"));
                 trackingKillStateMatches = own(connection.prepareStatement("SELECT uuid,removed FROM " + tables.raw() + "entity_spawn WHERE rowid=? AND kill_rowid=? LIMIT 1"));
-                blockStateMatches = own(connection.prepareStatement("SELECT 1 FROM " + tables.raw() + "block WHERE rowid=? AND action=? AND rolled_back=? LIMIT 1"));
+                blockStateMatches = isPostgres ? null : own(connection.prepareStatement("SELECT 1 FROM " + tables.raw() + "block WHERE rowid=? AND action=? AND rolled_back=? LIMIT 1"));
                 transitionStatement = own(connection.createStatement());
             }
             catch (Exception exception) {

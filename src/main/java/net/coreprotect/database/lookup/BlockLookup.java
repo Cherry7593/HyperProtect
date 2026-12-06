@@ -21,6 +21,7 @@ import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.EntitySpawnStatement;
+import net.coreprotect.database.statement.EntityStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
@@ -98,43 +99,36 @@ public class BlockLookup {
             long time = (System.currentTimeMillis() / 1000L);
             long checkTime = offset > 0 ? time - offset : 0L;
 
-            LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+            LookupRaw.BoundSql where;
             String index;
             if (entitySpawnRowId == null) {
-                int[] placedEntityTypes = placedEntityTypeIds();
-                where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
-                if (LookupRaw.supportsGridPruning(type, "block")) {
-                    where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
-                }
-                where.append(" AND (");
-                where.appendIntList("action", new int[] { LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN }, false, type);
-                where.append(" OR (action = ? AND ").addInt(LookupActions.ENTITY_KILL);
-                where.appendIntList("type", placedEntityTypes, false, type);
-                where.append(")) AND time >= ?").addLong(checkTime);
+                where = buildBlockWhere(worldId, x, y, z, checkTime, placedEntityTypeIds(), type);
                 index = WorldUtils.getWidIndex("block");
             }
             else {
                 long[] rowIds = entityBlockRowIds(statement, entitySpawnRowId, checkTime, type);
-                where.appendLongList("rowid", rowIds, false, type);
-                where.append(" AND ");
-                where.appendIntList("action", new int[] { LookupActions.ENTITY_SPAWN, LookupActions.ENTITY_KILL }, false, type);
-                where.append(" AND time >= ?").addLong(checkTime);
+                where = buildEntityBlockWhere(rowIds, checkTime, type);
                 index = "";
             }
 
-            String rolledBackExpr = LookupRaw.useRollbackStateTable(type) ? "0 as rolled_back" : "rolled_back";
-            String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data," + rolledBackExpr
+            String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data,rolled_back"
                     + (entitySpawnRowId == null ? "" : ",wid,x,y,z");
-            InspectorLookup.Page pageQuery = InspectorLookup.queryPage(statement, "block", index, where.build(),
-                    columns, ConfigHandler.getDescendingEventOrder(), true, safePage, safeLimit);
-            long count = pageQuery.count;
+            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("block", index, where,
+                    columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
 
             StringBuilder resultTextBuilder = new StringBuilder();
+            int rowsRead = 0;
+            boolean hasMore = false;
 
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = ps.executeQuery()) {
                 while (results.next()) {
+                    if (rowsRead >= safeLimit) {
+                        hasMore = true;
+                        break;
+                    }
+                    rowsRead++;
                     int resultUserId = results.getInt("user");
                     int resultAction = results.getInt("action");
                     int resultType = results.getInt("type");
@@ -222,6 +216,7 @@ public class BlockLookup {
                 }
             }
 
+            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             resultText = resultTextBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
@@ -263,15 +258,66 @@ public class BlockLookup {
         return resultText;
     }
 
+    public static LookupRaw.BoundSql buildBlockWhere(int worldId, int x, int y, int z, long checkTime,
+            int[] placedEntityTypes, DatabaseType type) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
+        if (LookupRaw.supportsGridPruning(type, "block")) {
+            where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
+        }
+        where.append(" AND (");
+        where.appendIntList("action", new int[] { LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN }, false, type);
+        where.append(" OR (action = ? AND ").addInt(LookupActions.ENTITY_KILL);
+        where.appendIntList("type", placedEntityTypes, false, type);
+        where.append(")) AND time >= ?").addLong(checkTime);
+        return where.build();
+    }
+
+    public static LookupRaw.BoundSql buildEntityBlockWhere(long[] rowIds, long checkTime, DatabaseType type) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.appendLongList("rowid", rowIds, false, type);
+        where.append(" AND ");
+        where.appendIntList("action", new int[] { LookupActions.ENTITY_SPAWN, LookupActions.ENTITY_KILL }, false, type);
+        where.append(" AND time >= ?").addLong(checkTime);
+        return where.build();
+    }
+
+    public static LookupRaw.BoundSql buildEntityKillBlockLookupSql(TablePrefix prefix, DatabaseType type,
+            long killRowId, long minTime, Long maxTime, long minRowId, Integer worldId, Integer blockX, Integer blockZ) {
+        LookupRaw.SqlBuilder sql = new LookupRaw.SqlBuilder();
+        sql.append("SELECT rowid AS id FROM ").append(prefix.table("block")).append(" WHERE ");
+        if (worldId != null && blockX != null && blockZ != null) {
+            sql.append("wid = ? AND ").addInt(worldId.intValue());
+            if (LookupRaw.supportsGridPruning(type, "block")) {
+                sql.append("grid_x = ? AND grid_z = ? AND ").addInt(blockX.intValue() >> 7).addInt(blockZ.intValue() >> 7);
+            }
+        }
+        sql.append("action = ? AND data = ?").addInt(LookupActions.ENTITY_KILL).addLong(killRowId);
+        if (maxTime != null) {
+            sql.append(" AND time BETWEEN ? AND ?").addLong(minTime).addLong(maxTime.longValue());
+        }
+        else {
+            sql.append(" AND time >= ?").addLong(minTime);
+        }
+        if (minRowId > 0L) {
+            sql.append(" AND rowid > ?").addLong(minRowId);
+        }
+        sql.append(" ORDER BY ").append(InspectorLookup.descendingEventOrder(type)).append(" LIMIT 1");
+        return sql.build();
+    }
+
     private static long[] entityBlockRowIds(Statement statement, int entitySpawnRowId, long minimumTime, DatabaseType type) throws SQLException {
         List<Long> ids = new ArrayList<>();
         TablePrefix prefix = TablePrefix.current();
         long blockRowId = 0L;
         long killRowId = 0L;
         long spawnTime = 0L;
+        Integer killWorldId = null;
+        Integer killBlockX = null;
+        Integer killBlockZ = null;
 
         LookupRaw.SqlBuilder spawnSql = new LookupRaw.SqlBuilder();
-        spawnSql.append("SELECT block_rowid,kill_rowid,time FROM ").append(prefix.table("entity_spawn"))
+        spawnSql.append("SELECT block_rowid,kill_rowid,time,current_wid,x,z FROM ").append(prefix.table("entity_spawn"))
                 .append(" WHERE rowid = ?").addInt(entitySpawnRowId);
         try (PreparedStatement ps = spawnSql.build().prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                 ResultSet results = ps.executeQuery()) {
@@ -279,6 +325,18 @@ public class BlockLookup {
                 blockRowId = results.getLong("block_rowid");
                 killRowId = results.getLong("kill_rowid");
                 spawnTime = results.getLong("time");
+                int wid = results.getInt("current_wid");
+                if (!results.wasNull()) {
+                    killWorldId = Integer.valueOf(wid);
+                }
+                double sx = results.getDouble("x");
+                if (!results.wasNull()) {
+                    killBlockX = Integer.valueOf((int) Math.floor(sx));
+                }
+                double sz = results.getDouble("z");
+                if (!results.wasNull()) {
+                    killBlockZ = Integer.valueOf((int) Math.floor(sz));
+                }
                 if (blockRowId > 0L) {
                     ids.add(Long.valueOf(blockRowId));
                 }
@@ -286,21 +344,32 @@ public class BlockLookup {
         }
 
         if (killRowId > 0L) {
-            long candidateTime = Math.max(minimumTime, spawnTime);
-            LookupRaw.SqlBuilder candidateSql = new LookupRaw.SqlBuilder();
-            candidateSql.append("SELECT rowid AS id FROM ").append(prefix.table("block"))
-                    .append(" WHERE action = ? AND data = ? AND time >= ?")
-                    .addInt(LookupActions.ENTITY_KILL).addLong(killRowId).addLong(candidateTime);
-            if (blockRowId > 0L) {
-                candidateSql.append(" AND rowid > ?").addLong(blockRowId);
+            boolean foundKill = false;
+            Long killTime = EntityStatement.findTime(statement.getConnection(), killRowId);
+            if (killTime != null) {
+                long tightMin = Math.max(minimumTime, killTime.longValue() - 5L);
+                long tightMax = killTime.longValue() + 5L;
+                if (tightMin <= tightMax && killWorldId != null && killBlockX != null && killBlockZ != null) {
+                    foundKill = appendBlockRowIds(statement,
+                            buildEntityKillBlockLookupSql(prefix, type, killRowId, tightMin, tightMax, blockRowId, killWorldId, killBlockX, killBlockZ), ids);
+                }
+                if (!foundKill) {
+                    long windowMin = Math.max(minimumTime, killTime.longValue() - 60L);
+                    long windowMax = killTime.longValue() + 60L;
+                    if (windowMin <= windowMax) {
+                        foundKill = appendBlockRowIds(statement,
+                                buildEntityKillBlockLookupSql(prefix, type, killRowId, windowMin, windowMax, blockRowId, null, null, null), ids);
+                    }
+                }
             }
-            boolean foundCandidate = appendBlockRowIds(statement, candidateSql.build(), ids);
-            if (!foundCandidate && (blockRowId > 0L || candidateTime > minimumTime)) {
-                LookupRaw.SqlBuilder fallbackSql = new LookupRaw.SqlBuilder();
-                fallbackSql.append("SELECT rowid AS id FROM ").append(prefix.table("block"))
-                        .append(" WHERE action = ? AND data = ? AND time >= ?")
-                        .addInt(LookupActions.ENTITY_KILL).addLong(killRowId).addLong(minimumTime);
-                appendBlockRowIds(statement, fallbackSql.build(), ids);
+            if (!foundKill) {
+                long candidateTime = Math.max(minimumTime, spawnTime);
+                foundKill = appendBlockRowIds(statement,
+                        buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, null, null, null), ids);
+                if (!foundKill && (blockRowId > 0L || candidateTime > minimumTime)) {
+                    appendBlockRowIds(statement,
+                            buildEntityKillBlockLookupSql(prefix, type, killRowId, minimumTime, null, 0L, null, null, null), ids);
+                }
             }
         }
         if (ids.isEmpty()) {

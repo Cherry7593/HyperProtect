@@ -72,16 +72,21 @@ public final class EntityInteractionLookup {
             EntitySpawnRecord record = EntitySpawnStatement.loadLocationRecords(statement.getConnection(), Collections.singleton(entitySpawnRowId)).get(entitySpawnRowId);
             DisplayLocation displayLocation = resolveDisplayLocation(record, liveLocation);
             boolean found = false;
-            String rolledBackExpr = LookupRaw.useRollbackStateTable(type) ? "0 as rolled_back" : "rolled_back";
-            String columns = "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,type,action," + rolledBackExpr;
-            InspectorLookup.Page pageQuery = InspectorLookup.queryPage(statement, "entity_interaction", "", where.build(), columns,
-                    "time DESC,rowid DESC", true, safePage, safeLimit);
-            long count = pageQuery.count;
+            String columns = "rowid as id,time," + type.getUserColumn() + ",wid,x,y,z,type,action,rolled_back";
+            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("entity_interaction", "", where.build(), columns,
+                    type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC", true, safePage, safeLimit);
 
+            int rowsRead = 0;
+            boolean hasMore = false;
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = ps.executeQuery()) {
                 while (results.next()) {
+                    if (rowsRead >= safeLimit) {
+                        hasMore = true;
+                        break;
+                    }
+                    rowsRead++;
                     int userId = results.getInt("user");
                     String resultUser = UserStatement.getName(statement.getConnection(), userId);
 
@@ -118,6 +123,7 @@ public final class EntityInteractionLookup {
                 }
             }
 
+            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             if (found && count > safeLimit) {
                 int totalPages = InspectorLookup.totalPages(count, safeLimit);
                 result.add(Color.WHITE + "-----");

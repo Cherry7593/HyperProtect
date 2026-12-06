@@ -59,24 +59,24 @@ public class InteractionLookup {
             long time = System.currentTimeMillis() / 1000L;
             long checkTime = offset > 0 ? time - offset : 0L;
 
-            LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
-            where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
-            if (LookupRaw.supportsGridPruning(type, "block")) {
-                where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
-            }
-            where.append(" AND action = ? AND time >= ?").addInt(LookupActions.INTERACTION).addLong(checkTime);
+            LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
 
-            String rolledBackExpr = LookupRaw.useRollbackStateTable(type) ? "0 as rolled_back" : "rolled_back";
-            String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data," + rolledBackExpr;
-            InspectorLookup.Page pageQuery = InspectorLookup.queryPage(statement, "block", WorldUtils.getWidIndex("block"),
-                    where.build(), columns, ConfigHandler.getDescendingEventOrder(), true, safePage, safeLimit);
-            long count = pageQuery.count;
+            String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data,rolled_back";
+            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("block", WorldUtils.getWidIndex("block"),
+                    where, columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
 
             StringBuilder resultBuilder = new StringBuilder();
+            int rowsRead = 0;
+            boolean hasMore = false;
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = ps.executeQuery()) {
                 while (results.next()) {
+                    if (rowsRead >= safeLimit) {
+                        hasMore = true;
+                        break;
+                    }
+                    rowsRead++;
                     int resultUserId = results.getInt("user");
                     int resultType = results.getInt("type");
                     int resultData = results.getInt("data");
@@ -117,6 +117,7 @@ public class InteractionLookup {
                     PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
                 }
             }
+            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             result = resultBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
@@ -155,5 +156,15 @@ public class InteractionLookup {
         }
 
         return result;
+    }
+
+    public static LookupRaw.BoundSql buildInteractionWhere(int worldId, int x, int y, int z, long checkTime, DatabaseType type) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
+        if (LookupRaw.supportsGridPruning(type, "block")) {
+            where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
+        }
+        where.append(" AND action = ? AND time >= ?").addInt(LookupActions.INTERACTION).addLong(checkTime);
+        return where.build();
     }
 }

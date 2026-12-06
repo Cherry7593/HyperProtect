@@ -66,21 +66,23 @@ public class SignMessageLookup {
             long time = (System.currentTimeMillis() / 1000L);
             int worldId = WorldUtils.getWorldId(l.getWorld().getName());
 
-            LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
-            where.append("wid = ? AND x = ? AND z = ? AND y = ? AND action IN (?, ?) AND ")
-                    .addInt(worldId).addInt(x).addInt(z).addInt(y).addInt(SignActions.PLACE).addInt(SignActions.EDIT)
-                    .append(SignLookupText.HAS_VISIBLE_TEXT);
+            LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, type);
 
-            String columns = "rowid as id,time," + type.getUserColumn() + ",face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,"
-                    + (LookupRaw.useRollbackStateTable(type) ? "0 as rolled_back" : "rolled_back");
-            InspectorLookup.Page pageQuery = InspectorLookup.queryPage(statement, "sign", WorldUtils.getWidIndex("sign"),
-                    where.build(), columns, ConfigHandler.getDescendingEventOrder(), true, safePage, safeLimit);
-            long count = pageQuery.count;
+            String columns = "rowid as id,time," + type.getUserColumn() + ",face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,rolled_back";
+            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("sign", WorldUtils.getWidIndex("sign"),
+                    where, columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
 
+            int rowsRead = 0;
+            boolean hasMore = false;
             try (QueryGuard.Permit ignored = QueryGuard.acquire();
                     PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
                     ResultSet results = ps.executeQuery()) {
                 while (results.next()) {
+                    if (rowsRead >= safeLimit) {
+                        hasMore = true;
+                        break;
+                    }
+                    rowsRead++;
                     long resultTime = results.getLong("time");
                     int resultUserId = results.getInt("user");
                     boolean isFront = results.getInt("face") == 0;
@@ -99,6 +101,7 @@ public class SignMessageLookup {
                     PluginChannelListener.getInstance().sendMessageData(commandSender, resultTime, resultUser, message, true, x, y, z, worldId);
                 }
             }
+            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
@@ -135,5 +138,14 @@ public class SignMessageLookup {
         }
 
         return result;
+    }
+
+    public static LookupRaw.BoundSql buildSignWhere(int worldId, int x, int y, int z, DatabaseType type) {
+        LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
+        where.append("wid = ? AND x = ? AND z = ? AND y = ? AND ")
+                .addInt(worldId).addInt(x).addInt(z).addInt(y);
+        where.appendIntList("action", new int[] { SignActions.PLACE, SignActions.EDIT }, false, type);
+        where.append(" AND ").append(SignLookupText.HAS_VISIBLE_TEXT);
+        return where.build();
     }
 }

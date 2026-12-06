@@ -1,7 +1,6 @@
 package net.coreprotect.database.statement;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.HashMap;
@@ -50,7 +49,7 @@ public class BlockStatement {
     public static Map<Long, Integer> loadTypesByRowIds(Connection connection, Collection<Long> rowIds) throws SQLException {
         Map<Long, Integer> types = new HashMap<>();
         String query = "SELECT rowid AS id,type FROM " + ConfigHandler.prefix + "block WHERE rowid";
-        StatementBatches.selectIn(connection, query, rowIds, PreparedStatement::setLong, row -> {
+        StatementBatches.selectInLongs(connection, query, rowIds, ConfigHandler.databaseType, row -> {
             int type = row.getInt("type");
             if (!row.wasNull()) {
                 types.put(row.getLong("id"), type);
