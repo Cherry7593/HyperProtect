@@ -124,7 +124,7 @@ public class InteractionLookup {
             if (found) {
                 if (count > safeLimit) {
                     String pageInfo = Color.WHITE + "-----\n";
-                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages) + "\n";
+                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)) + "\n";
                     result = result + pageInfo;
                 }
             }

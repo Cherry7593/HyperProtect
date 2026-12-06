@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
 import net.coreprotect.database.DatabaseType;
@@ -55,6 +56,70 @@ public final class PostgresSchema {
 
     private static final DateTimeFormatter PARTITION_SUFFIX_FMT =
             DateTimeFormatter.ofPattern("yyyyMMdd_HHmm").withZone(ZoneOffset.UTC);
+
+    /**
+     * Per-table runtime tracker for existing PostgreSQL / TimescaleDB tables whose {@code y} column
+     * is still legacy {@code SMALLINT} (for example, compressed TimescaleDB hypertables awaiting offline
+     * maintenance). Keyed by lowercase {@code <prefix><table>}; absent or {@code false} means {@code INTEGER}.
+     */
+    private static final ConcurrentHashMap<String, Boolean> LEGACY_SMALLINT_Y_TABLES = new ConcurrentHashMap<>();
+
+    public static boolean usesLegacySmallIntY(String prefix, String table) {
+        if (table == null || table.isEmpty()) {
+            return false;
+        }
+        String key = (validatePrefix(prefix) + table).toLowerCase(Locale.ROOT);
+        return Boolean.TRUE.equals(LEGACY_SMALLINT_Y_TABLES.get(key));
+    }
+
+    public static short clampSmallInt(int value) {
+        if (value < Short.MIN_VALUE) {
+            return Short.MIN_VALUE;
+        }
+        if (value > Short.MAX_VALUE) {
+            return Short.MAX_VALUE;
+        }
+        return (short) value;
+    }
+
+    public static int adaptYCoordinate(String prefix, String table, int y) {
+        return usesLegacySmallIntY(prefix, table) ? clampSmallInt(y) : y;
+    }
+
+    static void setLegacySmallIntYForTesting(String prefix, String table, boolean legacySmallInt) {
+        String key = (validatePrefix(prefix) + table).toLowerCase(Locale.ROOT);
+        if (legacySmallInt) {
+            LEGACY_SMALLINT_Y_TABLES.put(key, Boolean.TRUE);
+        }
+        else {
+            LEGACY_SMALLINT_Y_TABLES.remove(key);
+        }
+    }
+
+    static void clearLegacySmallIntYCacheForTesting() {
+        LEGACY_SMALLINT_Y_TABLES.clear();
+    }
+
+    static void refreshLegacySmallIntYTables(Connection connection, String prefix) {
+        String safePrefix = validatePrefix(prefix);
+        Set<String> legacy = findLegacySmallIntYTables(connection, safePrefix);
+        if (legacy != null) {
+            recordLegacySmallIntYTables(safePrefix, legacy);
+        }
+    }
+
+    private static void recordLegacySmallIntYTables(String safePrefix, Set<String> remainingLegacyFullNames) {
+        String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
+        for (String table : ALL_EVENT_TABLES) {
+            String full = lowerPrefix + table;
+            if (remainingLegacyFullNames.contains(full)) {
+                LEGACY_SMALLINT_Y_TABLES.put(full, Boolean.TRUE);
+            }
+            else {
+                LEGACY_SMALLINT_Y_TABLES.put(full, Boolean.FALSE);
+            }
+        }
+    }
 
     public record SchemaOptions(
             long largeChunkSeconds,
@@ -140,7 +205,30 @@ public final class PostgresSchema {
         }
 
         try (Statement statement = connection.createStatement()) {
+            Set<IndexTarget> legacyIndexes = options.createIndexes() ? findLegacyTimeIndexes(statement) : Set.of();
+            boolean upgradedLegacyY = false;
             for (String ddl : buildCoreDdlStatements(safePrefix, effectiveMode, options)) {
+                if (!upgradedLegacyY && ddl.startsWith("CREATE INDEX ")) {
+                    executed += upgradeLegacySmallIntYColumns(connection, statement, safePrefix, effectiveMode, compressedHypertables);
+                    upgradedLegacyY = true;
+                }
+                IndexTarget target = parseCreateIndexTarget(ddl);
+                if (target != null && ddl.endsWith("time DESC, rowid DESC)") && legacyIndexes.contains(target)) {
+                    // One statement: a failed rebuild cannot leave the table without its old index.
+                    String upgrade = "DO $upgrade$ BEGIN DROP INDEX " + target.indexName() + "; " + ddl + "; END $upgrade$";
+                    if (compressedHypertables.contains(target.tableName())) {
+                        LOGGER.warning("Legacy index " + target.indexName() + " retained on compressed hypertable. "
+                                + "Rebuild during a maintenance window: " + upgrade);
+                    }
+                    else if (!effectiveMode.isTimescaleDB()) {
+                        statement.execute(upgrade);
+                        executed++;
+                    }
+                    else if (optionalDdl(connection, statement, upgrade)) {
+                        executed++;
+                    }
+                    continue;
+                }
                 if (effectiveMode.isTimescaleDB() && ddl.startsWith("CREATE INDEX ")) {
                     if (executeTimescaleSafeIndexDdl(connection, statement, ddl, compressedHypertables)) {
                         executed++;
@@ -149,6 +237,9 @@ public final class PostgresSchema {
                 }
                 statement.execute(ddl);
                 executed++;
+            }
+            if (!upgradedLegacyY) {
+                executed += upgradeLegacySmallIntYColumns(connection, statement, safePrefix, effectiveMode, compressedHypertables);
             }
 
             if (options.createIndexes() && isExtensionInstalled(connection, "pg_trgm")) {
@@ -191,6 +282,8 @@ public final class PostgresSchema {
         }
 
         try (Statement statement = connection.createStatement()) {
+            statement.execute(legacyRollbackBackfill(safePrefix));
+            executed++;
             for (String ddl : metadataReadViews(safePrefix)) {
                 statement.execute(ddl);
                 executed++;
@@ -248,7 +341,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
                 + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
@@ -269,7 +362,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
                 + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
@@ -290,7 +383,7 @@ public final class PostgresSchema {
                 + "entity_spawn_rowid INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
                 + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
@@ -310,7 +403,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
                 + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
@@ -331,7 +424,7 @@ public final class PostgresSchema {
                 + "entity_spawn_rowid INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "type INTEGER NOT NULL, "
                 + "action SMALLINT NOT NULL, "
@@ -346,7 +439,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "message TEXT NOT NULL, "
                 + "PRIMARY KEY (time, rowid)"
@@ -358,7 +451,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "message TEXT NOT NULL, "
                 + "PRIMARY KEY (time, rowid)"
@@ -370,7 +463,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "action SMALLINT NOT NULL, "
                 + "PRIMARY KEY (time, rowid)"
@@ -383,7 +476,7 @@ public final class PostgresSchema {
                 + "\"user\" INTEGER NOT NULL, "
                 + "wid SMALLINT NOT NULL, "
                 + "x INTEGER NOT NULL, "
-                + "y SMALLINT NOT NULL, "
+                + "y INTEGER NOT NULL, "
                 + "z INTEGER NOT NULL, "
                 + "action SMALLINT NOT NULL, "
                 + "color INTEGER NOT NULL DEFAULT 0, "
@@ -507,6 +600,7 @@ public final class PostgresSchema {
                 + "world VARCHAR(255) NOT NULL"
                 + ")");
 
+        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "schema_migrations (name TEXT PRIMARY KEY)");
         ddl.add("CREATE TABLE IF NOT EXISTS " + p + "version ("
                 + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
                 + "time BIGINT NOT NULL, "
@@ -819,6 +913,172 @@ public final class PostgresSchema {
                 + " AND rs.event_rowid=e.rowid";
     }
 
+    static String readViewDdlForEventTable(String prefix, String table) {
+        String p = validatePrefix(prefix);
+        if (LARGE_EVENT_TABLES.contains(table)) {
+            return eventReadView(p, table);
+        }
+        if ("sign".equals(table)) {
+            return signReadView(p);
+        }
+        return null;
+    }
+
+    /**
+     * Builds the atomic SQL statement to widen an existing table's {@code y} column from {@code SMALLINT} to
+     * {@code INTEGER}, dropping and immediately recreating any dependent {@code *_read} view inside a single
+     * {@code DO $upgrade$} block so a failed {@code ALTER TABLE} never leaves a view missing.
+     */
+    public static String buildLegacyYUpgradeSql(String prefix, String table) {
+        String p = validatePrefix(prefix);
+        String full = p + table;
+        String viewDdl = readViewDdlForEventTable(p, table);
+        if (viewDdl != null) {
+            return "DO $upgrade$ BEGIN DROP VIEW IF EXISTS " + full + "_read; "
+                    + "ALTER TABLE " + full + " ALTER COLUMN y TYPE INTEGER; "
+                    + viewDdl + "; END $upgrade$";
+        }
+        return "ALTER TABLE " + full + " ALTER COLUMN y TYPE INTEGER";
+    }
+
+    private static int upgradeLegacySmallIntYColumns(
+            Connection connection,
+            Statement statement,
+            String safePrefix,
+            DatabaseType effectiveMode,
+            Set<String> compressedHypertables) throws SQLException {
+        Set<String> legacyTables = findLegacySmallIntYTables(connection, safePrefix);
+        if (legacyTables == null) {
+            return 0;
+        }
+        if (legacyTables.isEmpty()) {
+            recordLegacySmallIntYTables(safePrefix, Set.of());
+            return 0;
+        }
+        int executed = 0;
+        Set<String> remainingLegacy = new HashSet<>(legacyTables);
+        String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
+        for (String table : ALL_EVENT_TABLES) {
+            String fullLower = lowerPrefix + table;
+            if (!legacyTables.contains(fullLower)) {
+                continue;
+            }
+            String full = safePrefix + table;
+            String upgradeSql = buildLegacyYUpgradeSql(safePrefix, table);
+            if (effectiveMode.isTimescaleDB() && compressedHypertables.contains(fullLower)) {
+                logManualYUpgradeWarning(full, upgradeSql, true);
+                continue;
+            }
+            if (optionalDdl(connection, statement, upgradeSql)) {
+                remainingLegacy.remove(fullLower);
+                executed++;
+            }
+            else {
+                logManualYUpgradeWarning(full, upgradeSql, effectiveMode.isTimescaleDB());
+            }
+        }
+        recordLegacySmallIntYTables(safePrefix, remainingLegacy);
+        return executed;
+    }
+
+    private static void logManualYUpgradeWarning(String fullTable, String upgradeSql, boolean isTimescale) {
+        if (isTimescale) {
+            LOGGER.warning("Table " + fullTable + " still has legacy y SMALLINT (compressed hypertable or compression enabled); "
+                    + "startup skipped online widening and will clamp y to [-32768, 32767] using SMALLINT binary format until upgraded. "
+                    + "To widen y to INTEGER during a maintenance window, run: "
+                    + "SELECT decompress_chunk(c, if_compressed => true) FROM show_chunks('" + fullTable + "') c; "
+                    + "ALTER TABLE " + fullTable + " SET (timescaledb.compress = false); "
+                    + upgradeSql + "; "
+                    + "then restart HyperProtect (or re-enable compression and recompress chunks).");
+        }
+        else {
+            LOGGER.warning("Table " + fullTable + " still has legacy y SMALLINT; startup could not alter column online "
+                    + "and will clamp y to [-32768, 32767] using SMALLINT binary format until upgraded. "
+                    + "Run during a maintenance window: " + upgradeSql);
+        }
+    }
+
+    static Set<String> findLegacySmallIntYTables(Connection connection, String prefix) {
+        String p = validatePrefix(prefix).toLowerCase(Locale.ROOT);
+        StringBuilder inList = new StringBuilder();
+        for (int i = 0; i < ALL_EVENT_TABLES.size(); i++) {
+            if (i > 0) {
+                inList.append(',');
+            }
+            inList.append('\'').append(p).append(ALL_EVENT_TABLES.get(i)).append('\'');
+        }
+        String sql = "SELECT c.relname FROM pg_attribute a "
+                + "JOIN pg_class c ON c.oid = a.attrelid "
+                + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "JOIN pg_type t ON t.oid = a.atttypid "
+                + "WHERE n.nspname = current_schema() AND a.attname = 'y' AND a.attnum > 0 "
+                + "AND NOT a.attisdropped AND t.typname = 'int2' AND c.relname IN (" + inList + ")";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            Set<String> legacy = null;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                if (rs != null) {
+                    legacy = new HashSet<>();
+                    while (rs.next()) {
+                        String relname = rs.getString(1);
+                        if (relname != null && !relname.isBlank()) {
+                            legacy.add(relname.trim().toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return legacy;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return null;
+        }
+    }
+
+    // Claim the migration in the SAME transaction as all six inserts. Rollbacks of an event
+    // are later cleared by deleting its override; replaying this backfill would resurrect it.
+    private static String legacyRollbackBackfill(String p) {
+        StringBuilder sql = new StringBuilder("DO $upgrade$ BEGIN INSERT INTO ").append(p)
+                .append("schema_migrations (name) VALUES ('legacy_event_rollback_v1') ON CONFLICT DO NOTHING; IF FOUND THEN ");
+        for (String table : PostgresRollbackState.ROLLBACK_TABLES) {
+            sql.append("INSERT INTO ").append(p).append("rollback_state (table_id,event_rowid,event_time,rolled_back) SELECT ")
+                    .append(PostgresRollbackState.tableIdForTableName(table)).append(",rowid,time,rolled_back FROM ")
+                    .append(p).append(table).append(" WHERE rolled_back IN (1,2,3) ON CONFLICT (table_id,event_rowid) DO NOTHING; ");
+        }
+        return sql.append("END IF; END $upgrade$").toString();
+    }
+
+    // Discover old parent indexes once, not once per partition. Match generated DDL by
+    // BOTH index and table name before rebuilding a non-unique index whose last key is time.
+    private static Set<IndexTarget> findLegacyTimeIndexes(Statement statement) throws SQLException {
+        Set<IndexTarget> indexes = new HashSet<>();
+        String sql = "SELECT idx.relname,t.relname FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid "
+                + "JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace "
+                + "JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=i.indkey[i.indnkeyatts-1] "
+                + "WHERE n.nspname=current_schema() AND NOT idx.relispartition AND NOT i.indisunique "
+                + "AND i.indpred IS NULL AND i.indexprs IS NULL AND a.attname='time'";
+        try (ResultSet rs = statement.executeQuery(sql)) {
+            while (rs != null && rs.next()) {
+                indexes.add(new IndexTarget(rs.getString(1), rs.getString(2)));
+            }
+        }
+        return indexes;
+    }
+
     private static boolean executeTimescaleSafeIndexDdl(
             Connection connection,
             Statement statement,
@@ -861,7 +1121,7 @@ public final class PostgresSchema {
             return null;
         }
         String tableName = afterOn.substring(0, end).trim();
-        return new IndexTarget(indexName, tableName);
+        return new IndexTarget(indexName.toLowerCase(Locale.ROOT), tableName.toLowerCase(Locale.ROOT));
     }
 
     private static Set<String> findCompressedHypertables(Connection connection) {

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import net.coreprotect.model.action.EntityActionFilter;
+import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.lookup.LookupRollbackState;
 import org.junit.jupiter.api.Test;
@@ -54,10 +55,19 @@ class NearLookupSqlTest {
     @Test
     void worldOnlyFallbackCteRestrictsToCrossWorldMovers() throws Exception {
         var context = EntityLookupContext.legacy(Set.of(), Set.of());
-        String worldOnlySql = LookupRaw.buildLookupSql(null, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(), List.of(),
+        // Block-spawn-only world lookup restricts hp_near_candidates CTE to cross-world movers
+        String blockSpawnWorldSql = LookupRaw.buildLookupSql(null, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN),
                 EntityActionFilter.DEFAULT, List.of(), context, null, null, 0, 0,
                 LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 11, true, true, null, LookupRollbackState.ANY, null, 1),
                 TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB).sql();
-        assertTrue(worldOnlySql.contains("current_wid = ? AND wid <> current_wid"), worldOnlySql);
+        assertTrue(blockSpawnWorldSql.contains("current_wid = ? AND wid <> current_wid"), blockSpawnWorldSql);
+
+        // All-action world lookup (includes entity_container / entity_interaction) must NOT filter wid <> current_wid
+        String allActionsWorldSql = LookupRaw.buildLookupSql(null, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(), List.of(),
+                EntityActionFilter.DEFAULT, List.of(), context, null, null, 0, 0,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 11, true, true, null, LookupRollbackState.ANY, null, 1),
+                TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB).sql();
+        assertFalse(allActionsWorldSql.contains("wid <> current_wid"), allActionsWorldSql);
     }
 }

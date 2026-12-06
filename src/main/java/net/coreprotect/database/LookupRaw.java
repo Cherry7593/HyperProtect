@@ -1441,9 +1441,12 @@ public class LookupRaw extends Queue {
 
         // Pre-resolve spatial hp_entity_spawn rows once on PostgreSQL/TimescaleDB to eliminate
         // full-hypertable Arm-2 scans and Hypercore-blocking OR subqueries.
-        // For world-only lookups (radius == null), restrict to cross-world movers (wid <> current_wid)
-        // because Arm 1 already covers every event recorded in locationWorldId.
-        boolean crossWorldOnly = type.isPostgreSQL() && lookup && radius == null;
+        // For world-only block-spawn lookups (radius == null without entity_container/entity_interaction),
+        // restrict to cross-world movers (wid <> current_wid) because Arm 1 already covers every event
+        // recorded in locationWorldId. Entity container/interaction lookups must NOT filter wid <> current_wid
+        // because an entity spawned in A, interacted with in B, and returned to A has wid == current_wid.
+        boolean crossWorldOnly = type.isPostgreSQL() && lookup && radius == null
+                && !entityContainerLocation && !entityInteractionLocation;
         ResolvedEntitySpawns resolvedEntitySpawns = ResolvedEntitySpawns.UNRESOLVED;
         if (type.isPostgreSQL() && connection != null
                 && (entitySpawnLocation || entityContainerLocation || entityInteractionLocation)) {
@@ -1621,7 +1624,9 @@ public class LookupRaw extends Queue {
             resolvedMetaColumn = deferMeta ? "metadata" : null;
             String rolledBackCol = rolledBackOutputColumn(pgRollbackState, allArmsDrivenByRollback);
             boolean singleContainerOnly = entityContainerId == null && !includeEntityContainers;
-            boolean singleEntityContainerOnly = entityContainerId != null && includeEntityContainers && !ctx.entityContainerLocation;
+            boolean splitEntityContainer = type.isPostgreSQL() && ctx.entityContainerLocation && lookup
+                    && (!ctx.resolvedEntitySpawns.isResolved() || ctx.resolvedEntitySpawns.hasEntitySpawns());
+            boolean singleEntityContainerOnly = entityContainerId != null && includeEntityContainers && !splitEntityContainer;
             if (singleContainerOnly) {
                 useUnion = false;
                 singleTableName = "container";
@@ -3041,14 +3046,15 @@ public class LookupRaw extends Queue {
         return appendMessageFilters(baseQuery, included, excluded, table, bindings, activeDatabaseType());
     }
 
-    private static String appendMessageFilters(String baseQuery, List<String> included, List<String> excluded, String table, List<String> bindings, DatabaseType type) {
+    public static String appendMessageFilters(String baseQuery, List<String> included, List<String> excluded, String table, List<String> bindings, DatabaseType type) {
+        DatabaseType resolvedType = type != null ? type : activeDatabaseType();
         List<String> safeIncluded = included == null ? Collections.emptyList() : included;
         List<String> safeExcluded = excluded == null ? Collections.emptyList() : excluded;
         boolean sign = "sign".equals(table);
         String query = sign
-                ? appendSignMessagePrefixes(baseQuery, safeIncluded, bindings, type)
-                : appendMessagePrefixes(baseQuery, safeIncluded, bindings, type);
-        return appendMessageExclusions(query, safeExcluded, sign, bindings, type);
+                ? appendSignMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType)
+                : appendMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType);
+        return appendMessageExclusions(query, safeExcluded, sign, bindings, resolvedType);
     }
 
     private static String appendMessagePrefixes(String baseQuery, List<String> messageFilters, List<String> bindings, DatabaseType type) {

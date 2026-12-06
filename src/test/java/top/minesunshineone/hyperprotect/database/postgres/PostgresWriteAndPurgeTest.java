@@ -82,12 +82,12 @@ class PostgresWriteAndPurgeTest {
 
     @Test
     void binaryCopyWritesTypeAsFourBytesWithoutWideningAdjacentColumns() {
-        var row = new PostgresCopyWriteBatch.BlockRow(1, 2, 3, (short) 4, 5, (short) 6, 7,
+        var row = new PostgresCopyWriteBatch.BlockRow(1, 2, 3, (short) 4, 5, 6, 7,
                 Integer.MAX_VALUE, 8, null, null, (short) 1, (short) 0);
         ByteBuffer wire = ByteBuffer.wrap(PostgresCopyWriteBatch.encodeBlocksBinaryCopy(List.of(row)));
         wire.position(19); // signature, flags, header extension length
         assertEquals(13, wire.getShort());
-        for (int width : new int[]{8, 8, 4, 2, 4, 2, 4}) {
+        for (int width : new int[]{8, 8, 4, 2, 4, 4, 4}) {
             assertEquals(width, wire.getInt());
             wire.position(wire.position() + width);
         }
@@ -95,6 +95,120 @@ class PostgresWriteAndPurgeTest {
         assertEquals(Integer.MAX_VALUE, wire.getInt());
         assertEquals(4, wire.getInt());
         assertEquals(8, wire.getInt());
+    }
+
+    @Test
+    void binaryCopyAndUnnestSupportLosslessIntYAndLegacyClampedSmallIntY() throws Exception {
+        try {
+            // 1. Default INTEGER y: Binary COPY writes 4-byte lossless 188946 and -50000
+            var highRow = new PostgresCopyWriteBatch.BlockRow(1, 2, 3, (short) 4, 5, 188_946, 7,
+                    1, 0, null, null, (short) 1, (short) 0);
+            var lowRow = new PostgresCopyWriteBatch.BlockRow(2, 3, 3, (short) 4, 5, -50_000, 7,
+                    1, 0, null, null, (short) 1, (short) 0);
+
+            ByteBuffer intWire = ByteBuffer.wrap(PostgresCopyWriteBatch.encodeBlocksBinaryCopy(List.of(highRow, lowRow), false));
+            intWire.position(19);
+            assertEquals(13, intWire.getShort());
+            for (int width : new int[]{8, 8, 4, 2, 4}) {
+                assertEquals(width, intWire.getInt());
+                intWire.position(intWire.position() + width);
+            }
+            assertEquals(4, intWire.getInt(), "INTEGER y column must encode as 4-byte int4 in Binary COPY");
+            assertEquals(188_946, intWire.getInt());
+
+            // 2. Legacy compressed SMALLINT y: Binary COPY writes 2-byte clamped 32767 and -32768
+            ByteBuffer shortWire = ByteBuffer.wrap(PostgresCopyWriteBatch.encodeBlocksBinaryCopy(List.of(highRow, lowRow), true));
+            shortWire.position(19);
+            assertEquals(13, shortWire.getShort());
+            for (int width : new int[]{8, 8, 4, 2, 4}) {
+                assertEquals(width, shortWire.getInt());
+                shortWire.position(shortWire.position() + width);
+            }
+            assertEquals(2, shortWire.getInt(), "Legacy SMALLINT y column must encode as 2-byte int2 in Binary COPY");
+            assertEquals(Short.MAX_VALUE, shortWire.getShort());
+
+            // Advance to row 2 y column in shortWire
+            for (int width : new int[]{4, 4, 4}) { // z, type, data
+                assertEquals(width, shortWire.getInt());
+                shortWire.position(shortWire.position() + width);
+            }
+            assertEquals(-1, shortWire.getInt()); // meta NULL
+            assertEquals(-1, shortWire.getInt()); // blockData NULL
+            for (int width : new int[]{2, 2}) { // action, rolled_back
+                assertEquals(width, shortWire.getInt());
+                shortWire.position(shortWire.position() + width);
+            }
+            assertEquals(13, shortWire.getShort()); // row 2 col count
+            for (int width : new int[]{8, 8, 4, 2, 4}) {
+                assertEquals(width, shortWire.getInt());
+                shortWire.position(shortWire.position() + width);
+            }
+            assertEquals(2, shortWire.getInt());
+            assertEquals(Short.MIN_VALUE, shortWire.getShort());
+
+            // 3. UNNEST path: lossless int4 when INTEGER, clamped int2 when legacy SMALLINT
+            List<String> unnestSqls = new ArrayList<>();
+            List<String> yArrayTypes = new ArrayList<>();
+            List<Object[]> yArrayValues = new ArrayList<>();
+            Connection conn = mock(Connection.class);
+            Statement txStmt = mock(Statement.class);
+            PreparedStatement seqPs = mock(PreparedStatement.class);
+            ResultSet seqRs = mock(ResultSet.class);
+            PreparedStatement unnestPs = mock(PreparedStatement.class);
+            when(conn.createStatement()).thenReturn(txStmt);
+            when(conn.isWrapperFor(any())).thenReturn(false);
+            when(conn.prepareStatement("SELECT nextval(?)")).thenReturn(seqPs);
+            when(seqPs.executeQuery()).thenReturn(seqRs);
+            when(seqRs.next()).thenReturn(true);
+            when(seqRs.getLong(1)).thenReturn(1000L);
+            when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("UNNEST"))).thenAnswer(inv -> {
+                unnestSqls.add(inv.getArgument(0));
+                return unnestPs;
+            });
+            when(unnestPs.executeUpdate()).thenReturn(2);
+            Array[] lastArrays = new Array[14];
+            when(conn.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> {
+                Array arr = mock(Array.class);
+                when(arr.getBaseTypeName()).thenReturn(inv.getArgument(0));
+                when(arr.getArray()).thenReturn(inv.getArgument(1));
+                return arr;
+            });
+            org.mockito.Mockito.doAnswer(inv -> {
+                int idx = inv.getArgument(0);
+                Array arr = inv.getArgument(1);
+                lastArrays[idx] = arr;
+                if (idx == 6) {
+                    yArrayTypes.add(arr.getBaseTypeName());
+                    yArrayValues.add((Object[]) arr.getArray());
+                }
+                return null;
+            }).when(unnestPs).setArray(org.mockito.ArgumentMatchers.anyInt(), any(Array.class));
+
+            // INTEGER mode
+            PostgresSchema.setLegacySmallIntYForTesting("co_", "block", false);
+            try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64)) {
+                batch.addBlock(0, 1_700_000_000, 1, 1, 10, 188_946, 20, 1, 0, null, null, 1, 0);
+                batch.addBlock(1, 1_700_000_001, 1, 1, 11, -50_000, 20, 1, 0, null, null, 1, 0);
+                batch.flushAllHighVolumeBuffers();
+            }
+            assertTrue(unnestSqls.get(0).contains("?::smallint[], ?::int[], ?::int[], ?::int[]"), unnestSqls.get(0));
+            assertEquals("int4", yArrayTypes.get(0));
+            assertArrayEquals(new Integer[]{188_946, -50_000}, yArrayValues.get(0));
+
+            // Legacy SMALLINT mode
+            PostgresSchema.setLegacySmallIntYForTesting("co_", "block", true);
+            try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64)) {
+                batch.addBlock(0, 1_700_000_000, 1, 1, 10, 188_946, 20, 1, 0, null, null, 1, 0);
+                batch.addBlock(1, 1_700_000_001, 1, 1, 11, -50_000, 20, 1, 0, null, null, 1, 0);
+                batch.flushAllHighVolumeBuffers();
+            }
+            assertTrue(unnestSqls.get(1).contains("?::smallint[], ?::int[], ?::smallint[], ?::int[]"), unnestSqls.get(1));
+            assertEquals("int2", yArrayTypes.get(1));
+            assertArrayEquals(new Short[]{Short.MAX_VALUE, Short.MIN_VALUE}, yArrayValues.get(1));
+        }
+        finally {
+            PostgresSchema.clearLegacySmallIntYCacheForTesting();
+        }
     }
 
     @Test
@@ -559,7 +673,26 @@ class PostgresWriteAndPurgeTest {
     }
 
     @Test
-    void deleteOrphanedEntityRowsBoundsByCutoffCorrelatesBlockTimeAndBatchesOnPostgres() throws Exception {
+    void failedSecondDictionarySweepInvalidatesCachesAfterTheFirstDelete() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement skulls = mock(PreparedStatement.class);
+        PreparedStatement items = mock(PreparedStatement.class);
+        Runnable invalidate = mock(Runnable.class);
+        when(conn.prepareStatement(anyString())).thenReturn(skulls, items);
+        when(skulls.executeUpdate()).thenReturn(1);
+        SQLException failure = new SQLException("second delete failed");
+        when(items.executeUpdate()).thenThrow(failure);
+
+        assertEquals(failure, assertThrows(SQLException.class, () ->
+                PostgresPurgeExecutor.gcOrphanedDedupMaps(conn, "hp_", () -> {}, invalidate)));
+        var ordered = org.mockito.Mockito.inOrder(skulls, items, invalidate);
+        ordered.verify(skulls).executeUpdate();
+        ordered.verify(items).executeUpdate();
+        ordered.verify(invalidate).run();
+    }
+
+    @Test
+    void deleteOrphanedEntityRowsBoundsByCutoffAndUsesLinkedBlockIdOnPostgres() throws Exception {
         DatabaseType previousType = ConfigHandler.databaseType;
         ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
         try {
@@ -580,7 +713,7 @@ class PostgresWriteAndPurgeTest {
             assertTrue(executedSql.get(0).startsWith("UPDATE hp_entity_spawn SET kill_rowid = NULL WHERE rowid IN (SELECT es.rowid FROM hp_entity_spawn es WHERE es.time < 1700000000")
                     && executedSql.get(0).endsWith("LIMIT 10000)"));
             assertTrue(executedSql.get(1).startsWith("UPDATE hp_entity_spawn SET block_rowid = NULL WHERE rowid IN (SELECT es.rowid FROM hp_entity_spawn es WHERE es.time < 1700000000 AND es.time >= 1600000000")
-                    && executedSql.get(1).contains("e.time = es.time AND e.rowid = es.block_rowid")
+                    && executedSql.get(1).contains("FROM hp_block e WHERE e.rowid = es.block_rowid)")
                     && executedSql.get(1).endsWith("LIMIT 10000)"));
             assertTrue(executedSql.get(2).startsWith("DELETE FROM hp_entity_spawn WHERE rowid IN (SELECT rowid FROM hp_entity_spawn WHERE ")
                     && executedSql.get(2).endsWith("LIMIT 10000)"));

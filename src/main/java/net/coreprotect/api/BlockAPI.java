@@ -275,8 +275,9 @@ public class BlockAPI {
         String userColumn = resolvedType.getUserColumn();
         int[] actions = selected.getContainerActions().stream().mapToInt(ContainerAction::id).toArray();
         long armLimit = filter.armLimit();
-        String containerOrder = LookupFilter.descendingOrderForAlias("container_rows", resolvedType);
-        String entityOrder = LookupFilter.descendingOrderForAlias("entity_rows", resolvedType);
+        // Each source must choose the same top rows as the final (time, source, id) merge.
+        String containerOrder = "container_rows.time DESC, container_rows.rowid DESC";
+        String entityOrder = "entity_rows.time DESC, entity_rows.rowid DESC";
 
         String containerMetaCols = isPg
                 ? "container_rows.meta_id AS meta_id,container_rows.metadata AS raw_metadata," + (useRs ? "0" : "container_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_CONTAINER + " AS rs_table_id"

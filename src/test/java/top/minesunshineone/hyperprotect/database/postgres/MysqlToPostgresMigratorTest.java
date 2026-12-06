@@ -275,6 +275,146 @@ class MysqlToPostgresMigratorTest {
         shared.reset();
     }
 
+    @Test
+    void migratorPreservesLargeYCoordinatesLosslesslyAndClampsLegacySmallIntTables() throws Exception {
+        try {
+            // 1. INTEGER target: y = 188946 and y = -50000 migrate losslessly via ?::int[] (session, block) and setInt (sign)
+            Connection mysql = mock(Connection.class);
+            Connection pg = mock(Connection.class);
+            when(pg.getAutoCommit()).thenReturn(true);
+
+            Set<String> presentTables = Set.of("co_block", "co_sign", "co_session");
+            Set<String> presentColumns = Set.of("co_block.blockdata", "co_sign.waxed", "co_sign.rolled_back");
+            when(mysql.prepareStatement(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                PreparedStatement ps = mock(PreparedStatement.class);
+                if (sql.contains("information_schema.tables")) {
+                    String[] boundTable = new String[1];
+                    doAnswer(a -> { boundTable[0] = a.getArgument(1); return null; }).when(ps).setString(anyInt(), anyString());
+                    when(ps.executeQuery()).thenAnswer(q -> singleRowBooleanResultSet(presentTables.contains(boundTable[0])));
+                    return ps;
+                }
+                if (sql.contains("information_schema.columns")) {
+                    String[] bound = new String[2];
+                    doAnswer(a -> { bound[(int) a.getArgument(0) - 1] = a.getArgument(1); return null; }).when(ps).setString(anyInt(), anyString());
+                    when(ps.executeQuery()).thenAnswer(q -> singleRowBooleanResultSet(presentColumns.contains(bound[0] + "." + bound[1])));
+                    return ps;
+                }
+                if (sql.contains("FROM co_block ")) {
+                    ResultSet rs = rowsResultSet(List.<Object[]>of(
+                            new Object[] { 10L, 1_700_000_100L, 1, (short) 1, 10, 188_946, 20, 1, 0, null, null, (short) 1, (short) 0 }
+                    ));
+                    when(ps.executeQuery()).thenReturn(rs);
+                    return ps;
+                }
+                if (sql.contains("FROM co_sign ")) {
+                    ResultSet rs = rowsResultSet(List.<Object[]>of(
+                            new Object[] { 60L, 1_700_005_000L, 1, (short) 1, 3, 188_946, 4, (short) 1, 0, 0, (short) 0, (short) 0, (short) 0,
+                                    "a", "b", "c", "d", null, null, null, null, (short) 0 }
+                    ));
+                    when(ps.executeQuery()).thenReturn(rs);
+                    return ps;
+                }
+                if (sql.contains("FROM co_session ")) {
+                    ResultSet rs = rowsResultSet(List.of(
+                            new Object[] { 70L, 1_700_006_000L, 1, (short) 1, 5, 188_946, 6, (short) 1 },
+                            new Object[] { 71L, 1_700_006_100L, 1, (short) 1, 5, -50_000, 6, (short) 0 }
+                    ));
+                    when(ps.executeQuery()).thenReturn(rs);
+                    return ps;
+                }
+                ResultSet emptyRs = rowsResultSet(List.of());
+                when(ps.executeQuery()).thenReturn(emptyRs);
+                return ps;
+            });
+
+            Statement pgStmt = mock(Statement.class);
+            ResultSet emptyLegacyRs = mock(ResultSet.class);
+            when(emptyLegacyRs.next()).thenReturn(false);
+            when(pg.createStatement()).thenReturn(pgStmt);
+            when(pgStmt.executeQuery(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                return sql.contains("t.typname = 'int2'") ? emptyLegacyRs : null;
+            });
+            when(pg.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> {
+                Array arr = mock(Array.class);
+                when(arr.getBaseTypeName()).thenReturn(inv.getArgument(0));
+                when(arr.getArray()).thenReturn(inv.getArgument(1));
+                return arr;
+            });
+
+            Map<String, String> insertSqlByTable = new HashMap<>();
+            Map<String, Object[]> yArrayByTable = new HashMap<>();
+            Map<String, String> yArrayTypeByTable = new HashMap<>();
+            AtomicInteger signYBound = new AtomicInteger();
+
+            when(pg.prepareStatement(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                PreparedStatement ps = mock(PreparedStatement.class);
+                String matchedTable = sql.startsWith("INSERT INTO hp_session ") ? "session"
+                        : sql.startsWith("INSERT INTO hp_block ") ? "block"
+                        : sql.startsWith("INSERT INTO hp_sign ") ? "sign" : null;
+                if (matchedTable != null) {
+                    insertSqlByTable.put(matchedTable, sql);
+                    doAnswer(a -> {
+                        if ((int) a.getArgument(0) == 6) {
+                            Array arr = a.getArgument(1);
+                            yArrayTypeByTable.put(matchedTable, arr.getBaseTypeName());
+                            yArrayByTable.put(matchedTable, (Object[]) arr.getArray());
+                        }
+                        return null;
+                    }).when(ps).setArray(anyInt(), any(Array.class));
+                    if ("sign".equals(matchedTable)) {
+                        doAnswer(a -> {
+                            if ((int) a.getArgument(0) == 6) {
+                                signYBound.set(a.getArgument(1));
+                            }
+                            return null;
+                        }).when(ps).setInt(anyInt(), anyInt());
+                    }
+                }
+                when(ps.executeUpdate()).thenReturn(1);
+                when(ps.executeBatch()).thenReturn(new int[] { 1 });
+                return ps;
+            });
+
+            MysqlToPostgresMigrator.Options noneOpts = new MysqlToPostgresMigrator.Options(
+                    "co_", 0L, MysqlToPostgresMigrator.FilterMode.NONE, 500, null);
+            MysqlToPostgresMigrator.execute(mysql, pg, "hp_", true, noneOpts, null);
+
+            assertTrue(insertSqlByTable.get("session").contains("?::smallint[], ?::int[], ?::int[], ?::int[], ?::smallint[]"), insertSqlByTable.get("session"));
+            assertEquals("int4", yArrayTypeByTable.get("session"));
+            assertArrayEquals(new Integer[] { 188_946, -50_000 }, yArrayByTable.get("session"));
+            assertEquals("int4", yArrayTypeByTable.get("block"));
+            assertArrayEquals(new Integer[] { 188_946 }, yArrayByTable.get("block"));
+            assertEquals(188_946, signYBound.get());
+
+            // 2. Legacy SMALLINT target on hp_session (detected via pg_attribute): clamps to [-32768, 32767] with int2[]
+            ResultSet legacySessionRs = mock(ResultSet.class);
+            when(legacySessionRs.next()).thenReturn(true, false);
+            when(legacySessionRs.getString(1)).thenReturn("hp_session");
+            when(pgStmt.executeQuery(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                return sql.contains("t.typname = 'int2'") ? legacySessionRs : null;
+            });
+            insertSqlByTable.clear();
+            yArrayByTable.clear();
+            yArrayTypeByTable.clear();
+
+            MysqlToPostgresMigrator.execute(mysql, pg, "hp_", true, noneOpts, null);
+
+            assertTrue(insertSqlByTable.get("session").contains("?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[]"), insertSqlByTable.get("session"));
+            assertEquals("int2", yArrayTypeByTable.get("session"));
+            assertArrayEquals(new Short[] { Short.MAX_VALUE, Short.MIN_VALUE }, yArrayByTable.get("session"));
+            // Uncompressed hp_block still uses int4 losslessly
+            assertEquals("int4", yArrayTypeByTable.get("block"));
+            assertArrayEquals(new Integer[] { 188_946 }, yArrayByTable.get("block"));
+        }
+        finally {
+            PostgresSchema.clearLegacySmallIntYCacheForTesting();
+        }
+    }
+
     private static ResultSet singleRowBooleanResultSet(boolean present) throws SQLException {
         ResultSet rs = mock(ResultSet.class);
         AtomicInteger calls = new AtomicInteger(0);

@@ -13,6 +13,7 @@ import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.model.action.LookupActions;
@@ -311,28 +312,41 @@ public final class PostgresPurgeExecutor {
      * Must only be invoked while Consumer writes are paused so in-memory {@link DeduplicationStore} caches can be
      * cleared safely without racing concurrent {@code WriteDictionary} inserts.
      */
-    public static long gcOrphanedDedupMaps(
+    public static long gcOrphanedDedupMaps(Connection connection, String prefix, CancellationCheck cancellationCheck)
+            throws SQLException, InterruptedException {
+        return gcOrphanedDedupMaps(connection, prefix, cancellationCheck, Database.deduplicationStore()::clearCaches);
+    }
+
+    static long gcOrphanedDedupMaps(
             Connection connection,
             String prefix,
-            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+            CancellationCheck cancellationCheck,
+            Runnable clearDictionaryCaches) throws SQLException, InterruptedException {
         Objects.requireNonNull(connection, "connection");
         String p = PostgresSchema.validatePrefix(prefix);
-        long removed = 0L;
+        Objects.requireNonNull(clearDictionaryCaches, "clearDictionaryCaches");
+        try {
+            long removed = 0L;
 
-        checkCancelled(cancellationCheck);
-        String skullMapTable = p + "skull_profile_map";
-        String skullOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "skull s WHERE s.profile_id = " + skullMapTable + ".id)";
-        removed += deleteBatchedByKey(connection, skullMapTable, "id", skullOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            checkCancelled(cancellationCheck);
+            String skullMapTable = p + "skull_profile_map";
+            String skullOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "skull s WHERE s.profile_id = " + skullMapTable + ".id)";
+            removed += deleteBatchedByKey(connection, skullMapTable, "id", skullOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
 
-        checkCancelled(cancellationCheck);
-        String itemMapTable = p + "item_meta_map";
-        String itemOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.meta_id = " + itemMapTable + ".id)"
-                + " AND NOT EXISTS (SELECT 1 FROM " + p + "container c WHERE c.meta_id = " + itemMapTable + ".id)"
-                + " AND NOT EXISTS (SELECT 1 FROM " + p + "item i WHERE i.meta_id = " + itemMapTable + ".id)"
-                + " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_container ec WHERE ec.meta_id = " + itemMapTable + ".id)";
-        removed += deleteBatchedByKey(connection, itemMapTable, "id", itemOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            checkCancelled(cancellationCheck);
+            String itemMapTable = p + "item_meta_map";
+            String itemOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.meta_id = " + itemMapTable + ".id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM " + p + "container c WHERE c.meta_id = " + itemMapTable + ".id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM " + p + "item i WHERE i.meta_id = " + itemMapTable + ".id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_container ec WHERE ec.meta_id = " + itemMapTable + ".id)";
+            removed += deleteBatchedByKey(connection, itemMapTable, "id", itemOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
 
-        return removed;
+            return removed;
+        }
+        finally {
+            // Earlier batches may have committed even if a later DELETE fails or is cancelled.
+            clearDictionaryCaches.run();
+        }
     }
 
     /**

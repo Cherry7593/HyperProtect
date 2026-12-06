@@ -189,6 +189,9 @@ public final class MysqlToPostgresMigrator {
         long lastReportAt = System.currentTimeMillis();
 
         try {
+            // Refresh live target y-column types (INTEGER vs legacy compressed SMALLINT) from pg_attribute
+            PostgresSchema.refreshLegacySmallIntYTables(pg, dst);
+
             // 1. Dimension / small lookup tables
             migrateSimpleIdTable(mysql, pg, src, dst, "world", "id", "world", checkpoint, options.checkpointFile());
             migrateSimpleIdTable(mysql, pg, src, dst, "art_map", "id", "art", checkpoint, options.checkpointFile());
@@ -562,7 +565,7 @@ public final class MysqlToPostgresMigrator {
                 + (hasBlockData ? "blockdata" : "NULL")
                 + ", action, rolled_back FROM " + src + "block WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) "
-                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[]) AS u "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "block") + "[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -578,7 +581,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> users = new ArrayList<>(options.batchSize());
                 List<Short> wids = new ArrayList<>(options.batchSize());
                 List<Integer> xs = new ArrayList<>(options.batchSize());
-                List<Short> ys = new ArrayList<>(options.batchSize());
+                List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
@@ -613,7 +616,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
@@ -631,7 +634,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
                     bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
                     bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 6, "int2", ys.toArray(Short[]::new));
+                    bindYUnnest(pg, write, 6, dst, "block", ys);
                     bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
@@ -663,7 +666,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, type, data, amount, metadata, action, rolled_back "
                 + "FROM " + src + "container WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "container") + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -679,7 +682,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> users = new ArrayList<>(options.batchSize());
                 List<Short> wids = new ArrayList<>(options.batchSize());
                 List<Integer> xs = new ArrayList<>(options.batchSize());
-                List<Short> ys = new ArrayList<>(options.batchSize());
+                List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
@@ -714,7 +717,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
@@ -732,7 +735,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
                     bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
                     bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 6, "int2", ys.toArray(Short[]::new));
+                    bindYUnnest(pg, write, 6, dst, "container", ys);
                     bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
@@ -764,7 +767,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, entity_spawn_rowid, wid, x, y, z, type, data, amount, metadata, action, rolled_back "
                 + "FROM " + src + "entity_container WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "entity_container") + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -781,7 +784,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> spawnIds = new ArrayList<>(options.batchSize());
                 List<Short> wids = new ArrayList<>(options.batchSize());
                 List<Integer> xs = new ArrayList<>(options.batchSize());
-                List<Short> ys = new ArrayList<>(options.batchSize());
+                List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
@@ -817,7 +820,7 @@ public final class MysqlToPostgresMigrator {
                         spawnIds.add(rs.getInt(4));
                         wids.add(rs.getShort(5));
                         xs.add(rs.getInt(6));
-                        ys.add(rs.getShort(7));
+                        ys.add(rs.getInt(7));
                         zs.add(rs.getInt(8));
                         types.add(rs.getInt(9));
                         datas.add(rs.getInt(10));
@@ -836,7 +839,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 4, "int4", spawnIds.toArray(Integer[]::new));
                     bindUnnest(pg, write, 5, "int2", wids.toArray(Short[]::new));
                     bindUnnest(pg, write, 6, "int4", xs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 7, "int2", ys.toArray(Short[]::new));
+                    bindYUnnest(pg, write, 7, dst, "entity_container", ys);
                     bindUnnest(pg, write, 8, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 10, "int4", datas.toArray(Integer[]::new));
@@ -868,7 +871,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, type, data, amount, action, rolled_back "
                 + "FROM " + src + "item WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) "
-                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[]) AS u "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "item") + "[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -884,7 +887,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> users = new ArrayList<>(options.batchSize());
                 List<Short> wids = new ArrayList<>(options.batchSize());
                 List<Integer> xs = new ArrayList<>(options.batchSize());
-                List<Short> ys = new ArrayList<>(options.batchSize());
+                List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Long> metaIds = new ArrayList<>(options.batchSize());
@@ -918,7 +921,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(user);
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         metaIds.add(metaId);
@@ -935,7 +938,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
                     bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
                     bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 6, "int2", ys.toArray(Short[]::new));
+                    bindYUnnest(pg, write, 6, dst, "item", ys);
                     bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "bigint", metaIds.toArray(Long[]::new));
@@ -965,7 +968,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, entity_spawn_rowid, wid, x, y, z, type, action, metadata, rolled_back "
                 + "FROM " + src + "entity_interaction WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "entity_interaction (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, action, metadata, rolled_back) "
-                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::smallint[], ?::bytea[]) AS u "
+                + "SELECT u.*, 0::smallint FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "entity_interaction") + "[], ?::int[], ?::int[], ?::smallint[], ?::bytea[]) AS u "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -982,7 +985,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> spawnIds = new ArrayList<>(options.batchSize());
                 List<Short> wids = new ArrayList<>(options.batchSize());
                 List<Integer> xs = new ArrayList<>(options.batchSize());
-                List<Short> ys = new ArrayList<>(options.batchSize());
+                List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
@@ -1008,7 +1011,7 @@ public final class MysqlToPostgresMigrator {
                         spawnIds.add(rs.getInt(4));
                         wids.add(rs.getShort(5));
                         xs.add(rs.getInt(6));
-                        ys.add(rs.getShort(7));
+                        ys.add(rs.getInt(7));
                         zs.add(rs.getInt(8));
                         types.add(rs.getInt(9));
                         actions.add(rs.getShort(10));
@@ -1024,7 +1027,7 @@ public final class MysqlToPostgresMigrator {
                 bindUnnest(pg, write, 4, "int4", spawnIds.toArray(Integer[]::new));
                 bindUnnest(pg, write, 5, "int2", wids.toArray(Short[]::new));
                 bindUnnest(pg, write, 6, "int4", xs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 7, "int2", ys.toArray(Short[]::new));
+                bindYUnnest(pg, write, 7, dst, "entity_interaction", ys);
                 bindUnnest(pg, write, 8, "int4", zs.toArray(Integer[]::new));
                 bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
                 bindUnnest(pg, write, 10, "int2", actions.toArray(Short[]::new));
@@ -1093,7 +1096,7 @@ public final class MysqlToPostgresMigrator {
                         row[2] = rs.getInt(3);
                         row[3] = rs.getShort(4);
                         row[4] = rs.getInt(5);
-                        row[5] = rs.getShort(6);
+                        row[5] = rs.getInt(6);
                         row[6] = rs.getInt(7);
                         row[7] = rs.getShort(8);
                         row[8] = rs.getInt(9);
@@ -1116,7 +1119,13 @@ public final class MysqlToPostgresMigrator {
                     write.setInt(3, (Integer) r[2]);
                     write.setShort(4, (Short) r[3]);
                     write.setInt(5, (Integer) r[4]);
-                    write.setShort(6, (Short) r[5]);
+                    int signY = (Integer) r[5];
+                    if (PostgresSchema.usesLegacySmallIntY(dst, "sign")) {
+                        write.setShort(6, PostgresSchema.clampSmallInt(signY));
+                    }
+                    else {
+                        write.setInt(6, signY);
+                    }
                     write.setInt(7, (Integer) r[6]);
                     write.setShort(8, (Short) r[7]);
                     write.setInt(9, (Integer) r[8]);
@@ -1154,7 +1163,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, message FROM " + src + table
                 + " WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + table + " (rowid, time, \"user\", wid, x, y, z, message) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::text[]) "
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, table) + "[], ?::int[], ?::text[]) "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -1170,7 +1179,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> users = new ArrayList<>();
                 List<Short> wids = new ArrayList<>();
                 List<Integer> xs = new ArrayList<>();
-                List<Short> ys = new ArrayList<>();
+                List<Integer> ys = new ArrayList<>();
                 List<Integer> zs = new ArrayList<>();
                 List<String> msgs = new ArrayList<>();
 
@@ -1191,7 +1200,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(rs.getInt(3));
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         msgs.add(m == null ? "" : m);
                     }
@@ -1203,7 +1212,7 @@ public final class MysqlToPostgresMigrator {
                 bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
                 bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
                 bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 6, "int2", ys.toArray(Short[]::new));
+                bindYUnnest(pg, write, 6, dst, table, ys);
                 bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                 bindUnnest(pg, write, 8, "text", msgs.toArray(String[]::new));
                 write.executeUpdate();
@@ -1228,7 +1237,7 @@ public final class MysqlToPostgresMigrator {
         String sel = "SELECT rowid, time, user, wid, x, y, z, action FROM " + src + "session "
                 + "WHERE rowid > ?" + timeFilter + " ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "session (rowid, time, \"user\", wid, x, y, z, action) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[]) "
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yArrayType(dst, "session") + "[], ?::int[], ?::smallint[]) "
                 + "ON CONFLICT DO NOTHING";
 
         try (PreparedStatement read = mysql.prepareStatement(sel);
@@ -1244,7 +1253,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> users = new ArrayList<>();
                 List<Short> wids = new ArrayList<>();
                 List<Integer> xs = new ArrayList<>();
-                List<Short> ys = new ArrayList<>();
+                List<Integer> ys = new ArrayList<>();
                 List<Integer> zs = new ArrayList<>();
                 List<Short> actions = new ArrayList<>();
 
@@ -1264,7 +1273,7 @@ public final class MysqlToPostgresMigrator {
                         users.add(rs.getInt(3));
                         wids.add(rs.getShort(4));
                         xs.add(rs.getInt(5));
-                        ys.add(rs.getShort(6));
+                        ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         actions.add(rs.getShort(8));
                     }
@@ -1276,7 +1285,7 @@ public final class MysqlToPostgresMigrator {
                 bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
                 bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
                 bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 6, "int2", ys.toArray(Short[]::new));
+                bindYUnnest(pg, write, 6, dst, "session", ys);
                 bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                 bindUnnest(pg, write, 8, "int2", actions.toArray(Short[]::new));
                 write.executeUpdate();
@@ -1351,6 +1360,23 @@ public final class MysqlToPostgresMigrator {
             for (String sql : statements) {
                 st.execute(sql);
             }
+        }
+    }
+
+    private static String yArrayType(String dst, String table) {
+        return PostgresSchema.usesLegacySmallIntY(dst, table) ? "smallint" : "int";
+    }
+
+    private static void bindYUnnest(Connection pg, PreparedStatement ps, int index, String dst, String table, List<Integer> ys) throws SQLException {
+        if (PostgresSchema.usesLegacySmallIntY(dst, table)) {
+            Short[] clamped = new Short[ys.size()];
+            for (int i = 0; i < ys.size(); i++) {
+                clamped[i] = PostgresSchema.clampSmallInt(ys.get(i));
+            }
+            bindUnnest(pg, ps, index, "int2", clamped);
+        }
+        else {
+            bindUnnest(pg, ps, index, "int4", ys.toArray(Integer[]::new));
         }
     }
 

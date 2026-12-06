@@ -149,8 +149,9 @@ public class UsernameAPI {
             return result;
         }
 
+        DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
         String normalizedUser = StringUtils.normalizeUsername(user);
-        String userMatch = DatabaseUtils.caseInsensitiveEquals(type.getUserColumn());
+        String userMatch = DatabaseUtils.caseInsensitiveEquals(resolvedType.getUserColumn(), resolvedType);
         for (String table : List.of("user", "username_log")) {
             try (PreparedStatement statement = QueryGuard.prepareRead(connection, "SELECT uuid FROM " + prefix.table(table) + " WHERE " + userMatch)) {
                 statement.setString(1, normalizedUser);

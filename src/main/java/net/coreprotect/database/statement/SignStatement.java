@@ -123,7 +123,7 @@ public class SignStatement {
      */
     public static String buildPostgresRollbackStatesSql(String prefix) {
         return "SELECT previous_sign.*, req.after_id FROM "
-                + "unnest(?::bigint[], ?::bigint[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[]) "
+                + "unnest(?::bigint[], ?::bigint[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::smallint[]) "
                 + "AS req(after_id, after_time, wid, x, y, z, face) "
                 + "CROSS JOIN LATERAL ("
                 + "SELECT s.rowid, s.time, s.\"user\" AS actor, s.action, s.face, s.color, s.color_secondary, s.data, s.waxed, "
@@ -159,7 +159,7 @@ public class SignStatement {
                 Long[] afterTimes = new Long[batchSize];
                 Short[] wids = new Short[batchSize];
                 Integer[] xs = new Integer[batchSize];
-                Short[] ys = new Short[batchSize];
+                Integer[] ys = new Integer[batchSize];
                 Integer[] zs = new Integer[batchSize];
                 Short[] faces = new Short[batchSize];
                 for (int i = 0; i < batchSize; i++) {
@@ -170,7 +170,7 @@ public class SignStatement {
                     afterTimes[i] = Long.valueOf(((Number) row[1]).longValue());
                     wids[i] = Short.valueOf(((Number) row[10]).shortValue());
                     xs[i] = Integer.valueOf(((Number) row[3]).intValue());
-                    ys[i] = Short.valueOf(((Number) row[4]).shortValue());
+                    ys[i] = Integer.valueOf(((Number) row[4]).intValue());
                     zs[i] = Integer.valueOf(((Number) row[5]).intValue());
                     faces[i] = Short.valueOf((short) (((SignRollbackChange) row[14]).isFront() ? 0 : 1));
                 }
@@ -181,7 +181,7 @@ public class SignStatement {
                     arrays[1] = connection.createArrayOf("int8", afterTimes);
                     arrays[2] = connection.createArrayOf("int2", wids);
                     arrays[3] = connection.createArrayOf("int4", xs);
-                    arrays[4] = connection.createArrayOf("int2", ys);
+                    arrays[4] = connection.createArrayOf("int4", ys);
                     arrays[5] = connection.createArrayOf("int4", zs);
                     arrays[6] = connection.createArrayOf("int2", faces);
                     for (int i = 0; i < arrays.length; i++) {

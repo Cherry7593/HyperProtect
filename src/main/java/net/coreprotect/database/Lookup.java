@@ -352,7 +352,7 @@ public class Lookup extends Queue {
             hasQueryResult(raw, true);
         }
         LookupCursor next = null;
-        long count = (long) offset + raw.size(); // Lower bound for navigation, not an exact total.
+        long count = raw.isEmpty() ? 0L : (long) offset + raw.size(); // Lower bound for navigation, not an exact total.
         if (raw.size() > size) {
             raw.removeLast();
             Object[] last = raw.getLast();

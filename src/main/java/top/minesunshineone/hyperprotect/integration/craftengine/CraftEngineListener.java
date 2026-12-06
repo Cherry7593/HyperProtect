@@ -94,6 +94,9 @@ public final class CraftEngineListener implements Listener {
         CraftEngineBridge.markRecentInspect(player.getUniqueId());
 
         Block block = event.bukkitBlock();
+        if (block == null || block.getWorld() == null) {
+            return;
+        }
         if (event.action() == CustomBlockInteractEvent.Action.RIGHT_CLICK) {
             Config config = Config.getConfig(block.getWorld());
             if (config.CONTAINER_TRANSACTIONS && hook.getBlockStorageInventory(block) != null) {

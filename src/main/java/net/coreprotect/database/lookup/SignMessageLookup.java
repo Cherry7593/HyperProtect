@@ -107,7 +107,7 @@ public class SignMessageLookup {
             if (found) {
                 if (count > safeLimit) {
                     result.add(Color.WHITE + "-----");
-                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages));
+                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
                 }
             }
             else {

@@ -59,8 +59,9 @@ public class InventoryAPI {
         boolean useRs = LookupRaw.useRollbackStateTable(resolvedType);
         String userColumn = resolvedType.getUserColumn();
         long armLimit = filter.armLimit();
-        String plainOrder = LookupFilter.descendingOrderForAlias("", resolvedType);
-        String entityOrder = LookupFilter.descendingOrderForAlias("entity_rows", resolvedType);
+        // Each source must choose the same top rows as the final (time, source, id) merge.
+        String plainOrder = "time DESC, rowid DESC";
+        String entityOrder = "entity_rows.time DESC, entity_rows.rowid DESC";
 
         List<InventoryAction> actions = selected.getInventoryActions();
         boolean allSources = actions.isEmpty();

@@ -225,7 +225,7 @@ public final class InspectorLookup {
             wrapped.append(", COALESCE(m.data, q.raw_metadata) AS metadata");
         }
         if (joinRollback) {
-            wrapped.append(", COALESCE(rs.rolled_back, q.rolled_back) AS effective_rolled_back");
+            wrapped.append(", COALESCE(rs.rolled_back, 0) AS effective_rolled_back");
         }
         wrapped.append(" FROM (").append(boundPage).append(") AS q");
         if (joinMeta) {

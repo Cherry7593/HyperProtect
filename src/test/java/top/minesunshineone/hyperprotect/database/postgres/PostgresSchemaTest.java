@@ -45,6 +45,8 @@ class PostgresSchemaTest {
         assertTrue(joined.contains("PARTITION BY RANGE (time)"));
         assertTrue(joined.contains("grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED"));
         assertTrue(joined.contains("grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED"));
+        assertFalse(joined.contains(", y SMALLINT NOT NULL,"), "All event tables must use y INTEGER NOT NULL");
+        assertEquals(9, joined.split(", y INTEGER NOT NULL,", -1).length - 1, "Expected all 9 event tables to declare y INTEGER NOT NULL");
 
         // Unified spatial index order (wid, x, z, y, time DESC, rowid DESC)
         assertTrue(joined.contains("ON co_block (wid, x, z, y, time DESC, rowid DESC)"));
@@ -231,6 +233,95 @@ class PostgresSchemaTest {
         assertEquals(DatabaseType.POSTGRESQL_TIMESCALEDB, result.effectiveMode());
         assertTrue(result.timescaleExtensionAvailable());
         assertFalse(result.hypercoreSecondaryIndexSupported());
+    }
+
+    @Test
+    void legacySmallIntYAutoUpgradeDropsAndRecreatesViewsAndSkipsCompressedHypertables() throws SQLException {
+        try {
+            // 1. Native PG17 / uncompressed DB: upgrades block (with view), sign (with view), and session (no view)
+            Connection pgConn = mock(Connection.class);
+            Statement pgStmt = mock(Statement.class);
+            ResultSet legacyPgRs = mock(ResultSet.class);
+            when(pgConn.getAutoCommit()).thenReturn(true);
+            when(pgConn.createStatement()).thenReturn(pgStmt);
+            when(pgStmt.executeQuery(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                if (sql.contains("t.typname = 'int2'")) {
+                    return legacyPgRs;
+                }
+                return null;
+            });
+            when(legacyPgRs.next()).thenReturn(true, true, true, false);
+            when(legacyPgRs.getString(1)).thenReturn("hp_block", "hp_sign", "hp_session");
+
+            List<String> pgExecuted = new ArrayList<>();
+            when(pgStmt.execute(anyString())).thenAnswer(inv -> {
+                pgExecuted.add(inv.getArgument(0));
+                return false;
+            });
+
+            PostgresSchema.initialize(pgConn, "hp_", DatabaseType.POSTGRESQL, PostgresSchema.SchemaOptions.defaults(true));
+
+            assertTrue(pgExecuted.stream().anyMatch(s -> s.startsWith("DO $upgrade$ BEGIN DROP VIEW IF EXISTS hp_block_read; ALTER TABLE hp_block ALTER COLUMN y TYPE INTEGER; CREATE OR REPLACE VIEW hp_block_read")),
+                    "Expected atomic view-drop + ALTER COLUMN y TYPE INTEGER + view recreate for hp_block: " + pgExecuted);
+            assertTrue(pgExecuted.stream().anyMatch(s -> s.startsWith("DO $upgrade$ BEGIN DROP VIEW IF EXISTS hp_sign_read; ALTER TABLE hp_sign ALTER COLUMN y TYPE INTEGER; CREATE OR REPLACE VIEW hp_sign_read")),
+                    "Expected atomic view-drop + ALTER COLUMN y TYPE INTEGER + view recreate for hp_sign: " + pgExecuted);
+            assertTrue(pgExecuted.contains("ALTER TABLE hp_session ALTER COLUMN y TYPE INTEGER"),
+                    "Expected direct ALTER COLUMN y TYPE INTEGER for viewless hp_session: " + pgExecuted);
+            assertFalse(PostgresSchema.usesLegacySmallIntY("hp_", "block"));
+            assertFalse(PostgresSchema.usesLegacySmallIntY("hp_", "sign"));
+            assertFalse(PostgresSchema.usesLegacySmallIntY("hp_", "session"));
+
+            // 2. TimescaleDB with compressed hp_block and uncompressed hp_session:
+            //    skips hp_block (records legacy SMALLINT for clamping + 2-byte COPY), upgrades hp_session to INTEGER.
+            Connection tsConn = mock(Connection.class);
+            Statement tsStmt = mock(Statement.class);
+            ResultSet extRs = mock(ResultSet.class);
+            ResultSet compressedRs = mock(ResultSet.class);
+            ResultSet legacyTsRs = mock(ResultSet.class);
+            when(tsConn.getAutoCommit()).thenReturn(true);
+            when(tsConn.createStatement()).thenReturn(tsStmt);
+            when(tsStmt.executeQuery(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                if (sql.contains("FROM pg_extension WHERE extname = 'timescaledb'")) {
+                    return extRs;
+                }
+                if (sql.startsWith("SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks")) {
+                    return compressedRs;
+                }
+                if (sql.contains("t.typname = 'int2'")) {
+                    return legacyTsRs;
+                }
+                return null;
+            });
+            when(extRs.next()).thenReturn(true);
+            when(compressedRs.next()).thenReturn(true, false);
+            when(compressedRs.getString(1)).thenReturn("hp_block");
+            when(legacyTsRs.next()).thenReturn(true, true, false);
+            when(legacyTsRs.getString(1)).thenReturn("hp_block", "hp_session");
+
+            List<String> tsExecuted = new ArrayList<>();
+            when(tsStmt.execute(anyString())).thenAnswer(inv -> {
+                tsExecuted.add(inv.getArgument(0));
+                return false;
+            });
+
+            PostgresSchema.initialize(tsConn, "hp_", DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
+
+            assertFalse(tsExecuted.stream().anyMatch(s -> s.contains("ALTER TABLE hp_block ALTER COLUMN y TYPE INTEGER")),
+                    "Compressed hypertable hp_block must skip online ALTER COLUMN y TYPE INTEGER");
+            assertTrue(tsExecuted.contains("ALTER TABLE hp_session ALTER COLUMN y TYPE INTEGER"),
+                    "Uncompressed hp_session must still upgrade online to y INTEGER");
+            assertTrue(PostgresSchema.usesLegacySmallIntY("hp_", "block"));
+            assertFalse(PostgresSchema.usesLegacySmallIntY("hp_", "session"));
+            assertEquals(Short.MAX_VALUE, PostgresSchema.adaptYCoordinate("hp_", "block", 188_946));
+            assertEquals(Short.MIN_VALUE, PostgresSchema.adaptYCoordinate("hp_", "block", -50_000));
+            assertEquals(188_946, PostgresSchema.adaptYCoordinate("hp_", "session", 188_946));
+            assertEquals(-50_000, PostgresSchema.adaptYCoordinate("hp_", "session", -50_000));
+        }
+        finally {
+            PostgresSchema.clearLegacySmallIntYCacheForTesting();
+        }
     }
 
     @Test

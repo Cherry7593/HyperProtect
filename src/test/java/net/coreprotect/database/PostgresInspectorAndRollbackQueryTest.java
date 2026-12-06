@@ -85,7 +85,8 @@ class PostgresInspectorAndRollbackQueryTest {
                 "TimescaleDB ChunkAppend requires ORDER BY time DESC, rowid DESC: " + sql);
         assertTrue(sql.contains("LEFT JOIN hp_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"),
                 "Must join hp_rollback_state on final limited page only: " + sql);
-        assertTrue(sql.contains("COALESCE(rs.rolled_back, q.rolled_back) AS effective_rolled_back"), sql);
+        assertTrue(sql.contains("COALESCE(rs.rolled_back, 0) AS effective_rolled_back"), sql);
+        assertFalse(sql.contains("q.rolled_back"), "Restored legacy rows must default to 0, not stale q.rolled_back: " + sql);
         assertTrue(sql.endsWith("ORDER BY q.time DESC, q.id DESC"), sql);
         assertTrue(page.wrappedRollbackState);
 
@@ -154,6 +155,8 @@ class PostgresInspectorAndRollbackQueryTest {
         assertTrue(sql.contains("COALESCE(m.data, q.raw_metadata) AS metadata"), sql);
         assertTrue(sql.contains("LEFT JOIN hp_item_meta_map m ON m.id = q.meta_id"), sql);
         assertTrue(sql.contains("LEFT JOIN hp_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"), sql);
+        assertTrue(sql.contains("COALESCE(rs.rolled_back, 0) AS effective_rolled_back"), sql);
+        assertFalse(sql.contains("q.rolled_back"), sql);
         assertTrue(sql.endsWith("ORDER BY q.time DESC, q.id DESC"), sql);
         assertEquals((short) LookupRaw.ROLLBACK_TABLE_CONTAINER,
                 page.query.parameters().get(page.query.parameters().size() - 1));
@@ -331,6 +334,8 @@ class PostgresInspectorAndRollbackQueryTest {
         assertTrue(sql.contains(") AS u ORDER BY time DESC, id DESC LIMIT ? OFFSET ?"), sql);
         assertTrue(sql.contains("LEFT JOIN hp_item_meta_map m ON m.id = q.meta_id"), sql);
         assertTrue(sql.contains("LEFT JOIN hp_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"), sql);
+        assertTrue(sql.contains("COALESCE(rs.rolled_back, 0) AS effective_rolled_back"), sql);
+        assertFalse(sql.contains("q.rolled_back"), sql);
 
         // Recent-window probe eligibility on /co i
         long now = 1_700_200_000L;
@@ -437,7 +442,7 @@ class PostgresInspectorAndRollbackQueryTest {
         assertTrue(mysqlBefore.endsWith("ORDER BY rowid DESC LIMIT 1"), mysqlBefore);
 
         String lateralSql = SignStatement.buildPostgresRollbackStatesSql("hp_");
-        assertTrue(lateralSql.contains("unnest(?::bigint[], ?::bigint[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[])"), lateralSql);
+        assertTrue(lateralSql.contains("unnest(?::bigint[], ?::bigint[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::smallint[])"), lateralSql);
         assertTrue(lateralSql.contains("CROSS JOIN LATERAL"), lateralSql);
         assertTrue(lateralSql.contains("s.time <= req.after_time AND (s.time, s.rowid) < (req.after_time, req.after_id)"), lateralSql);
         assertTrue(lateralSql.contains("ORDER BY s.time DESC, s.rowid DESC LIMIT 1"), lateralSql);
@@ -458,7 +463,7 @@ class PostgresInspectorAndRollbackQueryTest {
         row[1] = 1_700_000_500;
         row[2] = 7;
         row[3] = 100;
-        row[4] = 64;
+        row[4] = 188_946;
         row[5] = -200;
         row[10] = 1;
         row[14] = change;
@@ -466,7 +471,7 @@ class PostgresInspectorAndRollbackQueryTest {
 
         assertEquals(1, capturedSql.size());
         assertEquals(lateralSql, capturedSql.get(0));
-        assertEquals(List.of("int8", "int8", "int2", "int4", "int2", "int4", "int2"), createdArrayTypes);
+        assertEquals(List.of("int8", "int8", "int2", "int4", "int4", "int4", "int2"), createdArrayTypes);
         assertEquals(7, freedArrays.get(), "Every JDBC Array must be freed after query execution");
     }
 
@@ -517,6 +522,149 @@ class PostgresInspectorAndRollbackQueryTest {
                 mysqlConn, null, DatabaseType.MYSQL, TablePrefix.of("co_"))) {
             assertTrue(mysqlPrepared.stream().anyMatch(sql -> sql.startsWith("UPDATE co_block SET rolled_back=?")));
         }
+    }
+
+    @Test
+    void interactionAndSignLookupsEmitLowerBoundPageNavigationOnPostgres() {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        ConfigHandler.playerIdCacheReversed.put(77, "inspector_actor");
+        ConfigHandler.worlds.put("pg_inspect_world", 99);
+        ConfigHandler.worldsReversed.put(99, "pg_inspect_world");
+        new net.coreprotect.listener.channel.PluginChannelListener();
+        try {
+            org.bukkit.command.CommandSender sender = org.mockito.Mockito.mock(org.bukkit.command.CommandSender.class);
+            org.mockito.Mockito.when(sender.getName()).thenReturn("inspector_tester");
+            org.mockito.Mockito.when(sender.hasPermission(org.mockito.ArgumentMatchers.anyString())).thenReturn(true);
+
+            // InteractionLookup with 3 rows for limit=2 (hasMore=true) -> PG lower-bound page nav shows "1/2+"
+            Statement interactionStmt = mockInspectorRowsStatement(3, false);
+            String interactionText = InteractionLookup.performCoordinateLookup(
+                    "co", interactionStmt, 99, 10, 64, 20, sender, 0, 1, 2, 0L);
+            assertTrue(interactionText.contains("1/2+"), "Expected PG lower-bound '+' indicator in InteractionLookup: " + interactionText);
+
+            // SignMessageLookup with 3 rows for limit=2 (hasMore=true) -> PG lower-bound page nav shows "1/2+"
+            org.bukkit.World world = org.mockito.Mockito.mock(org.bukkit.World.class);
+            org.mockito.Mockito.when(world.getName()).thenReturn("pg_inspect_world");
+            org.bukkit.Location signLoc = new org.bukkit.Location(world, 10, 64, 20);
+            Statement signStmt = mockInspectorRowsStatement(3, true);
+            List<String> signLines = SignMessageLookup.performLookup("co", signStmt, signLoc, sender, 1, 2, 0L);
+            assertTrue(signLines.stream().anyMatch(line -> line.contains("1/2+")),
+                    "Expected PG lower-bound '+' indicator in SignMessageLookup: " + signLines);
+        }
+        finally {
+            ConfigHandler.playerIdCacheReversed.remove(77);
+            ConfigHandler.worlds.remove("pg_inspect_world");
+            ConfigHandler.worldsReversed.remove(99);
+        }
+    }
+
+    @Test
+    void craftEngineCustomBlockInteractInspectHandlesNullBlockAndNullWorldSafely() {
+        top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineHook hook =
+                org.mockito.Mockito.mock(top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineHook.class);
+        top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineListener listener =
+                new top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineListener(hook);
+
+        org.bukkit.entity.Player player = org.mockito.Mockito.mock(org.bukkit.entity.Player.class);
+        UUID playerUuid = UUID.randomUUID();
+        org.mockito.Mockito.when(player.getName()).thenReturn("ce_inspect_tester");
+        org.mockito.Mockito.when(player.getUniqueId()).thenReturn(playerUuid);
+        org.mockito.Mockito.when(player.hasPermission("coreprotect.inspect")).thenReturn(true);
+        ConfigHandler.inspecting.put("ce_inspect_tester", true);
+        try {
+            // Case 1: event.bukkitBlock() == null
+            net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent nullBlockEvent =
+                    org.mockito.Mockito.mock(net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent.class);
+            org.mockito.Mockito.when(nullBlockEvent.player()).thenReturn(player);
+            org.mockito.Mockito.when(nullBlockEvent.bukkitBlock()).thenReturn(null);
+            org.mockito.Mockito.when(nullBlockEvent.action()).thenReturn(
+                    net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent.Action.RIGHT_CLICK);
+
+            listener.onCustomBlockInteractInspect(nullBlockEvent);
+            org.mockito.Mockito.verify(nullBlockEvent).setCancelled(true);
+            org.mockito.Mockito.verifyNoInteractions(hook);
+
+            // Case 2: event.bukkitBlock().getWorld() == null
+            org.bukkit.block.Block worldlessBlock = org.mockito.Mockito.mock(org.bukkit.block.Block.class);
+            org.mockito.Mockito.when(worldlessBlock.getWorld()).thenReturn(null);
+            net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent nullWorldEvent =
+                    org.mockito.Mockito.mock(net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent.class);
+            org.mockito.Mockito.when(nullWorldEvent.player()).thenReturn(player);
+            org.mockito.Mockito.when(nullWorldEvent.bukkitBlock()).thenReturn(worldlessBlock);
+            org.mockito.Mockito.when(nullWorldEvent.action()).thenReturn(
+                    net.momirealms.craftengine.bukkit.api.event.CustomBlockInteractEvent.Action.RIGHT_CLICK);
+
+            listener.onCustomBlockInteractInspect(nullWorldEvent);
+            org.mockito.Mockito.verify(nullWorldEvent).setCancelled(true);
+            org.mockito.Mockito.verify(worldlessBlock, org.mockito.Mockito.never()).getState();
+            org.mockito.Mockito.verifyNoInteractions(hook);
+        }
+        finally {
+            ConfigHandler.inspecting.remove("ce_inspect_tester");
+            top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge.clearRecentInspect(playerUuid);
+        }
+    }
+
+    private static Statement mockInspectorRowsStatement(int rowCount, boolean signRows) {
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] { PreparedStatement.class },
+                (proxy, method, args) -> {
+                    if ("executeQuery".equals(method.getName())) {
+                        return inspectorRowsResultSet(rowCount, signRows);
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return ps;
+                    }
+                    if ("createArrayOf".equals(method.getName())) {
+                        return mockArray(new AtomicInteger());
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
+        return statementFor(conn);
+    }
+
+    private static ResultSet inspectorRowsResultSet(int rowCount, boolean signRows) {
+        return (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[] { ResultSet.class },
+                new java.lang.reflect.InvocationHandler() {
+                    private int index = 0;
+
+                    @Override
+                    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                        switch (method.getName()) {
+                            case "next":
+                                return ++index <= rowCount;
+                            case "getInt": {
+                                String col = String.valueOf(args[0]);
+                                if ("user".equals(col)) {
+                                    return 77;
+                                }
+                                if ("type".equals(col)) {
+                                    return 1;
+                                }
+                                if ("face".equals(col)) {
+                                    return 0;
+                                }
+                                return 0;
+                            }
+                            case "getLong":
+                                return 1_700_000_000L - index;
+                            case "getString":
+                                return signRows && "line_1".equals(args[0]) ? "Sign line " + index : "";
+                            default:
+                                return defaultReturn(method.getReturnType());
+                        }
+                    }
+                });
     }
 
     private static Statement mockStatementWithCountResult(AtomicInteger executedCount, long countValue) {

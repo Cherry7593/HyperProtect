@@ -51,22 +51,22 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private static final PostgresHiLoSequence SHARED_HI_LO = new PostgresHiLoSequence();
 
     public record BlockRow(
-            long rowId, long time, int userId, short worldId, int x, short y, int z,
+            long rowId, long time, int userId, short worldId, int x, int y, int z,
             int type, int data, byte[] meta, byte[] blockData, short action, short rolledBack) {
     }
 
     public record ContainerRow(
-            long rowId, long time, int userId, short worldId, int x, short y, int z,
+            long rowId, long time, int userId, short worldId, int x, int y, int z,
             int type, int data, int amount, byte[] metadata, short action, short rolledBack) {
     }
 
     public record EntityContainerRow(
-            long rowId, long time, int userId, int entitySpawnRowId, short worldId, int x, short y, int z,
+            long rowId, long time, int userId, int entitySpawnRowId, short worldId, int x, int y, int z,
             int type, int data, int amount, byte[] metadata, short action, short rolledBack) {
     }
 
     public record ItemRow(
-            long rowId, long time, int userId, short worldId, int x, short y, int z,
+            long rowId, long time, int userId, short worldId, int x, int y, int z,
             int type, byte[] data, int amount, short action, short rolledBack) {
     }
 
@@ -208,7 +208,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addBlock(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         if (blockBuffer.size() >= flushThreshold) {
             flushBlocks();
@@ -219,7 +219,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public long addBlockReturningId(int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         flushBlocks();
         return rowId;
@@ -247,7 +247,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "container"));
         containerBuffer.add(new ContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (containerBuffer.size() >= flushThreshold) {
             flushContainers();
@@ -258,7 +258,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addEntityContainer(int batchCount, int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "entity_container"));
         entityContainerBuffer.add(new EntityContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (entityContainerBuffer.size() >= flushThreshold) {
             flushEntityContainers();
@@ -269,7 +269,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addItem(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, byte[] data, int amount, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "item"));
         itemBuffer.add(new ItemRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, smallint(y), z,
+                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, smallint(action), smallint(rolledBack)));
         if (itemBuffer.size() >= flushThreshold) {
             flushItems();
@@ -278,17 +278,17 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addChat(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
-        delegate.addChat(batchCount, time, userId, worldId, x, y, z, BinaryCodecSupport.sanitizePostgresText(message));
+        delegate.addChat(batchCount, time, userId, worldId, x, PostgresSchema.adaptYCoordinate(prefix, "chat", y), z, BinaryCodecSupport.sanitizePostgresText(message));
     }
 
     @Override
     public void addCommand(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
-        delegate.addCommand(batchCount, time, userId, worldId, x, y, z, BinaryCodecSupport.sanitizePostgresText(message));
+        delegate.addCommand(batchCount, time, userId, worldId, x, PostgresSchema.adaptYCoordinate(prefix, "command", y), z, BinaryCodecSupport.sanitizePostgresText(message));
     }
 
     @Override
     public void addSession(int batchCount, int time, int userId, int worldId, int x, int y, int z, int action) throws Exception {
-        delegate.addSession(batchCount, time, userId, worldId, x, y, z, action);
+        delegate.addSession(batchCount, time, userId, worldId, x, PostgresSchema.adaptYCoordinate(prefix, "session", y), z, action);
     }
 
     @Override
@@ -297,7 +297,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         for (int i = 0; i < lines.length; i++) {
             clean[i] = BinaryCodecSupport.sanitizePostgresText(lines[i]);
         }
-        delegate.addSign(batchCount, time, userId, worldId, x, y, z, action, color, colorSecondary, data, waxed, face, clean);
+        delegate.addSign(batchCount, time, userId, worldId, x, PostgresSchema.adaptYCoordinate(prefix, "sign", y), z, action, color, colorSecondary, data, waxed, face, clean);
     }
 
     @Override
@@ -327,7 +327,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addEntityInteraction(int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int action, byte[] metadata, int rolledBack) throws Exception {
-        delegate.addEntityInteraction(time, userId, entitySpawnRowId, worldId, x, y, z, type, action, metadata, rolledBack);
+        delegate.addEntityInteraction(time, userId, entitySpawnRowId, worldId, x, PostgresSchema.adaptYCoordinate(prefix, "entity_interaction", y), z, type, action, metadata, rolledBack);
     }
 
     @Override
@@ -468,49 +468,57 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     private void writeBlocksChunk(List<BlockRow> rows) throws SQLException {
         Long[] ids = dictionary.itemIds(rows.stream().map(BlockRow::meta).toArray(byte[][]::new));
+        boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "block");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeBlocksBinaryCopy(rows, ids);
+            byte[] payload = encodeBlocksBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
-        insertBlocksUnnest(rows, ids);
+        insertBlocksUnnest(rows, ids, legacySmallIntY);
     }
 
     private void writeContainersChunk(List<ContainerRow> rows) throws SQLException {
         Long[] ids = dictionary.itemIds(rows.stream().map(ContainerRow::metadata).toArray(byte[][]::new));
+        boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "container");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeContainersBinaryCopy(rows, ids);
+            byte[] payload = encodeContainersBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
-        insertContainersUnnest(rows, ids);
+        insertContainersUnnest(rows, ids, legacySmallIntY);
     }
 
     private void writeEntityContainersChunk(List<EntityContainerRow> rows) throws SQLException {
         Long[] ids = dictionary.itemIds(rows.stream().map(EntityContainerRow::metadata).toArray(byte[][]::new));
+        boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "entity_container");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeEntityContainersBinaryCopy(rows, ids);
+            byte[] payload = encodeEntityContainersBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
-        insertEntityContainersUnnest(rows, ids);
+        insertEntityContainersUnnest(rows, ids, legacySmallIntY);
     }
 
     private void writeItemsChunk(List<ItemRow> rows) throws SQLException {
         Long[] ids = dictionary.itemIds(rows.stream().map(ItemRow::data).toArray(byte[][]::new));
+        boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "item");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeItemsBinaryCopy(rows, ids);
+            byte[] payload = encodeItemsBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
-        insertItemsUnnest(rows, ids);
+        insertItemsUnnest(rows, ids, legacySmallIntY);
     }
 
     public static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows) {
-        return encodeBlocksBinaryCopy(rows, null);
+        return encodeBlocksBinaryCopy(rows, null, false);
     }
 
-    private static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows, Long[] ids) {
+    public static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows, boolean legacySmallIntY) {
+        return encodeBlocksBinaryCopy(rows, null, legacySmallIntY);
+    }
+
+    private static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
         PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
         for (BlockRow r : rows) {
@@ -520,7 +528,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeInt(r.userId());
             enc.writeSmallInt(r.worldId());
             enc.writeInt(r.x());
-            enc.writeSmallInt(r.y());
+            writeYBinary(enc, r.y(), legacySmallIntY);
             enc.writeInt(r.z());
             enc.writeInt(r.type());
             enc.writeInt(r.data());
@@ -534,10 +542,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     public static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows) {
-        return encodeContainersBinaryCopy(rows, null);
+        return encodeContainersBinaryCopy(rows, null, false);
     }
 
-    private static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows, Long[] ids) {
+    public static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows, boolean legacySmallIntY) {
+        return encodeContainersBinaryCopy(rows, null, legacySmallIntY);
+    }
+
+    private static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
         PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
         for (ContainerRow r : rows) {
@@ -547,7 +559,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeInt(r.userId());
             enc.writeSmallInt(r.worldId());
             enc.writeInt(r.x());
-            enc.writeSmallInt(r.y());
+            writeYBinary(enc, r.y(), legacySmallIntY);
             enc.writeInt(r.z());
             enc.writeInt(r.type());
             enc.writeInt(r.data());
@@ -561,10 +573,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     public static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows) {
-        return encodeEntityContainersBinaryCopy(rows, null);
+        return encodeEntityContainersBinaryCopy(rows, null, false);
     }
 
-    private static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, Long[] ids) {
+    public static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, boolean legacySmallIntY) {
+        return encodeEntityContainersBinaryCopy(rows, null, legacySmallIntY);
+    }
+
+    private static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
         PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 100);
         for (EntityContainerRow r : rows) {
@@ -575,7 +591,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeInt(r.entitySpawnRowId());
             enc.writeSmallInt(r.worldId());
             enc.writeInt(r.x());
-            enc.writeSmallInt(r.y());
+            writeYBinary(enc, r.y(), legacySmallIntY);
             enc.writeInt(r.z());
             enc.writeInt(r.type());
             enc.writeInt(r.data());
@@ -589,10 +605,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     public static byte[] encodeItemsBinaryCopy(List<ItemRow> rows) {
-        return encodeItemsBinaryCopy(rows, null);
+        return encodeItemsBinaryCopy(rows, null, false);
     }
 
-    private static byte[] encodeItemsBinaryCopy(List<ItemRow> rows, Long[] ids) {
+    public static byte[] encodeItemsBinaryCopy(List<ItemRow> rows, boolean legacySmallIntY) {
+        return encodeItemsBinaryCopy(rows, null, legacySmallIntY);
+    }
+
+    private static byte[] encodeItemsBinaryCopy(List<ItemRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
         PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
         for (ItemRow r : rows) {
@@ -602,7 +622,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeInt(r.userId());
             enc.writeSmallInt(r.worldId());
             enc.writeInt(r.x());
-            enc.writeSmallInt(r.y());
+            writeYBinary(enc, r.y(), legacySmallIntY);
             enc.writeInt(r.z());
             enc.writeInt(r.type());
             if (ids == null) enc.writeBytea(r.data());
@@ -614,14 +634,36 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         return enc.finish();
     }
 
-    private void insertBlocksUnnest(List<BlockRow> rows, Long[] ids) throws SQLException {
+    private static void writeYBinary(PostgresBinaryCopyEncoder enc, int y, boolean legacySmallIntY) {
+        if (legacySmallIntY) {
+            enc.writeSmallInt(PostgresSchema.clampSmallInt(y));
+        }
+        else {
+            enc.writeInt(y);
+        }
+    }
+
+    private void bindYArray(PreparedStatement ps, int index, Integer[] ys, boolean legacySmallIntY) throws SQLException {
+        if (legacySmallIntY) {
+            Short[] clamped = new Short[ys.length];
+            for (int i = 0; i < ys.length; i++) {
+                clamped[i] = PostgresSchema.clampSmallInt(ys[i]);
+            }
+            bindArray(ps, index, "int2", clamped);
+        }
+        else {
+            bindArray(ps, index, "int4", ys);
+        }
+    }
+
+    private void insertBlocksUnnest(List<BlockRow> rows, Long[] ids, boolean legacySmallIntY) throws SQLException {
         int n = rows.size();
         Long[] rowIds = new Long[n];
         Long[] times = new Long[n];
         Integer[] users = new Integer[n];
         Short[] wids = new Short[n];
         Integer[] xs = new Integer[n];
-        Short[] ys = new Short[n];
+        Integer[] ys = new Integer[n];
         Integer[] zs = new Integer[n];
         Integer[] types = new Integer[n];
         Integer[] datas = new Integer[n];
@@ -643,15 +685,16 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             actions[i] = r.action();
             rolledBacks[i] = r.rolledBack();
         }
+        String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[], ?::smallint[])";
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[], ?::smallint[])";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             bindArray(ps, 1, "bigint", rowIds);
             bindArray(ps, 2, "bigint", times);
             bindArray(ps, 3, "int4", users);
             bindArray(ps, 4, "int2", wids);
             bindArray(ps, 5, "int4", xs);
-            bindArray(ps, 6, "int2", ys);
+            bindYArray(ps, 6, ys, legacySmallIntY);
             bindArray(ps, 7, "int4", zs);
             bindArray(ps, 8, "int4", types);
             bindArray(ps, 9, "int4", datas);
@@ -663,14 +706,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         }
     }
 
-    private void insertContainersUnnest(List<ContainerRow> rows, Long[] ids) throws SQLException {
+    private void insertContainersUnnest(List<ContainerRow> rows, Long[] ids, boolean legacySmallIntY) throws SQLException {
         int n = rows.size();
         Long[] rowIds = new Long[n];
         Long[] times = new Long[n];
         Integer[] users = new Integer[n];
         Short[] wids = new Short[n];
         Integer[] xs = new Integer[n];
-        Short[] ys = new Short[n];
+        Integer[] ys = new Integer[n];
         Integer[] zs = new Integer[n];
         Integer[] types = new Integer[n];
         Integer[] datas = new Integer[n];
@@ -692,15 +735,16 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             actions[i] = r.action();
             rolledBacks[i] = r.rolledBack();
         }
+        String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             bindArray(ps, 1, "bigint", rowIds);
             bindArray(ps, 2, "bigint", times);
             bindArray(ps, 3, "int4", users);
             bindArray(ps, 4, "int2", wids);
             bindArray(ps, 5, "int4", xs);
-            bindArray(ps, 6, "int2", ys);
+            bindYArray(ps, 6, ys, legacySmallIntY);
             bindArray(ps, 7, "int4", zs);
             bindArray(ps, 8, "int4", types);
             bindArray(ps, 9, "int4", datas);
@@ -712,7 +756,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         }
     }
 
-    private void insertEntityContainersUnnest(List<EntityContainerRow> rows, Long[] ids) throws SQLException {
+    private void insertEntityContainersUnnest(List<EntityContainerRow> rows, Long[] ids, boolean legacySmallIntY) throws SQLException {
         int n = rows.size();
         Long[] rowIds = new Long[n];
         Long[] times = new Long[n];
@@ -720,7 +764,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         Integer[] spawnIds = new Integer[n];
         Short[] wids = new Short[n];
         Integer[] xs = new Integer[n];
-        Short[] ys = new Short[n];
+        Integer[] ys = new Integer[n];
         Integer[] zs = new Integer[n];
         Integer[] types = new Integer[n];
         Integer[] datas = new Integer[n];
@@ -743,8 +787,9 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             actions[i] = r.action();
             rolledBacks[i] = r.rolledBack();
         }
+        String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             bindArray(ps, 1, "bigint", rowIds);
             bindArray(ps, 2, "bigint", times);
@@ -752,7 +797,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             bindArray(ps, 4, "int4", spawnIds);
             bindArray(ps, 5, "int2", wids);
             bindArray(ps, 6, "int4", xs);
-            bindArray(ps, 7, "int2", ys);
+            bindYArray(ps, 7, ys, legacySmallIntY);
             bindArray(ps, 8, "int4", zs);
             bindArray(ps, 9, "int4", types);
             bindArray(ps, 10, "int4", datas);
@@ -764,14 +809,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         }
     }
 
-    private void insertItemsUnnest(List<ItemRow> rows, Long[] ids) throws SQLException {
+    private void insertItemsUnnest(List<ItemRow> rows, Long[] ids, boolean legacySmallIntY) throws SQLException {
         int n = rows.size();
         Long[] rowIds = new Long[n];
         Long[] times = new Long[n];
         Integer[] users = new Integer[n];
         Short[] wids = new Short[n];
         Integer[] xs = new Integer[n];
-        Short[] ys = new Short[n];
+        Integer[] ys = new Integer[n];
         Integer[] zs = new Integer[n];
         Integer[] types = new Integer[n];
         Integer[] amounts = new Integer[n];
@@ -791,15 +836,16 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             actions[i] = r.action();
             rolledBacks[i] = r.rolledBack();
         }
+        String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) "
-                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::smallint[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[], ?::smallint[])";
+                + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[], ?::smallint[])";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             bindArray(ps, 1, "bigint", rowIds);
             bindArray(ps, 2, "bigint", times);
             bindArray(ps, 3, "int4", users);
             bindArray(ps, 4, "int2", wids);
             bindArray(ps, 5, "int4", xs);
-            bindArray(ps, 6, "int2", ys);
+            bindYArray(ps, 6, ys, legacySmallIntY);
             bindArray(ps, 7, "int4", zs);
             bindArray(ps, 8, "int4", types);
             bindArray(ps, 9, "bigint", ids);

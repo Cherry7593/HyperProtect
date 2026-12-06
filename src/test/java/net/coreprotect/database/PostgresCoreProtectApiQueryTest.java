@@ -45,6 +45,82 @@ class PostgresCoreProtectApiQueryTest {
     }
 
     @Test
+    void mysqlInventoryLimitsEverySourceInFinalEventTimeOrder() {
+        var options = LookupOptions.builder().limit(0, 1).build();
+        String sql = InventoryAPI.buildInventoryLookupSql(options, null, 1, TablePrefix.of("hp_"), DatabaseType.MYSQL).sql();
+        assertEquals(3, sql.split("ORDER BY time DESC, rowid DESC LIMIT", -1).length - 1, sql);
+        assertEquals(2, sql.split("ORDER BY entity_rows.time DESC, entity_rows.rowid DESC LIMIT", -1).length - 1, sql);
+        assertTrue(sql.contains("ORDER BY time DESC, source DESC, id DESC LIMIT"), sql);
+    }
+
+    @Test
+    void mysqlContainerLookupLimitsEverySourceInFinalEventTimeOrder() {
+        var options = LookupOptions.builder().limit(0, 1).build();
+        String sql = BlockAPI.buildContainerLookupSql(options, null, 1, TablePrefix.of("hp_"), DatabaseType.MYSQL).sql();
+        assertEquals(1, sql.split("ORDER BY container_rows.time DESC, container_rows.rowid DESC LIMIT", -1).length - 1, sql);
+        assertEquals(2, sql.split("ORDER BY entity_rows.time DESC, entity_rows.rowid DESC LIMIT", -1).length - 1, sql);
+        assertFalse(sql.contains("ORDER BY container_rows.rowid DESC"), sql);
+        assertFalse(sql.contains("ORDER BY entity_rows.rowid DESC"), sql);
+        assertTrue(sql.contains("ORDER BY time DESC, source DESC, id DESC LIMIT"), sql);
+    }
+
+    @Test
+    void messageAndSignApisRespectExplicitDialectRegardlessOfStaticDatabaseType() {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        LookupOptions filtered = LookupOptions.builder()
+                .time(3600)
+                .textStartsWithAny(List.of("Shop"))
+                .textStartsWithNone(List.of("Spam"))
+                .build();
+
+        // Static PG must not leak ILIKE or PG prefix-index syntax into explicit MySQL queries
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        String mysqlChatSql = MessageAPI.buildMessageLookupSql("chat", filtered, null, 1, prefix, DatabaseType.MYSQL).sql();
+        assertTrue(mysqlChatSql.contains("message LIKE ? ESCAPE '~'"), mysqlChatSql);
+        assertTrue(mysqlChatSql.contains("message NOT LIKE ? ESCAPE '~'"), mysqlChatSql);
+        assertFalse(mysqlChatSql.contains("ILIKE"), mysqlChatSql);
+        assertFalse(mysqlChatSql.contains("LEFT(message"), mysqlChatSql);
+
+        String mysqlSignSql = SignAPI.buildSignLookupSql(filtered, null, 1, prefix, DatabaseType.MYSQL).sql();
+        assertTrue(mysqlSignSql.contains("line_1 LIKE ? ESCAPE '~'"), mysqlSignSql);
+        assertTrue(mysqlSignSql.contains("line_1 NOT LIKE ? ESCAPE '~'"), mysqlSignSql);
+        assertFalse(mysqlSignSql.contains("ILIKE"), mysqlSignSql);
+
+        // Static MySQL must not strip PG case-insensitive message filters on explicit PG queries
+        ConfigHandler.databaseType = DatabaseType.MYSQL;
+        String pgChatSql = MessageAPI.buildMessageLookupSql("chat", filtered, null, 1, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB).sql();
+        assertTrue(pgChatSql.contains("LOWER(LEFT(message, 64)) LIKE LOWER(?) ESCAPE '~'"), pgChatSql);
+        assertTrue(pgChatSql.contains("LOWER(LEFT(message, 64)) NOT LIKE LOWER(?) ESCAPE '~'"), pgChatSql);
+
+        String pgSignSql = SignAPI.buildSignLookupSql(filtered, null, 1, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB).sql();
+        assertTrue(pgSignSql.contains("line_1 ILIKE ? ESCAPE '~'"), pgSignSql);
+        assertTrue(pgSignSql.contains("line_1 NOT ILIKE ? ESCAPE '~'"), pgSignSql);
+    }
+
+    @Test
+    void usernameApiGetUuidsUsesExplicitDatabaseType() throws Exception {
+        java.lang.reflect.Method getUuids = UsernameAPI.class.getDeclaredMethod(
+                "getUuids", Connection.class, String.class, TablePrefix.class, DatabaseType.class);
+        getUuids.setAccessible(true);
+
+        java.util.List<String> pgSqls = new java.util.ArrayList<>();
+        Connection pgConn = recordingEmptyQueryConnection(pgSqls);
+        ConfigHandler.databaseType = DatabaseType.MYSQL;
+        getUuids.invoke(null, pgConn, "Alice", TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertEquals(2, pgSqls.size());
+        assertEquals("SELECT uuid FROM hp_user WHERE LOWER(\"user\") = LOWER(?)", pgSqls.get(0));
+        assertEquals("SELECT uuid FROM hp_username_log WHERE LOWER(\"user\") = LOWER(?)", pgSqls.get(1));
+
+        java.util.List<String> mysqlSqls = new java.util.ArrayList<>();
+        Connection mysqlConn = recordingEmptyQueryConnection(mysqlSqls);
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        getUuids.invoke(null, mysqlConn, "Alice", TablePrefix.of("co_"), DatabaseType.MYSQL);
+        assertEquals(2, mysqlSqls.size());
+        assertEquals("SELECT uuid FROM co_user WHERE user = ?", mysqlSqls.get(0));
+        assertEquals("SELECT uuid FROM co_username_log WHERE user = ?", mysqlSqls.get(1));
+    }
+
+    @Test
     void signApiUsesRollbackStateExistsWithEventTimeAndTimeFirstOrderOnPostgres() {
         ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
         TablePrefix prefix = TablePrefix.of("hp_");
@@ -294,6 +370,27 @@ class PostgresCoreProtectApiQueryTest {
         }
         assertEquals(QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS, timeoutSet.get());
         assertEquals(QueryGuard.DEFAULT_FETCH_SIZE, fetchSizeSet.get());
+    }
+
+    private static Connection recordingEmptyQueryConnection(List<String> preparedSqls) {
+        java.sql.ResultSet emptyRs = (java.sql.ResultSet) Proxy.newProxyInstance(
+                java.sql.ResultSet.class.getClassLoader(),
+                new Class<?>[] { java.sql.ResultSet.class },
+                (proxy, method, args) -> defaultReturn(method.getReturnType()));
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] { PreparedStatement.class },
+                (proxy, method, args) -> "executeQuery".equals(method.getName()) ? emptyRs : defaultReturn(method.getReturnType()));
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        preparedSqls.add((String) args[0]);
+                        return ps;
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
     }
 
     private static Location mockLocation(int x, int y, int z) {

@@ -744,22 +744,44 @@ class PostgresLookupOptimizationTest {
     }
 
     @Test
-    void worldOnlyLookupRestrictsEntitySpawnResolutionToCrossWorldMovers() throws Exception {
-        MockEntitySpawnDb lookupDb = mockSpawnConnection(List.of());
-        LookupRaw.BoundSql worldLookup = LookupRaw.buildLookupSql(
-                lookupDb.connection(), null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
-                List.of(), EntityActionFilter.DEFAULT, List.of(),
+    void worldOnlyLookupRestrictsEntitySpawnResolutionToCrossWorldMoversOnlyForBlockSpawns() throws Exception {
+        // Block-spawn-only world lookup (no entity_container / entity_interaction) restricts to cross-world movers
+        MockEntitySpawnDb blockSpawnDb = mockSpawnConnection(List.of());
+        LookupRaw.BoundSql blockSpawnWorldLookup = LookupRaw.buildLookupSql(
+                blockSpawnDb.connection(), null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN),
+                EntityActionFilter.DEFAULT, List.of(),
                 EntityLookupContext.legacy(Set.of(), Set.of()),
                 null, null, 0L, 0L,
                 LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 10, true, true, null, LookupRollbackState.ANY, null, 1),
                 PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
 
-        assertEquals(1, lookupDb.preparedSqls().size());
-        String preSql = lookupDb.preparedSqls().get(0);
-        assertTrue(preSql.contains("current_wid = ? AND wid <> current_wid"),
-                "World-only lookup must restrict hp_entity_spawn resolution to cross-world movers: " + preSql);
-        assertEquals(1, countOccurrences(worldLookup.sql(), "FROM hp_block "), worldLookup.sql());
-        assertFalse(worldLookup.sql().contains("hp_near_candidates"), worldLookup.sql());
+        assertEquals(1, blockSpawnDb.preparedSqls().size());
+        String blockPreSql = blockSpawnDb.preparedSqls().get(0);
+        assertTrue(blockPreSql.contains("current_wid = ? AND wid <> current_wid"),
+                "World-only block-spawn lookup must restrict hp_entity_spawn resolution to cross-world movers: " + blockPreSql);
+        assertEquals(1, countOccurrences(blockSpawnWorldLookup.sql(), "FROM hp_block "), blockSpawnWorldLookup.sql());
+        assertFalse(blockSpawnWorldLookup.sql().contains("hp_near_candidates"), blockSpawnWorldLookup.sql());
+
+        // All-action, container, and interaction world lookups must NOT filter wid <> current_wid
+        // so round-trip world-hopping entities (spawned in A -> interacted in B -> returned to A) are not dropped.
+        for (List<Integer> actionsWithEntityEvents : List.of(
+                List.<Integer>of(),
+                List.of(LookupActions.CONTAINER),
+                List.of(LookupActions.INTERACTION))) {
+            MockEntitySpawnDb entityDb = mockSpawnConnection(List.of());
+            LookupRaw.buildLookupSql(
+                    entityDb.connection(), null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                    actionsWithEntityEvents, EntityActionFilter.DEFAULT, List.of(),
+                    EntityLookupContext.legacy(Set.of(), Set.of()),
+                    null, null, 0L, 0L,
+                    LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 10, true, true, null, LookupRollbackState.ANY, null, 1),
+                    PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+
+            assertEquals(1, entityDb.preparedSqls().size());
+            assertFalse(entityDb.preparedSqls().get(0).contains("wid <> current_wid"),
+                    "World-only lookup with entity_container/entity_interaction must not exclude wid == current_wid: " + entityDb.preparedSqls().get(0));
+        }
 
         // Rollback with world-only scope (lookup == false) must NOT restrict to wid <> current_wid because Arm 1 excludes ENTITY_SPAWN
         MockEntitySpawnDb rollbackDb = mockSpawnConnection(List.of());
@@ -775,6 +797,49 @@ class PostgresLookupOptimizationTest {
         assertEquals(1, rollbackDb.preparedSqls().size());
         assertFalse(rollbackDb.preparedSqls().get(0).contains("wid <> current_wid"),
                 "World-only rollback must still include same-world entities: " + rollbackDb.preparedSqls().get(0));
+    }
+
+    @Test
+    void entityContainerLookupAvoidsStandaloneParenthesizedSelectOnMysqlAndZeroSpawnPostgres() throws Exception {
+        // MySQL/MariaDB with entityContainerId + world scope must emit plain SELECT (never standalone "(SELECT ... LIMIT ?) ORDER BY ... LIMIT ?")
+        LookupRaw.BoundSql mysqlEntityContainer = LookupRaw.buildLookupSql(
+                null, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(LookupActions.CONTAINER), EntityActionFilter.NONE, List.of(),
+                EntityLookupContext.legacy(Set.of(), Set.of()),
+                null, null, 0L, 0L,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 10, true, true, 42, LookupRollbackState.ANY, null, 1),
+                PREFIX, DatabaseType.MYSQL);
+
+        String mysqlSql = mysqlEntityContainer.sql();
+        assertTrue(mysqlSql.startsWith("SELECT "), "MySQL single entity_container must not emit standalone parenthesized SELECT: " + mysqlSql);
+        assertFalse(mysqlSql.contains("UNION ALL"), mysqlSql);
+        assertEquals(1, countOccurrences(mysqlSql, "LIMIT ?"), mysqlSql);
+        assertTrue(mysqlSql.contains("FROM hp_entity_container WHERE"), mysqlSql);
+        assertTrue(mysqlSql.contains("AND entity_spawn_rowid = ?"), mysqlSql);
+
+        // PG with entityContainerId + world scope + 0 matched entity spawns also avoids unnecessary single-arm UNION wrapper
+        MockEntitySpawnDb emptyPgDb = mockSpawnConnection(List.of());
+        LookupRaw.BoundSql pgZeroSpawn = LookupRaw.buildLookupSql(
+                emptyPgDb.connection(), null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(LookupActions.CONTAINER), EntityActionFilter.NONE, List.of(),
+                EntityLookupContext.legacy(Set.of(), Set.of()),
+                null, RADIUS_5, 0L, 0L,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 10, true, true, 42, LookupRollbackState.ANY, null, 1),
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertFalse(pgZeroSpawn.sql().contains("UNION ALL"), pgZeroSpawn.sql());
+        assertEquals(1, countOccurrences(pgZeroSpawn.sql(), "LIMIT ?"), pgZeroSpawn.sql());
+
+        // PG with entityContainerId + spatial scope + matched entity spawns DOES split into 2 UNION ALL arms
+        MockEntitySpawnDb matchedPgDb = mockSpawnConnection(List.of(new SpawnRow(42, 50001L, 1700001000L)));
+        LookupRaw.BoundSql pgMatched = LookupRaw.buildLookupSql(
+                matchedPgDb.connection(), null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(LookupActions.CONTAINER), EntityActionFilter.NONE, List.of(),
+                EntityLookupContext.legacy(Set.of(), Set.of()),
+                null, RADIUS_5, 0L, 0L,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 10, true, true, 42, LookupRollbackState.ANY, null, 1),
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgMatched.sql().contains("UNION ALL"), pgMatched.sql());
+        assertEquals(2, countOccurrences(pgMatched.sql(), "FROM hp_entity_container "), pgMatched.sql());
     }
 
     @Test
@@ -1098,5 +1163,122 @@ class PostgresLookupOptimizationTest {
         assertEquals(1, countCalls.get());
         assertEquals(250L, mysqlPage1.rows());
         assertFalse(mysqlPage1.lowerBound());
+    }
+
+    @Test
+    void outOfRangeEmptyDetailPageDoesNotFabricateOffsetTotalAndResolvesAccurately() throws Exception {
+        DatabaseType prevType = ConfigHandler.databaseType;
+        String prevPrefix = ConfigHandler.prefix;
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        try {
+            // Lookup.detailPage with offset=12 and 0 returned rows must report totalRows=0 (not phantom 12)
+            Connection emptyConn = mock(Connection.class);
+            Statement emptyStmt = mock(Statement.class);
+            when(emptyStmt.getConnection()).thenReturn(emptyConn);
+            when(emptyStmt.getQueryTimeout()).thenReturn(20);
+            when(emptyConn.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> mock(Array.class));
+            when(emptyConn.prepareStatement(anyString())).thenAnswer(inv -> {
+                PreparedStatement ps = mock(PreparedStatement.class);
+                ResultSet rs = mock(ResultSet.class);
+                when(rs.next()).thenReturn(false);
+                when(ps.executeQuery()).thenReturn(rs);
+                return ps;
+            });
+
+            LookupPage emptyOutOfRangePage = Lookup.detailPage(
+                    emptyStmt, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                    List.of(LookupActions.BLOCK_PLACE), EntityActionFilter.NONE, List.of(),
+                    EntityLookupContext.legacy(Set.of(), Set.of()),
+                    null, null, new Long[5], 0L, 0L, 12, 4, false,
+                    null, LookupRollbackState.ANY, null, 0, 4);
+
+            assertTrue(emptyOutOfRangePage.getRows().isEmpty());
+            assertEquals(0L, emptyOutOfRangePage.getTotalRows(), "Empty out-of-range detailPage must not fabricate totalRows = offset");
+            assertEquals(null, emptyOutOfRangePage.getNextCursor());
+        }
+        finally {
+            ConfigHandler.databaseType = prevType;
+            ConfigHandler.prefix = prevPrefix;
+        }
+
+        // resolveDetailTotal with emptyOutOfRange == true:
+        // 1. Preserves cachedTotal / cachedLowerBound on PG without recounting when cachedTotal > 0
+        AtomicInteger recountCalls = new AtomicInteger(0);
+        StandardLookupThread.DetailTotalResolution pgPreserved = StandardLookupThread.resolveDetailTotal(
+                true, false, true, 0L, 5L, true, () -> {
+                    recountCalls.incrementAndGet();
+                    return 99L;
+                });
+        assertEquals(0, recountCalls.get());
+        assertEquals(5L, pgPreserved.rows());
+        assertTrue(pgPreserved.lowerBound());
+
+        // 2. Preserves cachedTotal / lowerBound on MySQL without recounting when cachedTotal > 0
+        StandardLookupThread.DetailTotalResolution mysqlPreservedCap = StandardLookupThread.resolveDetailTotal(
+                false, false, true, 0L, (long) LookupRaw.COUNT_CAP + 1L, false, () -> {
+                    recountCalls.incrementAndGet();
+                    return 99L;
+                });
+        assertEquals(0, recountCalls.get());
+        assertEquals(LookupRaw.COUNT_CAP, mysqlPreservedCap.rows());
+        assertTrue(mysqlPreservedCap.lowerBound());
+
+        // 3. Direct jump to page > 1 on 0-row query (cachedTotal == 0) recounts and returns 0 (prints NO_RESULTS)
+        StandardLookupThread.DetailTotalResolution zeroRows = StandardLookupThread.resolveDetailTotal(
+                true, false, true, 0L, 0L, false, () -> {
+                    recountCalls.incrementAndGet();
+                    return 0L;
+                });
+        assertEquals(1, recountCalls.get());
+        assertEquals(0L, zeroRows.rows());
+        assertFalse(zeroRows.lowerBound());
+
+        // 4. Direct jump to page > 1 on 10-row query (cachedTotal == 0) recounts and returns exact 10 (prints NO_RESULTS_PAGE)
+        StandardLookupThread.DetailTotalResolution tenRows = StandardLookupThread.resolveDetailTotal(
+                true, false, true, 0L, 0L, false, () -> {
+                    recountCalls.incrementAndGet();
+                    return 10L;
+                });
+        assertEquals(2, recountCalls.get());
+        assertEquals(10L, tenRows.rows());
+        assertFalse(tenRows.lowerBound());
+    }
+
+    @Test
+    void outOfRangeSummaryRequiresPositiveRecordRowsAndPreservesPreviousCount() {
+        // Cached summary with recordRows == 0 must NOT skip recount on valid pages
+        assertFalse(StandardLookupThread.canSkipSummaryCountCheck(8L, 15L, 0L));
+        assertTrue(StandardLookupThread.canSkipSummaryCountCheck(8L, 15L, 420L));
+        assertFalse(StandardLookupThread.canSkipSummaryCountCheck(16L, 15L, 420L));
+
+        // Recovering summaryRows > 0 on an out-of-range page preserves previousSession recordRows
+        assertEquals(420L, StandardLookupThread.resolveSummaryRecordRows(15L, 0L, 420L));
+        assertEquals(0L, StandardLookupThread.resolveSummaryRecordRows(0L, 0L, 420L));
+        assertEquals(300L, StandardLookupThread.resolveSummaryRecordRows(15L, 300L, 420L));
+    }
+
+    @Test
+    void publicSixArgAppendMessageFiltersUsesExplicitDatabaseType() {
+        DatabaseType prevType = ConfigHandler.databaseType;
+        try {
+            ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+            List<String> mysqlBindings = new ArrayList<>();
+            String mysqlClause = LookupRaw.appendMessageFilters("", List.of("Hello"), List.of("Bye"), "chat", mysqlBindings, DatabaseType.MYSQL);
+            assertTrue(mysqlClause.contains("message LIKE ? ESCAPE '~'"), mysqlClause);
+            assertTrue(mysqlClause.contains("message NOT LIKE ? ESCAPE '~'"), mysqlClause);
+            assertFalse(mysqlClause.contains("LOWER(LEFT(message"), mysqlClause);
+            assertEquals(List.of("Hello%", "Bye%"), mysqlBindings);
+
+            ConfigHandler.databaseType = DatabaseType.MYSQL;
+            List<String> pgBindings = new ArrayList<>();
+            String pgClause = LookupRaw.appendMessageFilters("", List.of("Hello"), List.of("Bye"), "chat", pgBindings, DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertTrue(pgClause.contains("LOWER(LEFT(message, 64)) LIKE LOWER(?) ESCAPE '~'"), pgClause);
+            assertTrue(pgClause.contains("LOWER(LEFT(message, 64)) NOT LIKE LOWER(?) ESCAPE '~'"), pgClause);
+            assertEquals(List.of("Hello%", "Bye%"), pgBindings);
+        }
+        finally {
+            ConfigHandler.databaseType = prevType;
+        }
     }
 }

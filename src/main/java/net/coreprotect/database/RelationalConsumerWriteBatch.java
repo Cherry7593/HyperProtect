@@ -21,6 +21,7 @@ import net.coreprotect.config.ConfigHandler.ActiveMappingTransaction;
 import net.coreprotect.config.ConfigHandler.StagedMappingEntry;
 import net.coreprotect.consumer.Consumer;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.database.statement.UserStatement.Identity;
@@ -562,7 +563,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
-        statement.setInt(5, y);
+        statement.setInt(5, adaptY("container", y));
         statement.setInt(6, z);
         statement.setInt(7, type);
         statement.setInt(8, data);
@@ -581,7 +582,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(3, entitySpawnRowId);
         statement.setInt(4, worldId);
         statement.setInt(5, x);
-        statement.setInt(6, y);
+        statement.setInt(6, adaptY("entity_container", y));
         statement.setInt(7, z);
         statement.setInt(8, type);
         statement.setInt(9, data);
@@ -599,7 +600,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
-        statement.setInt(5, y);
+        statement.setInt(5, adaptY("item", y));
         statement.setInt(6, z);
         statement.setInt(7, type);
         setNullableBytes(statement, 8, data);
@@ -612,14 +613,14 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addChat(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
         PreparedStatement statement = batchStatement(Database.CHAT, CHAT_BATCH);
-        setMessage(statement, time, userId, worldId, x, y, z, message);
+        setMessage(statement, time, userId, worldId, x, adaptY("chat", y), z, message);
         addBatch(CHAT_BATCH);
     }
 
     @Override
     public void addCommand(int batchCount, long time, int userId, int worldId, int x, int y, int z, String message) throws Exception {
         PreparedStatement statement = batchStatement(Database.COMMAND, COMMAND_BATCH);
-        setMessage(statement, time, userId, worldId, x, y, z, message);
+        setMessage(statement, time, userId, worldId, x, adaptY("command", y), z, message);
         addBatch(COMMAND_BATCH);
     }
 
@@ -630,7 +631,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
-        statement.setInt(5, y);
+        statement.setInt(5, adaptY("session", y));
         statement.setInt(6, z);
         statement.setInt(7, action);
         addBatch(SESSION_BATCH);
@@ -646,7 +647,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
-        statement.setInt(5, y);
+        statement.setInt(5, adaptY("sign", y));
         statement.setInt(6, z);
         statement.setInt(7, action);
         statement.setInt(8, color);
@@ -765,7 +766,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         entityInteractionStatement.setInt(3, entitySpawnRowId);
         entityInteractionStatement.setInt(4, worldId);
         entityInteractionStatement.setInt(5, x);
-        entityInteractionStatement.setInt(6, y);
+        entityInteractionStatement.setInt(6, adaptY("entity_interaction", y));
         entityInteractionStatement.setInt(7, z);
         entityInteractionStatement.setInt(8, type);
         entityInteractionStatement.setInt(9, action);
@@ -1003,7 +1004,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
-        statement.setInt(5, y);
+        statement.setInt(5, adaptY("block", y));
         statement.setInt(6, z);
         statement.setInt(7, type);
         statement.setInt(8, data);
@@ -1011,6 +1012,10 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         setNullableBytes(statement, 10, blockData);
         statement.setInt(11, action);
         statement.setInt(12, rolledBack);
+    }
+
+    private int adaptY(String table, int y) {
+        return databaseType.isPostgreSQL() ? PostgresSchema.adaptYCoordinate(tables.raw(), table, y) : y;
     }
 
     private void setMessage(PreparedStatement statement, long time, int userId, int worldId, int x, int y, int z, String message) throws SQLException {

@@ -622,7 +622,6 @@ public class PurgeCommand {
                 if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL() && consumerPaused) {
                     removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
                             connection, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
-                    Database.deduplicationStore().clearCaches();
                     pgDedupGcRan = true;
                 }
                 deletesCompleted = true;
@@ -866,10 +865,11 @@ public class PurgeCommand {
             executeBatchedPurgeUpdate(connection, killNullQuery, batchSize);
 
             String blockTimeRange = "es.time < " + cutoff + (startTime > 0L ? " AND es.time >= " + startTime : "");
+            // Tracking can predate the spawn log. linkEntitySpawnBlock stores a rowid, not its event time.
             String blockNullQuery = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid = NULL "
                     + "WHERE rowid IN (SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
                     + "WHERE " + blockTimeRange + " AND es.block_rowid IS NOT NULL "
-                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e WHERE e.time = es.time AND e.rowid = es.block_rowid) "
+                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e WHERE e.rowid = es.block_rowid) "
                     + "LIMIT " + batchSize + ")";
             executeBatchedPurgeUpdate(connection, blockNullQuery, batchSize);
 

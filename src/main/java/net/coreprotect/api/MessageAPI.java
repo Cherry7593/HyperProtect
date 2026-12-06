@@ -74,7 +74,7 @@ public class MessageAPI {
         List<String> messageBindings = new ArrayList<>();
         String messageClause = LookupRaw.appendMessageFilters("",
                 selected.getTextStartsWithAny(),
-                selected.getTextStartsWithNone(), table, messageBindings);
+                selected.getTextStartsWithNone(), table, messageBindings, resolvedType);
         sb.append(messageClause);
         for (String binding : messageBindings) {
             sb.addString(binding);

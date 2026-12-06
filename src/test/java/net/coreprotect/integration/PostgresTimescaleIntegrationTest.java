@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
@@ -76,6 +77,75 @@ class PostgresTimescaleIntegrationTest {
         String url = jdbcUrl();
         assumeTrue(!url.isEmpty(), "Skipping PG/TimescaleDB integration test: HYPERPROTECT_PG_INTEGRATION_URL not set");
         return DriverManager.getConnection(url, jdbcUser(), jdbcPassword());
+    }
+
+    @Test
+    void legacySchemaUpgradePreservesOverridesAndMismatchedSpawnTimes() throws Exception {
+        try (Connection conn = openConnection(); Statement st = conn.createStatement()) {
+            String schema = "hp_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+            DatabaseType previousType = ConfigHandler.databaseType;
+            st.execute("CREATE SCHEMA " + schema);
+            try {
+                st.execute("SET search_path TO " + schema);
+                var opts = PostgresSchema.SchemaOptions.defaults(true);
+                // Seed the pre-upgrade layout without initializing the new migration ledger or indexes.
+                for (String ddl : PostgresSchema.buildCoreDdlStatements("hp_", DatabaseType.POSTGRESQL,
+                        PostgresSchema.SchemaOptions.defaults(false))) {
+                    if (!ddl.contains("hp_schema_migrations")) {
+                        st.execute(ddl);
+                    }
+                }
+                st.execute("CREATE TABLE hp_block_default PARTITION OF hp_block DEFAULT");
+                st.execute("ALTER TABLE hp_block ALTER COLUMN y TYPE SMALLINT");
+                st.execute("CREATE VIEW hp_block_read AS SELECT e.rowid,e.time,e.\"user\",e.wid,e.x,e.y,e.z FROM hp_block e");
+                st.execute("CREATE INDEX hp_block_spatial_idx ON hp_block (wid,x,z,y,time DESC)");
+                st.execute("INSERT INTO hp_block(rowid,time,\"user\",wid,x,y,z,type,action,rolled_back) VALUES "
+                        + "(10,100,1,1,0,64,0,1,13,1),(20,150,1,1,0,64,0,1,1,1)");
+                st.execute("INSERT INTO hp_rollback_state VALUES (0,20,150,3)");
+                st.execute("INSERT INTO hp_entity_spawn(time,block_rowid,uuid,wid,current_wid,origin_x,origin_y,origin_z,"
+                        + "x,y,z,yaw,pitch) VALUES (90,10,gen_random_uuid(),1,1,0,64,0,0,64,0,0,0)");
+
+                PostgresSchema.initialize(conn, "hp_", DatabaseType.POSTGRESQL, opts);
+                assertFalse(PostgresSchema.usesLegacySmallIntY("hp_", "block"));
+                st.execute("INSERT INTO hp_block(rowid,time,\"user\",wid,x,y,z,type,action,rolled_back) VALUES (30,175,1,1,0,188946,0,1,1,0)");
+                try (ResultSet rs = st.executeQuery("SELECT y FROM hp_block_read WHERE rowid=30")) {
+                    assertTrue(rs.next());
+                    assertEquals(188_946, rs.getInt(1), "Upgraded y column must store values beyond SMALLINT range losslessly");
+                }
+                st.execute("DELETE FROM hp_block WHERE rowid=30");
+                try (ResultSet rs = st.executeQuery("SELECT rolled_back FROM hp_block_read ORDER BY rowid")) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                    assertTrue(rs.next());
+                    assertEquals(3, rs.getInt(1));
+                }
+                try (ResultSet rs = st.executeQuery("SELECT indnkeyatts,pg_get_indexdef(indexrelid,6,false),pg_index_column_has_property(indexrelid,6,'desc') FROM pg_index "
+                        + "WHERE indexrelid='hp_block_spatial_idx'::regclass")) {
+                    assertTrue(rs.next());
+                    assertEquals(6, rs.getInt(1));
+                    assertEquals("rowid", rs.getString(2));
+                    assertTrue(rs.getBoolean(3));
+                }
+                ConfigHandler.databaseType = DatabaseType.POSTGRESQL;
+                var filter = new PurgeFilter(0, 200, 0, null, List.of(), List.of(), List.of(), false);
+                PurgeCommand.deleteOrphanedEntityRows(conn, "hp_", filter);
+                try (ResultSet rs = st.executeQuery("SELECT block_rowid FROM hp_entity_spawn")) {
+                    assertTrue(rs.next());
+                    assertEquals(10L, rs.getLong(1));
+                }
+                PostgresRollbackState.apply(conn, "hp_", PostgresRollbackState.TABLE_BLOCK, 0,
+                        List.of(new PostgresRollbackState.EventRef(10, 100)));
+                PostgresSchema.initialize(conn, "hp_", DatabaseType.POSTGRESQL, opts);
+                try (ResultSet rs = st.executeQuery("SELECT rolled_back FROM hp_block_read WHERE rowid=10")) {
+                    assertTrue(rs.next());
+                    assertEquals(0, rs.getInt(1), "restart must not undo a restore");
+                }
+            }
+            finally {
+                ConfigHandler.databaseType = previousType;
+                st.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
     }
 
     @Test
@@ -549,13 +619,12 @@ class PostgresTimescaleIntegrationTest {
         try (Connection conn = openConnection(); Statement stmt = conn.createStatement()) {
             ConfigHandler.databaseType = DatabaseType.POSTGRESQL;
             ConfigHandler.prefix = prefix;
-            stmt.execute("CREATE TEMP TABLE " + prefix + "container(rowid bigint, time bigint, \"user\" int, wid int,x int,y int,z int,type int,data int,metadata bytea,amount int,action int)");
+            stmt.execute("CREATE TEMP TABLE " + prefix + "container(rowid bigint, time bigint, \"user\" int, wid int,x int,y int,z int,type int,data int,metadata bytea,amount int,action int,meta_id bigint)");
             stmt.execute("CREATE TEMP TABLE " + prefix + "entity_container (LIKE " + prefix + "container, entity_spawn_rowid int)");
             stmt.execute("CREATE TEMP TABLE " + prefix + "rollback_state(table_id smallint,event_rowid bigint,rolled_back smallint)");
             stmt.execute("CREATE TEMP TABLE " + prefix + "user(rowid int, \"user\" text,uuid text)");
-            stmt.execute("CREATE TEMP VIEW " + prefix + "container_read AS SELECT * FROM " + prefix + "container");
-            stmt.execute("CREATE TEMP VIEW " + prefix + "entity_container_read AS SELECT * FROM " + prefix + "entity_container");
-            stmt.execute("INSERT INTO " + prefix + "container SELECT g,77,1,1,g,64,0,1,0,NULL,1,0 FROM generate_series(1,5) g");
+            stmt.execute("CREATE TEMP TABLE " + prefix + "item_meta_map(id bigint PRIMARY KEY, data bytea)");
+            stmt.execute("INSERT INTO " + prefix + "container SELECT g,77,1,1,g,64,0,1,0,NULL,1,0,NULL FROM generate_series(1,5) g");
             stmt.execute("INSERT INTO " + prefix + "entity_container SELECT *,42 FROM " + prefix + "container");
             LookupCursor cursor = null;
             List<Integer> visited = new ArrayList<>();
