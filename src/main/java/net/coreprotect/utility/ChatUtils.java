@@ -1,5 +1,6 @@
 package net.coreprotect.utility;
 
+import net.coreprotect.database.LookupRaw;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import org.bukkit.command.ConsoleCommandSender;
@@ -60,90 +61,89 @@ public class ChatUtils {
         StringBuilder message = new StringBuilder();
         String escapedCommand = Chat.escapeComponent(command);
 
-        // back arrow
+        // back arrow (keep target within direct-jump cap so clicking never errors)
         String backArrow = "";
         if (page > 1) {
+            int backTarget = Math.min(page - 1, LookupRaw.MAX_OFFSET_PAGE);
             backArrow = "◀ ";
-            backArrow = Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + (page - 1) + "|" + backArrow + Chat.COMPONENT_TAG_CLOSE;
+            backArrow = Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + backTarget + "|" + backArrow + Chat.COMPONENT_TAG_CLOSE;
         }
 
-        // next arrow
+        // next arrow (sequentialNext cursor allows stepping past MAX_OFFSET_PAGE)
         String nextArrow = " ";
         if (page < totalPages) {
             nextArrow = " ▶ ";
             nextArrow = Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + (page + 1) + "|" + nextArrow + Chat.COMPONENT_TAG_CLOSE;
         }
 
+        int maxJumpPage = Math.min(totalPages, LookupRaw.MAX_OFFSET_PAGE);
         StringBuilder pagination = new StringBuilder();
         if (totalPages > 1) {
             pagination.append(Color.GREY + "(");
-            if (page > 3) {
-                pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + 1 + "|" + "1 " + Chat.COMPONENT_TAG_CLOSE);
-                if (page > 4 && totalPages > 7) {
-                    pagination.append(Color.GREY + "... ");
-                }
-                else {
+            if (page > LookupRaw.MAX_OFFSET_PAGE) {
+                pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l 1|1 " + Chat.COMPONENT_TAG_CLOSE);
+                pagination.append(Color.GREY + "... ");
+                pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + LookupRaw.MAX_OFFSET_PAGE + "|" + LookupRaw.MAX_OFFSET_PAGE + " " + Chat.COMPONENT_TAG_CLOSE);
+                pagination.append(Color.GREY + (page > LookupRaw.MAX_OFFSET_PAGE + 1 ? "... " : "| "));
+                pagination.append(Color.WHITE + Color.UNDERLINE + page + Color.RESET + (page < totalPages ? " " : ""));
+                if (page < totalPages) {
                     pagination.append(Color.GREY + "| ");
+                    pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + (page + 1) + "|" + (page + 1) + Chat.COMPONENT_TAG_CLOSE);
                 }
             }
+            else {
+                if (page > 3) {
+                    pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + 1 + "|" + "1 " + Chat.COMPONENT_TAG_CLOSE);
+                    if (page > 4 && maxJumpPage > 7) {
+                        pagination.append(Color.GREY + "... ");
+                    }
+                    else {
+                        pagination.append(Color.GREY + "| ");
+                    }
+                }
 
-            int displayStart = (page - 2) < 1 ? 1 : (page - 2);
-            int displayEnd = (int) Math.min(totalPages, page + 2L);
-            if (page > 999 || (page > 101 && totalPages > 99999)) { // limit to max 5 page numbers
-                displayStart = (displayStart + 1) < displayEnd ? (displayStart + 1) : displayStart;
-                displayEnd = (displayEnd - 1) > displayStart ? (displayEnd - 1) : displayEnd;
-                if (displayStart > (totalPages - 3)) {
-                    displayStart = (totalPages - 3) < 1 ? 1 : (totalPages - 3);
-                }
-            }
-            else { // display at least 7 page numbers
-                if (displayStart > (totalPages - 5)) {
-                    displayStart = (totalPages - 5) < 1 ? 1 : (totalPages - 5);
+                int displayStart = (page - 2) < 1 ? 1 : (page - 2);
+                int displayEnd = Math.min(maxJumpPage, page + 2);
+                if (displayStart > (maxJumpPage - 5)) {
+                    displayStart = (maxJumpPage - 5) < 1 ? 1 : (maxJumpPage - 5);
                 }
                 if (displayEnd < 6) {
-                    displayEnd = 6 > totalPages ? totalPages : 6;
+                    displayEnd = Math.min(6, maxJumpPage);
                 }
-            }
+                if (page > 3 && displayStart == 1) {
+                    displayStart = 2;
+                }
 
-            if (page > 99999) { // limit to max 3 page numbers
-                displayStart = (displayStart + 1) < displayEnd ? (displayStart + 1) : displayStart;
-                displayEnd = (displayEnd - 1) >= displayStart ? (displayEnd - 1) : displayEnd;
-                if (page == (totalPages - 1)) {
-                    displayEnd = totalPages - 1;
+                for (int displayPage = displayStart; displayPage <= displayEnd; displayPage++) {
+                    boolean hasTrailing = displayPage < maxJumpPage || (displayPage == maxJumpPage && page == maxJumpPage && page < totalPages);
+                    if (page != displayPage) {
+                        pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + displayPage + "|" + displayPage + (hasTrailing ? " " : "") + Chat.COMPONENT_TAG_CLOSE);
+                    }
+                    else {
+                        pagination.append(Color.WHITE + Color.UNDERLINE + displayPage + Color.RESET + (hasTrailing ? " " : ""));
+                    }
+                    if (displayPage < displayEnd) {
+                        pagination.append(Color.GREY + "| ");
+                    }
                 }
-                if (displayStart < displayEnd) {
-                    displayStart = displayEnd;
-                }
-            }
 
-            if (page > 3 && displayStart == 1) {
-                displayStart = 2;
-            }
-
-            for (long displayPage = displayStart; displayPage <= displayEnd; displayPage++) {
-                if (page != displayPage) {
-                    pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + displayPage + "|" + displayPage + (displayPage < totalPages ? " " : "") + Chat.COMPONENT_TAG_CLOSE);
+                if (displayEnd < maxJumpPage) {
+                    if (displayEnd < (maxJumpPage - 1)) {
+                        pagination.append(Color.GREY + "... ");
+                    }
+                    else {
+                        pagination.append(Color.GREY + "| ");
+                    }
+                    if (page != maxJumpPage) {
+                        pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + maxJumpPage + "|" + maxJumpPage + Chat.COMPONENT_TAG_CLOSE);
+                    }
+                    else {
+                        pagination.append(Color.WHITE + Color.UNDERLINE + maxJumpPage);
+                    }
                 }
-                else {
-                    pagination.append(Color.WHITE + Color.UNDERLINE + displayPage + Color.RESET + (displayPage < totalPages ? " " : ""));
-                }
-                if (displayPage < displayEnd) {
+                else if (page == maxJumpPage && page < totalPages) {
                     pagination.append(Color.GREY + "| ");
-                }
-            }
-
-            if (displayEnd < totalPages) {
-                if (displayEnd < (totalPages - 1)) {
-                    pagination.append(Color.GREY + "... ");
-                }
-                else {
-                    pagination.append(Color.GREY + "| ");
-                }
-                if (page != totalPages) {
-                    pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + totalPages + "|" + totalPages + Chat.COMPONENT_TAG_CLOSE);
-                }
-                else {
-                    pagination.append(Color.WHITE + Color.UNDERLINE + totalPages);
+                    pagination.append(Color.WHITE + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_COMMAND + "|/" + escapedCommand + " l " + (page + 1) + "|" + (page + 1) + Chat.COMPONENT_TAG_CLOSE);
                 }
             }
 
