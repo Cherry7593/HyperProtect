@@ -19,6 +19,11 @@ import java.util.regex.Pattern;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.Phrase;
@@ -31,8 +36,10 @@ import net.coreprotect.utility.VersionUtils;
 
 public final class UpdateCheckService {
 
-    public static final String DEFAULT_UPDATE_URL = "https://update.coreprotect.net/version/";
-    public static final String DEFAULT_EDGE_URL = "https://update.coreprotect.net/version-edge/";
+    public static final String MODRINTH_PROJECT_ID = "6QK7S0oH";
+    public static final String MODRINTH_PROJECT_URL = "https://modrinth.com/plugin/hyperprotect";
+    public static final String DEFAULT_UPDATE_URL = "https://api.modrinth.com/v2/project/" + MODRINTH_PROJECT_ID + "/version";
+    public static final String DEFAULT_EDGE_URL = "";
     static final long REFRESH_INTERVAL_MILLIS = TimeUnit.HOURS.toMillis(1L);
     private static final long ALERT_DELAY_MILLIS = TimeUnit.SECONDS.toMillis(5L);
     private static final Pattern VERSION_BASE_PATTERN = Pattern.compile("^\\d+(?:\\.\\d+)+$");
@@ -300,6 +307,64 @@ public final class UpdateCheckService {
         if (trimmed.isEmpty()) {
             return null;
         }
+        if (trimmed.startsWith("[")) {
+            return parseModrinthReleaseVersion(trimmed);
+        }
+        return normalizePlainVersion(trimmed);
+    }
+
+    private static String parseModrinthReleaseVersion(String jsonArrayBody) {
+        try {
+            JsonElement root = JsonParser.parseString(jsonArrayBody);
+            if (!root.isJsonArray()) {
+                return null;
+            }
+            JsonArray versions = root.getAsJsonArray();
+            String bestRelease = null;
+            for (JsonElement element : versions) {
+                if (!element.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = element.getAsJsonObject();
+                JsonElement statusEl = obj.get("status");
+                if (statusEl != null && !statusEl.isJsonNull()) {
+                    String status = statusEl.getAsString();
+                    if (!"listed".equalsIgnoreCase(status)) {
+                        continue;
+                    }
+                }
+                JsonElement typeEl = obj.get("version_type");
+                String versionType = (typeEl != null && !typeEl.isJsonNull()) ? typeEl.getAsString() : "release";
+                if (!"release".equalsIgnoreCase(versionType)) {
+                    continue;
+                }
+                JsonElement numberEl = obj.get("version_number");
+                if (numberEl == null || numberEl.isJsonNull()) {
+                    continue;
+                }
+                String normalized = normalizePlainVersion(numberEl.getAsString());
+                if (normalized == null) {
+                    continue;
+                }
+                if (bestRelease == null || VersionUtils.newVersion(bestRelease, normalized)) {
+                    bestRelease = normalized;
+                }
+            }
+            return bestRelease;
+        }
+        catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String normalizePlainVersion(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
         if (trimmed.startsWith("v") || trimmed.startsWith("V")) {
             trimmed = trimmed.substring(1).trim();
         }
@@ -383,14 +448,16 @@ public final class UpdateCheckService {
         if (version.isEmpty() || isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
-        String userAgent = "CoreProtect/v" + version + " (by Intelli)";
+        String userAgent = "MineSunshineone/HyperProtect/" + version + " (" + MODRINTH_PROJECT_URL + ")";
 
         FetchOutcome releaseOutcome = fetchChannelUpdate(updateUrl, userAgent, version, abortCheck);
         if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
 
-        FetchOutcome edgeOutcome = fetchChannelUpdate(updateEdgeUrl, userAgent, version, abortCheck);
+        FetchOutcome edgeOutcome = (updateEdgeUrl != null && !updateEdgeUrl.isBlank())
+                ? fetchChannelUpdate(updateEdgeUrl, userAgent, version, abortCheck)
+                : FetchOutcome.upToDate();
         if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
@@ -400,6 +467,7 @@ public final class UpdateCheckService {
             if (startup) {
                 Chat.console("--------------------");
                 Chat.console(Phrase.build(Phrase.VERSION_NOTICE, releaseOutcome.version));
+                Chat.console("Modrinth: " + MODRINTH_PROJECT_URL);
                 Chat.console("--------------------");
             }
         }
@@ -522,12 +590,9 @@ public final class UpdateCheckService {
             Chat.sendMessage(user, Color.WHITE + "----- " + Color.DARK_AQUA
                     + Phrase.build(Phrase.UPDATE_HEADER, ConfigHandler.EDITION_NAME)
                     + Color.WHITE + " -----");
-            if (knownLatest != null) {
-                Chat.sendMessage(user, Color.DARK_AQUA + Phrase.build(Phrase.UPDATE_NOTICE, Color.WHITE, ConfigHandler.EDITION_NAME + " v" + knownLatest));
-            }
-            else {
-                Chat.sendMessage(user, Color.DARK_AQUA + Phrase.build(Phrase.UPDATE_NOTICE, Color.WHITE, ConfigHandler.EDITION_NAME + " v" + knownEdge));
-            }
+            String targetVersion = knownLatest != null ? knownLatest : knownEdge;
+            Chat.sendMessage(user, Color.DARK_AQUA + Phrase.build(Phrase.UPDATE_NOTICE, Color.WHITE, ConfigHandler.EDITION_NAME + " v" + targetVersion));
+            Chat.sendMessage(user, Color.DARK_AQUA + "Modrinth: " + Color.WHITE + MODRINTH_PROJECT_URL);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
