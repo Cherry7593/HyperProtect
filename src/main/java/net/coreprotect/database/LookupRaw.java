@@ -56,6 +56,9 @@ public class LookupRaw extends Queue {
     public static final int COUNT_CAP = 10_000;
     public static final int MAX_PAGE_SIZE = 50;
 
+    /** Maximum matched spatial {@code entity_spawn} rows pre-resolved in Java on PostgreSQL/TimescaleDB. */
+    public static final int ENTITY_SPAWN_PRERESOLVE_LIMIT = 500;
+
     /** Table IDs for PostgreSQL/TimescaleDB Plan B {@code co_rollback_state}. */
     public static final short ROLLBACK_TABLE_BLOCK = 0;
     public static final short ROLLBACK_TABLE_CONTAINER = 1;
@@ -220,6 +223,16 @@ public class LookupRaw extends Queue {
             return this;
         }
 
+        public SqlBuilder addUuid(UUID value) {
+            params.add(value);
+            return this;
+        }
+
+        public SqlBuilder addUuidArray(UUID[] values) {
+            params.add(new ArrayParam("uuid", values.clone()));
+            return this;
+        }
+
         public SqlBuilder addIntArray(int[] values) {
             Integer[] boxed = new Integer[values.length];
             for (int i = 0; i < values.length; i++) {
@@ -378,6 +391,44 @@ public class LookupRaw extends Queue {
                     }
                     sql.append('?');
                     addString(values[i]);
+                }
+                sql.append(')');
+            }
+            return this;
+        }
+
+        public SqlBuilder appendUuidList(String column, UUID[] values, boolean negate, DatabaseType type) {
+            if (values == null || values.length == 0) {
+                sql.append(negate ? "1=1" : "1=0");
+                return this;
+            }
+            if (values.length == 1) {
+                sql.append(column).append(negate ? " <> ?" : " = ?");
+                if (type.isPostgreSQL()) {
+                    addUuid(values[0]);
+                }
+                else {
+                    addString(values[0].toString());
+                }
+                return this;
+            }
+            if (type.isPostgreSQL()) {
+                if (negate) {
+                    sql.append("NOT (").append(column).append(" = ANY(?::uuid[]))");
+                }
+                else {
+                    sql.append(column).append(" = ANY(?::uuid[])");
+                }
+                addUuidArray(values);
+            }
+            else {
+                sql.append(column).append(negate ? " NOT IN (" : " IN (");
+                for (int i = 0; i < values.length; i++) {
+                    if (i > 0) {
+                        sql.append(',');
+                    }
+                    sql.append('?');
+                    addString(values[i].toString());
                 }
                 sql.append(')');
             }
@@ -1229,10 +1280,32 @@ public class LookupRaw extends Queue {
         boolean inventoryQuery = LookupActions.isInventoryLookup(actionList);
         boolean standardActionLookup = !containerLookup && !actionList.contains(LookupActions.ITEM)
                 && !chatLookup && !commandLookup && !sessionLookup && !usernameLookup && !signLookup;
+
+        // Determine primary table
+        String queryTable = "block";
+        if (containerLookup) {
+            queryTable = "container";
+        }
+        else if (chatLookup || commandLookup) {
+            queryTable = (!chatLookup && commandLookup) ? "command" : "chat";
+        }
+        else if (sessionLookup) {
+            queryTable = "session";
+        }
+        else if (usernameLookup) {
+            queryTable = "username_log";
+        }
+        else if (signLookup) {
+            queryTable = "sign";
+        }
+        else if (actionList.contains(LookupActions.ITEM)) {
+            queryTable = "item";
+        }
+
         boolean includeEntityInteractions = !summary && lookup && standardActionLookup && (actionList.isEmpty() || actionList.contains(LookupActions.INTERACTION));
         boolean includeEntityContainers = entityContainerId != null || actionList.contains(LookupActions.CONTAINER) || inventoryQuery || (lookup && actionList.isEmpty());
-        boolean includeEntitySpawnLocations = entityActionFilter.includesAnySpawn(actionList, lookup || Config.getGlobal().ROLLBACK_ENTITIES);
-        boolean entitySpawnLocation = restrictWorld && locationWorldId > 0 && includeEntitySpawnLocations;
+        boolean includeEntitySpawnLocations = !summary && entityActionFilter.includesAnySpawn(actionList, lookup || Config.getGlobal().ROLLBACK_ENTITIES);
+        boolean entitySpawnLocation = restrictWorld && locationWorldId > 0 && includeEntitySpawnLocations && "block".equals(queryTable);
         boolean entityContainerLocation = restrictWorld && locationWorldId > 0 && includeEntityContainers;
         boolean entityInteractionLocation = restrictWorld && locationWorldId > 0 && includeEntityInteractions;
         boolean entitySpawnRadius = entitySpawnLocation && radius != null;
@@ -1296,8 +1369,8 @@ public class LookupRaw extends Queue {
 
         int[] resolvedActions = resolveActionIds(actionList, validActions);
         boolean validAction = resolvedActions.length > 0;
-        String[] loadedCandidatesArr = uuidsToStrings(loadedEntityCandidates);
-        String[] loadedUuidsArr = uuidsToStrings(loadedEntityUuids);
+        UUID[] loadedCandidatesArr = uuidsToArray(loadedEntityCandidates);
+        UUID[] loadedUuidsArr = uuidsToArray(loadedEntityUuids);
 
         // Pre-resolve username lookup UUIDs once
         Set<String> includedUsernameUuids = Collections.emptySet();
@@ -1312,30 +1385,35 @@ public class LookupRaw extends Queue {
             excludedUsernameUuids = resolveUsernameUuids(connection, excludeUserList);
         }
 
-        // Determine primary table
-        String queryTable = "block";
-        if (containerLookup) {
-            queryTable = "container";
-        }
-        else if (chatLookup || commandLookup) {
-            queryTable = (!chatLookup && commandLookup) ? "command" : "chat";
-        }
-        else if (sessionLookup) {
-            queryTable = "session";
-        }
-        else if (usernameLookup) {
-            queryTable = "username_log";
-        }
-        else if (signLookup) {
-            queryTable = "sign";
-        }
-        else if (actionList.contains(LookupActions.ITEM)) {
-            queryTable = "item";
+        // Pre-resolve spatial hp_entity_spawn rows once on PostgreSQL/TimescaleDB to eliminate
+        // full-hypertable Arm-2 scans and Hypercore-blocking OR subqueries.
+        ResolvedEntitySpawns resolvedEntitySpawns = ResolvedEntitySpawns.UNRESOLVED;
+        if (type.isPostgreSQL() && connection != null
+                && (entitySpawnLocation || entityContainerLocation || entityInteractionLocation)) {
+            resolvedEntitySpawns = resolveEntitySpawns(connection, prefix, type, locationWorldId, radius,
+                    currentEntityRadius, loadedCandidatesArr, loadedUuidsArr,
+                    entityContainerLocation || entityInteractionLocation, startTime, endTime);
         }
 
-        boolean multiArmSplitBlock = entitySpawnRadius && queryTable.equals("block") && !summary
-                && (includedUserIds.length == 0 || ((long) radius[2] - radius[1] <= 50 && (long) radius[6] - radius[5] <= 50))
-                && (count || limitCount < 0 || includedUserIds.length == 0);
+        boolean multiArmSplitBlock;
+        if (type.isPostgreSQL()) {
+            if (!entitySpawnLocation || !queryTable.equals("block") || summary) {
+                multiArmSplitBlock = false;
+            }
+            else if (resolvedEntitySpawns.isResolved()) {
+                multiArmSplitBlock = resolvedEntitySpawns.hasSpawnBlocks();
+            }
+            else {
+                // Fallback (connection == null or > ENTITY_SPAWN_PRERESOLVE_LIMIT): split into 2 UNION ALL arms
+                // so spatial Hypercore grid_x/grid_z pushdown is never blocked by OR.
+                multiArmSplitBlock = true;
+            }
+        }
+        else {
+            multiArmSplitBlock = entitySpawnRadius && queryTable.equals("block") && !summary
+                    && (includedUserIds.length == 0 || ((long) radius[2] - radius[1] <= 50 && (long) radius[6] - radius[5] <= 50))
+                    && (count || limitCount < 0 || includedUserIds.length == 0);
+        }
 
         String blockIndexHint = "";
         if (type.isMySQL() && queryTable.equals("block") && !multiArmSplitBlock) {
@@ -1362,13 +1440,14 @@ public class LookupRaw extends Queue {
                 restrictTypes, includeBlockArr, includeEntityArr, excludeBlockArr, excludeEntityArr,
                 hasExcludeMaterial, hasExcludeEntity, startTime, endTime, rollbackState,
                 entityContainerId, entitySpawnLocation, entityContainerLocation, entityInteractionLocation,
-                currentEntityRadius, loadedCandidatesArr, loadedUuidsArr, messageFilters,
+                currentEntityRadius, loadedCandidatesArr, loadedUuidsArr, resolvedEntitySpawns, messageFilters,
                 useKeyset ? cursor : null, multiArmSplitBlock, blockIndexHint);
 
         boolean pgRollbackState = useRollbackStateTable(type);
         String userColumn = type.getUserColumn();
         String rolledBackCol = pgRollbackState ? "0 as rolled_back" : "rolled_back";
         boolean useUnion = false;
+        boolean cursorAppliedInArms = false;
         boolean hasRollbackStatusOutput = false;
         short singleRollbackTableId = -1;
 
@@ -1404,17 +1483,21 @@ public class LookupRaw extends Queue {
             String rsColItem = pgRollbackState && hasRollbackStatusOutput ? "," + ROLLBACK_TABLE_ITEM + " as rs_table_id" : "";
 
             String blockCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type," + (inventoryQuery ? "1" : "-1") + " as amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,meta as metadata,data," + (inventoryQuery ? "1" : "-1") + " as amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColBlock);
             String containerCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColContainer);
             String entityContainerCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",entity_spawn_rowid" + rsColEntityContainer);
             String itemCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,data as metadata,0 as data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColItem);
 
             appendBlockArmInUnion(assembled, false, blockCols, ctx, innerUnionLimit, inventoryQuery);
             appendUnionArm(assembled, true, 1, containerCols, "container", "", ctx, innerUnionLimit, false);
-            appendUnionArm(assembled, true, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", "", ctx, innerUnionLimit, false);
+            appendEntityArmInUnion(assembled, true, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", ctx, innerUnionLimit);
             appendUnionArm(assembled, true, 2, itemCols, "item", "", ctx, innerUnionLimit, true);
             if (!count) {
                 queryOrder = " ORDER BY time DESC, tbl DESC, id DESC";
@@ -1423,7 +1506,7 @@ public class LookupRaw extends Queue {
                 String rsColInteraction = pgRollbackState && hasRollbackStatusOutput ? "," + ROLLBACK_TABLE_ENTITY_INTERACTION + " as rs_table_id" : "";
                 String interactionCols = count ? "1 as hit"
                         : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,action as data,-1 as amount," + LookupActions.INTERACTION + " as action," + rolledBackCol + ",entity_spawn_rowid" + rsColInteraction);
-                appendUnionArm(assembled, true, InventorySources.ENTITY_INTERACTION, interactionCols, "entity_interaction", "", ctx, innerUnionLimit, false);
+                appendEntityArmInUnion(assembled, true, InventorySources.ENTITY_INTERACTION, interactionCols, "entity_interaction", ctx, innerUnionLimit);
             }
         }
         else if (inventoryQuery) {
@@ -1434,14 +1517,17 @@ public class LookupRaw extends Queue {
             String rsColItem = pgRollbackState && hasRollbackStatusOutput ? "," + ROLLBACK_TABLE_ITEM + " as rs_table_id" : "";
 
             String containerCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColContainer);
             String entityContainerCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",entity_spawn_rowid" + rsColEntityContainer);
             String itemCols = count ? "1 as hit"
+                    : summary ? (userColumn + ",type,amount,action")
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,data as metadata,0 as data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColItem);
 
             appendUnionArm(assembled, false, 1, containerCols, "container", "", ctx, innerUnionLimit, false);
-            appendUnionArm(assembled, true, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", "", ctx, innerUnionLimit, false);
+            appendEntityArmInUnion(assembled, true, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", ctx, innerUnionLimit);
             appendUnionArm(assembled, true, 2, itemCols, "item", "", ctx, innerUnionLimit, true);
             if (!count) {
                 queryOrder = " ORDER BY time DESC, tbl DESC, id DESC";
@@ -1455,14 +1541,16 @@ public class LookupRaw extends Queue {
             boolean addedFirst = false;
             if (entityContainerId == null) {
                 String containerCols = count ? "1 as hit"
+                        : summary ? (userColumn + ",type,amount,action")
                         : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid" + rsColContainer);
                 appendUnionArm(assembled, false, 0, containerCols, "container", "", ctx, innerUnionLimit, false);
                 addedFirst = true;
             }
             if (includeEntityContainers) {
                 String entityContainerCols = count ? "1 as hit"
+                        : summary ? (userColumn + ",type,amount,action")
                         : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,data,amount,action," + rolledBackCol + ",entity_spawn_rowid" + rsColEntityContainer);
-                appendUnionArm(assembled, addedFirst, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", "", ctx, innerUnionLimit, false);
+                appendEntityArmInUnion(assembled, addedFirst, InventorySources.ENTITY_CONTAINER, entityContainerCols, "entity_container", ctx, innerUnionLimit);
             }
             if (!count) {
                 queryOrder = " ORDER BY time DESC, tbl DESC, id DESC";
@@ -1478,7 +1566,7 @@ public class LookupRaw extends Queue {
             String interactionCols = count ? "1 as hit"
                     : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,metadata,action as data,-1 as amount," + LookupActions.INTERACTION + " as action," + rolledBackCol + ",entity_spawn_rowid" + rsColInteraction);
             appendBlockArmInUnion(assembled, false, blockCols, ctx, innerUnionLimit, false);
-            appendUnionArm(assembled, true, InventorySources.ENTITY_INTERACTION, interactionCols, "entity_interaction", "", ctx, innerUnionLimit, false);
+            appendEntityArmInUnion(assembled, true, InventorySources.ENTITY_INTERACTION, interactionCols, "entity_interaction", ctx, innerUnionLimit);
             if (!count) {
                 queryOrder = " ORDER BY time DESC, tbl DESC, id DESC";
             }
@@ -1490,11 +1578,17 @@ public class LookupRaw extends Queue {
             singleRollbackTableId = hasRollbackStatusOutput ? rollbackStateTableId(queryTable) : -1;
 
             if ("block".equals(queryTable)) {
-                appendBlockSelect(assembled, cols, ctx, false);
-                if (limitOffset >= 0) appendHistoryPageFloor(assembled, "block", ctx, innerUnionLimit, false, false);
+                if (multiArmSplitBlock && type.isPostgreSQL()) {
+                    appendPostgresSplitBlockArms(assembled, false, cols, ctx, innerUnionLimit, false, false);
+                    cursorAppliedInArms = true;
+                }
+                else {
+                    appendBlockSelect(assembled, cols, ctx, false);
+                    if (limitOffset >= 0) appendHistoryPageFloor(assembled, "block", ctx, innerUnionLimit, false, false);
+                }
             }
             else {
-                assembled.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(prefix.readTable(queryTable, type)).append(" WHERE ");
+                assembled.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(sourceTable(queryTable, ctx)).append(" WHERE ");
                 appendTableWhere(assembled, queryTable, ctx, false, "item".equals(queryTable));
             }
         }
@@ -1512,7 +1606,7 @@ public class LookupRaw extends Queue {
 
         // UNION arms apply their full cursor before their local LIMIT. Single-table
         // detail pages use the same chronological order as a UNION; replay keeps row order.
-        if (!useUnion && useKeyset) {
+        if (!useUnion && useKeyset && !cursorAppliedInArms) {
             assembled.append(multiArmSplitBlock ? " WHERE " : " AND ");
             String id = multiArmSplitBlock ? "id" : "rowid";
             if (lookup) appendKeysetPredicate(assembled, "time", id, null, cursor, type);
@@ -1553,7 +1647,9 @@ public class LookupRaw extends Queue {
         }
         switch (queryTable) {
             case "container":
-                return "rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + rolledBackCol + ",amount,metadata,0 as entity_spawn_rowid";
+                return summary
+                        ? (userColumn + ",type,amount,action")
+                        : ("rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + rolledBackCol + ",amount,metadata,0 as entity_spawn_rowid");
             case "chat":
             case "command":
                 return "rowid as id,time," + userColumn + ",message" + (PluginChannelHandshakeListener.getInstance().isPluginChannelPlayer(user) ? ",wid,x,y,z" : "");
@@ -1565,11 +1661,13 @@ public class LookupRaw extends Queue {
                 return "rowid as id,time," + userColumn + ",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8"
                         + rolledBackExprForSign(rolledBackCol, lookup);
             case "item":
-                return "rowid as id,time," + userColumn + ",wid,x,y,z,type,data as metadata,0 as data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid";
+                return summary
+                        ? (userColumn + ",type,amount,action")
+                        : ("rowid as id,time," + userColumn + ",wid,x,y,z,type,data as metadata,0 as data,amount,action," + rolledBackCol + ",0 as entity_spawn_rowid");
             default:
                 return summary
-                        ? "rowid as id,time," + userColumn + ",wid,x,y,z,type,meta as metadata,data,-1 as amount,action," + rolledBackCol + ",0 as entity_spawn_rowid"
-                        : "rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data,meta,blockdata," + rolledBackCol;
+                        ? (userColumn + ",type,-1 as amount,action")
+                        : ("rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data,meta,blockdata," + rolledBackCol);
         }
     }
 
@@ -1583,13 +1681,20 @@ public class LookupRaw extends Queue {
         }
     }
 
+    private static String sourceTable(String baseTable, FilterContext ctx) {
+        if (ctx.count || ctx.summary) {
+            return ctx.prefix.table(baseTable);
+        }
+        return ctx.prefix.readTable(baseTable, ctx.type);
+    }
+
     private static void appendUnionArm(SqlBuilder target, boolean needsUnionAll, int tblValue, String cols,
             String baseTable, String indexHint, FilterContext ctx, long unionLimit, boolean applyItemActionExclude) {
         if (needsUnionAll) {
             target.append(" UNION ALL ");
         }
         target.append("(SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols)
-                .append(" FROM ").append(ctx.prefix.readTable(baseTable, ctx.type)).append(' ').append(indexHint).append("WHERE ");
+                .append(" FROM ").append(sourceTable(baseTable, ctx)).append(' ').append(indexHint).append("WHERE ");
         appendTableWhere(target, baseTable, ctx, false, applyItemActionExclude);
         appendHistoryPageFloor(target, baseTable, ctx, unionLimit, false, applyItemActionExclude);
         if (ctx.cursor != null && !ctx.count && !ctx.summary) {
@@ -1605,8 +1710,72 @@ public class LookupRaw extends Queue {
         target.append(')');
     }
 
+    /**
+     * Emits {@code entity_container} or {@code entity_interaction} UNION arm(s).
+     * On PostgreSQL/TimescaleDB with spatial filtering, splits {@code spatial OR entity_spawn_rowid IN (...)}
+     * into two disjoint {@code UNION ALL} arms (or a single pure-spatial arm when 0 entities matched in
+     * {@code hp_entity_spawn}) so Hypercore {@code (wid, grid_x, grid_z)} segment pushdown is never blocked by {@code OR}.
+     */
+    private static void appendEntityArmInUnion(SqlBuilder target, boolean needsUnionAll, int tblValue, String cols,
+            String baseTable, FilterContext ctx, long unionLimit) {
+        boolean entityLocation = "entity_container".equals(baseTable) ? ctx.entityContainerLocation : ctx.entityInteractionLocation;
+        boolean splitOnPostgres = ctx.type.isPostgreSQL() && entityLocation
+                && (ctx.lookup || "entity_interaction".equals(baseTable))
+                && (!ctx.resolvedEntitySpawns.isResolved() || ctx.resolvedEntitySpawns.hasEntitySpawns());
+        if (!splitOnPostgres) {
+            appendUnionArm(target, needsUnionAll, tblValue, cols, baseTable, "", ctx, unionLimit, false);
+            return;
+        }
+        String table = sourceTable(baseTable, ctx);
+        // Arm 1: pure spatial (keeps Hypercore wid/grid_x/grid_z segment pushdown & spatial index)
+        if (needsUnionAll) {
+            target.append(" UNION ALL ");
+        }
+        target.append("(SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols)
+                .append(" FROM ").append(table).append(" WHERE ");
+        appendOriginalLocation(target, baseTable, ctx);
+        appendExtraTablePredicates(target, baseTable, ctx, true);
+        appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
+        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+            target.append(" AND ");
+            appendUnionArmCursor(target, tblValue, "rowid", ctx.cursor, ctx.type);
+        }
+        if (ctx.count) {
+            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+        }
+        else if (unionLimit > 0L) {
+            target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
+        }
+        target.append(')');
+
+        // Arm 2: moved entities matched via entity_spawn_rowid, excluding Arm 1's spatial box
+        target.append(" UNION ALL (SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols)
+                .append(" FROM ").append(table).append(" WHERE ");
+        appendResolvedOrSubqueryEntitySpawnId(target, ctx);
+        target.append(" AND NOT (");
+        appendOriginalLocation(target, baseTable, ctx);
+        target.append(')');
+        appendExtraTablePredicates(target, baseTable, ctx, true);
+        appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
+        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+            target.append(" AND ");
+            appendUnionArmCursor(target, tblValue, "rowid", ctx.cursor, ctx.type);
+        }
+        if (ctx.count) {
+            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+        }
+        else if (unionLimit > 0L) {
+            target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
+        }
+        target.append(')');
+    }
+
     private static void appendBlockArmInUnion(SqlBuilder target, boolean needsUnionAll, String cols,
             FilterContext ctx, long unionLimit, boolean forceBlockPlaceForInventory) {
+        if (ctx.multiArmSplitBlock && ctx.type.isPostgreSQL()) {
+            appendPostgresSplitBlockArms(target, needsUnionAll, cols, ctx, unionLimit, forceBlockPlaceForInventory, true);
+            return;
+        }
         if (needsUnionAll) {
             target.append(" UNION ALL ");
         }
@@ -1624,6 +1793,45 @@ public class LookupRaw extends Queue {
             target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
         }
         target.append(')');
+    }
+
+    /**
+     * Emits two direct {@code UNION ALL} arms for {@code hp_block} on PostgreSQL/TimescaleDB:
+     * Arm 1 (spatial original location) and Arm 2 (entity_spawn moved entities with exact
+     * {@code rowid = ANY(?::bigint[]) AND time BETWEEN ? AND ?} chunk pruning), pushing per-arm
+     * keyset cursor and {@code LIMIT} directly into each arm.
+     */
+    private static void appendPostgresSplitBlockArms(SqlBuilder target, boolean needsUnionAll, String cols,
+            FilterContext ctx, long armLimit, boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
+        String table = sourceTable("block", ctx);
+        String armOrder = ctx.lookup ? " ORDER BY time DESC, id DESC LIMIT ?" : " ORDER BY id DESC LIMIT ?";
+        for (int armIndex = 0; armIndex < 2; armIndex++) {
+            boolean originalArm = (armIndex == 0);
+            if (needsUnionAll || armIndex > 0) {
+                target.append(" UNION ALL ");
+            }
+            target.append("(SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(" WHERE ");
+            appendBlockSplitArmWhere(target, ctx, originalArm, forceBlockPlaceForInventory);
+            if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+                target.append(" AND ");
+                if (unionCursorMode) {
+                    appendUnionArmCursor(target, 0, "rowid", ctx.cursor, ctx.type);
+                }
+                else if (ctx.lookup) {
+                    appendKeysetPredicate(target, "time", "rowid", null, ctx.cursor, ctx.type);
+                }
+                else {
+                    target.append("rowid < ?").addLong(ctx.cursor.getRowId());
+                }
+            }
+            if (ctx.count) {
+                target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+            }
+            else if (armLimit > 0L) {
+                target.append(armOrder).addLong(armLimit);
+            }
+            target.append(')');
+        }
     }
 
     /** Establish a safe time floor per UNION arm before sorting wide, dictionary-backed rows.
@@ -1646,7 +1854,7 @@ public class LookupRaw extends Queue {
     }
 
     private static void appendBlockSelect(SqlBuilder target, String cols, FilterContext ctx, boolean forceBlockPlaceForInventory) {
-        String table = ctx.prefix.readTable("block", ctx.type);
+        String table = sourceTable("block", ctx);
         if (!ctx.multiArmSplitBlock) {
             target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(ctx.blockIndexHint).append("WHERE ");
             appendTableWhere(target, "block", ctx, forceBlockPlaceForInventory, false);
@@ -1681,7 +1889,7 @@ public class LookupRaw extends Queue {
         }
         else {
             sb.append("(action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-            appendEntitySpawnRowIdIn(sb, ctx);
+            appendResolvedOrSubqueryBlockSpawn(sb, ctx);
             if (ctx.lookup) {
                 sb.append(" AND NOT (");
                 appendOriginalLocation(sb, "block", ctx);
@@ -1697,23 +1905,56 @@ public class LookupRaw extends Queue {
         int startLen = sb.sql.length();
         // 1. Location predicate
         if ("block".equals(baseTable) && ctx.entitySpawnLocation) {
-            sb.append("((action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-            if (ctx.lookup) {
-                sb.append('(');
-                appendOriginalLocation(sb, baseTable, ctx);
-                sb.append(" OR ");
-                appendEntitySpawnRowIdIn(sb, ctx);
-                sb.append(')');
+            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
+                // 0 matching entity_spawn rows with block_rowid: pure spatial predicate with no OR or Arm 2!
+                if (ctx.lookup) {
+                    appendOriginalLocation(sb, baseTable, ctx);
+                }
+                else {
+                    sb.append('(');
+                    appendOriginalLocation(sb, baseTable, ctx);
+                    sb.append(" AND action <> ?)").addInt(LookupActions.ENTITY_SPAWN);
+                }
             }
             else {
-                appendEntitySpawnRowIdIn(sb, ctx);
+                sb.append("((action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
+                if (ctx.lookup) {
+                    sb.append('(');
+                    appendOriginalLocation(sb, baseTable, ctx);
+                    sb.append(" OR ");
+                    appendResolvedOrSubqueryBlockSpawn(sb, ctx);
+                    sb.append(')');
+                }
+                else {
+                    appendResolvedOrSubqueryBlockSpawn(sb, ctx);
+                }
+                sb.append(") OR (action <> ? AND ").addInt(LookupActions.ENTITY_SPAWN);
+                appendOriginalLocation(sb, baseTable, ctx);
+                sb.append("))");
             }
-            sb.append(") OR (action <> ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-            appendOriginalLocation(sb, baseTable, ctx);
-            sb.append("))");
         }
         else if ("entity_container".equals(baseTable) && ctx.entityContainerLocation) {
-            if (ctx.lookup) {
+            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
+                if (!ctx.resolvedEntitySpawns.hasEntitySpawns()) {
+                    if (ctx.lookup) {
+                        appendOriginalLocation(sb, baseTable, ctx);
+                    }
+                    else {
+                        sb.append("1=0");
+                    }
+                }
+                else if (ctx.lookup) {
+                    sb.append('(');
+                    appendOriginalLocation(sb, baseTable, ctx);
+                    sb.append(" OR ");
+                    appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+                    sb.append(')');
+                }
+                else {
+                    appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+                }
+            }
+            else if (ctx.lookup) {
                 sb.append('(');
                 appendOriginalLocation(sb, baseTable, ctx);
                 sb.append(" OR ");
@@ -1725,18 +1966,33 @@ public class LookupRaw extends Queue {
             }
         }
         else if ("entity_interaction".equals(baseTable) && ctx.entityInteractionLocation) {
-            sb.append('(');
-            appendOriginalLocation(sb, baseTable, ctx);
-            sb.append(" OR ");
-            appendEntitySpawnContainerRowIdIn(sb, ctx);
-            sb.append(')');
+            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasEntitySpawns()) {
+                appendOriginalLocation(sb, baseTable, ctx);
+            }
+            else {
+                sb.append('(');
+                appendOriginalLocation(sb, baseTable, ctx);
+                sb.append(" OR ");
+                appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+                sb.append(')');
+            }
         }
         else if (ctx.restrictWorld || ctx.radius != null) {
             appendOriginalLocation(sb, baseTable, ctx);
         }
 
+        appendExtraTablePredicates(sb, baseTable, ctx, sb.sql.length() > startLen);
+
+        if (sb.sql.length() == startLen) {
+            sb.append("1=1");
+        }
+        appendCommonNonLocationPredicates(sb, baseTable, ctx, forceBlockPlaceForInventory, applyItemActionExclude);
+    }
+
+    private static void appendExtraTablePredicates(SqlBuilder sb, String baseTable, FilterContext ctx, boolean hasPrefixPredicate) {
+        boolean needAnd = hasPrefixPredicate;
         if (ctx.radius == null && ctx.actionList.contains(LookupActions.INSPECT_CONTAINER) && ctx.entityContainerId == null && ctx.sourceBounds != null) {
-            if (sb.sql.length() > startLen) {
+            if (needAnd) {
                 sb.append(" AND ");
             }
             int x1 = ctx.sourceBounds[1];
@@ -1744,26 +2000,31 @@ public class LookupRaw extends Queue {
             int z1 = ctx.sourceBounds[5];
             int z2 = ctx.sourceBounds[6];
             int y = ctx.location.getBlockY();
-            sb.append("wid = ? AND (x = ? OR x = ?) AND (z = ? OR z = ?) AND y = ?")
-                    .addInt(ctx.locationWorldId).addInt(x1).addInt(x2).addInt(z1).addInt(z2).addInt(y);
+            if (ctx.type.isPostgreSQL()) {
+                sb.append("wid = ? AND ").addInt(ctx.locationWorldId);
+                sb.appendIntList("x", x1 == x2 ? new int[] { x1 } : new int[] { x1, x2 }, false, ctx.type);
+                sb.append(" AND ");
+                sb.appendIntList("z", z1 == z2 ? new int[] { z1 } : new int[] { z1, z2 }, false, ctx.type);
+                sb.append(" AND y = ?").addInt(y);
+            }
+            else {
+                sb.append("wid = ? AND (x = ? OR x = ?) AND (z = ? OR z = ?) AND y = ?")
+                        .addInt(ctx.locationWorldId).addInt(x1).addInt(x2).addInt(z1).addInt(z2).addInt(y);
+            }
             if (supportsGridPruning(ctx.type, baseTable)) {
                 sb.append(" AND grid_x BETWEEN ? AND ? AND grid_z BETWEEN ? AND ?")
                         .addInt(Math.min(x1, x2) >> 7).addInt(Math.max(x1, x2) >> 7)
                         .addInt(Math.min(z1, z2) >> 7).addInt(Math.max(z1, z2) >> 7);
             }
+            needAnd = true;
         }
 
         if ("entity_container".equals(baseTable) && ctx.entityContainerId != null) {
-            if (sb.sql.length() > startLen) {
+            if (needAnd) {
                 sb.append(" AND ");
             }
             sb.append("entity_spawn_rowid = ?").addInt(ctx.entityContainerId.intValue());
         }
-
-        if (sb.sql.length() == startLen) {
-            sb.append("1=1");
-        }
-        appendCommonNonLocationPredicates(sb, baseTable, ctx, forceBlockPlaceForInventory, applyItemActionExclude);
     }
 
     private static void appendCommonNonLocationPredicates(SqlBuilder sb, String baseTable, FilterContext ctx,
@@ -1892,6 +2153,31 @@ public class LookupRaw extends Queue {
         sb.append(')');
     }
 
+    private static void appendResolvedOrSubqueryBlockSpawn(SqlBuilder sb, FilterContext ctx) {
+        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
+            if (!ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
+                sb.append("1=0");
+                return;
+            }
+            sb.appendLongList("rowid", ctx.resolvedEntitySpawns.spawnBlockRowIds, false, ctx.type);
+            if (ctx.resolvedEntitySpawns.hasBlockTimeBounds) {
+                sb.append(" AND time BETWEEN ? AND ?")
+                        .addLong(ctx.resolvedEntitySpawns.minBlockTime)
+                        .addLong(ctx.resolvedEntitySpawns.maxBlockTime);
+            }
+            return;
+        }
+        appendEntitySpawnRowIdIn(sb, ctx);
+    }
+
+    private static void appendResolvedOrSubqueryEntitySpawnId(SqlBuilder sb, FilterContext ctx) {
+        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
+            sb.appendIntList("entity_spawn_rowid", ctx.resolvedEntitySpawns.entitySpawnRowIds, false, ctx.type);
+            return;
+        }
+        appendEntitySpawnContainerRowIdIn(sb, ctx);
+    }
+
     private static void appendEntitySpawnRowIdIn(SqlBuilder sb, FilterContext ctx) {
         sb.append("rowid IN (SELECT block_rowid FROM ").append(ctx.prefix.table("entity_spawn")).append(" WHERE (");
         appendEntitySpawnDatabaseLocation(sb, ctx);
@@ -1912,37 +2198,120 @@ public class LookupRaw extends Queue {
     }
 
     private static void appendEntitySpawnDatabaseLocation(SqlBuilder sb, FilterContext ctx) {
-        boolean hasCandidates = ctx.loadedCandidatesArr.length > 0;
+        appendEntitySpawnDatabaseLocation(sb, ctx.locationWorldId, ctx.radius, ctx.currentEntityRadius,
+                ctx.loadedCandidatesArr, ctx.loadedUuidsArr, ctx.type);
+    }
+
+    private static void appendEntitySpawnDatabaseLocation(SqlBuilder sb, int locationWorldId, Integer[] radius,
+            boolean currentEntityRadius, UUID[] loadedCandidatesArr, UUID[] loadedUuidsArr, DatabaseType type) {
+        boolean hasCandidates = loadedCandidatesArr.length > 0;
         if (hasCandidates) {
             sb.append('(');
         }
-        sb.append("(current_wid = ?").addInt(ctx.locationWorldId);
-        if (ctx.radius != null) {
-            long entityMinX = ctx.radius[1];
-            long entityMaxX = (long) ctx.radius[2] + 1L;
-            long entityMinZ = ctx.radius[5];
-            long entityMaxZ = (long) ctx.radius[6] + 1L;
-            if (ctx.currentEntityRadius) {
-                entityMinX = Math.floorDiv(ctx.radius[1], 16) << 4;
-                entityMaxX = ((long) Math.floorDiv(ctx.radius[2], 16) << 4) + 16L;
-                entityMinZ = Math.floorDiv(ctx.radius[5], 16) << 4;
-                entityMaxZ = ((long) Math.floorDiv(ctx.radius[6], 16) << 4) + 16L;
+        sb.append("(current_wid = ?").addInt(locationWorldId);
+        if (radius != null) {
+            long entityMinX = radius[1];
+            long entityMaxX = (long) radius[2] + 1L;
+            long entityMinZ = radius[5];
+            long entityMaxZ = (long) radius[6] + 1L;
+            if (currentEntityRadius) {
+                entityMinX = Math.floorDiv(radius[1], 16) << 4;
+                entityMaxX = ((long) Math.floorDiv(radius[2], 16) << 4) + 16L;
+                entityMinZ = Math.floorDiv(radius[5], 16) << 4;
+                entityMaxZ = ((long) Math.floorDiv(radius[6], 16) << 4) + 16L;
             }
             sb.append(" AND x >= ? AND x < ? AND z >= ? AND z < ?")
                     .addLong(entityMinX).addLong(entityMaxX).addLong(entityMinZ).addLong(entityMaxZ);
-            if (!ctx.currentEntityRadius && ctx.radius[3] != null && ctx.radius[4] != null) {
-                sb.append(" AND y >= ? AND y < ?").addInt(ctx.radius[3]).addLong((long) ctx.radius[4] + 1L);
+            if (!currentEntityRadius && radius[3] != null && radius[4] != null) {
+                sb.append(" AND y >= ? AND y < ?").addInt(radius[3]).addLong((long) radius[4] + 1L);
             }
         }
         sb.append(')');
         if (hasCandidates) {
             sb.append(" AND ");
-            sb.appendStringList("uuid", ctx.loadedCandidatesArr, true, ctx.type);
+            sb.appendUuidList("uuid", loadedCandidatesArr, true, type);
             sb.append(')');
         }
-        if (ctx.loadedUuidsArr.length > 0) {
+        if (loadedUuidsArr.length > 0) {
             sb.append(" OR ");
-            sb.appendStringList("uuid", ctx.loadedUuidsArr, false, ctx.type);
+            sb.appendUuidList("uuid", loadedUuidsArr, false, type);
+        }
+    }
+
+    private static ResolvedEntitySpawns resolveEntitySpawns(Connection connection, TablePrefix prefix, DatabaseType type,
+            int locationWorldId, Integer[] radius, boolean currentEntityRadius,
+            UUID[] loadedCandidates, UUID[] loadedUuids,
+            boolean needsContainerOrInteractionSpawns, long startTime, long endTime) throws SQLException {
+        SqlBuilder sb = new SqlBuilder();
+        sb.append("SELECT rowid, block_rowid, time FROM ").append(prefix.table("entity_spawn")).append(" WHERE (");
+        appendEntitySpawnDatabaseLocation(sb, locationWorldId, radius, currentEntityRadius, loadedCandidates, loadedUuids, type);
+        sb.append(')');
+        if (!needsContainerOrInteractionSpawns) {
+            if (startTime > 0L) {
+                sb.append(" AND time > ?").addLong(startTime);
+            }
+            if (endTime > 0L) {
+                sb.append(" AND time <= ?").addLong(endTime);
+            }
+        }
+        sb.append(" LIMIT ?").addInt(ENTITY_SPAWN_PRERESOLVE_LIMIT + 1);
+        BoundSql query = sb.build();
+        PreparedStatement ps = connection.prepareStatement(query.sql());
+        if (ps == null) {
+            return ResolvedEntitySpawns.UNRESOLVED;
+        }
+        try (PreparedStatement statement = ps) {
+            QueryGuard.applyTimeout(statement, QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+            bindParameters(connection, statement, query.parameters());
+            try (ResultSet rs = statement.executeQuery()) {
+                if (rs == null) {
+                    return ResolvedEntitySpawns.UNRESOLVED;
+                }
+                List<Integer> entityIds = new ArrayList<>();
+                Set<Long> blockIds = new LinkedHashSet<>();
+                long minBlockTime = Long.MAX_VALUE;
+                long maxBlockTime = Long.MIN_VALUE;
+                boolean allBlockTimesValid = true;
+                while (rs.next()) {
+                    if (entityIds.size() >= ENTITY_SPAWN_PRERESOLVE_LIMIT) {
+                        return ResolvedEntitySpawns.UNRESOLVED;
+                    }
+                    entityIds.add(rs.getInt("rowid"));
+
+                    long blockRowId = rs.getLong("block_rowid");
+                    boolean blockRowNull = rs.wasNull();
+                    long spawnTime = rs.getLong("time");
+                    boolean timeNull = rs.wasNull();
+
+                    if (!blockRowNull && blockRowId > 0L) {
+                        boolean withinTime = timeNull
+                                ? (startTime <= 0L && endTime <= 0L)
+                                : ((startTime <= 0L || spawnTime > startTime) && (endTime <= 0L || spawnTime <= endTime));
+                        if (withinTime) {
+                            blockIds.add(blockRowId);
+                            if (timeNull) {
+                                allBlockTimesValid = false;
+                            }
+                            else {
+                                if (spawnTime < minBlockTime) {
+                                    minBlockTime = spawnTime;
+                                }
+                                if (spawnTime > maxBlockTime) {
+                                    maxBlockTime = spawnTime;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (entityIds.isEmpty()) {
+                    return ResolvedEntitySpawns.EMPTY;
+                }
+                int[] entityIdArr = toIntArray(entityIds);
+                long[] blockIdArr = toLongArray(blockIds);
+                boolean hasTimeBounds = blockIdArr.length > 0 && allBlockTimesValid && minBlockTime <= maxBlockTime;
+                return new ResolvedEntitySpawns(true, entityIdArr, blockIdArr, hasTimeBounds,
+                        hasTimeBounds ? minBlockTime : 0L, hasTimeBounds ? maxBlockTime : 0L);
+            }
         }
     }
 
@@ -2262,16 +2631,23 @@ public class LookupRaw extends Queue {
         return result;
     }
 
-    private static String[] uuidsToStrings(Set<UUID> uuids) {
-        if (uuids == null || uuids.isEmpty()) {
-            return new String[0];
+    private static long[] toLongArray(Collection<Long> values) {
+        if (values == null || values.isEmpty()) {
+            return new long[0];
         }
-        String[] result = new String[uuids.size()];
+        long[] result = new long[values.size()];
         int i = 0;
-        for (UUID uuid : uuids) {
-            result[i++] = uuid.toString();
+        for (Long value : values) {
+            result[i++] = value.longValue();
         }
         return result;
+    }
+
+    private static UUID[] uuidsToArray(Set<UUID> uuids) {
+        if (uuids == null || uuids.isEmpty()) {
+            return new UUID[0];
+        }
+        return uuids.toArray(new UUID[0]);
     }
 
     private static void appendMessageFiltersToBuilder(SqlBuilder sb, List<String> messageFilters, String table, DatabaseType type) {
@@ -2440,6 +2816,40 @@ public class LookupRaw extends Queue {
         }
     }
 
+    private static final class ResolvedEntitySpawns {
+        static final ResolvedEntitySpawns UNRESOLVED = new ResolvedEntitySpawns(false, new int[0], new long[0], false, 0L, 0L);
+        static final ResolvedEntitySpawns EMPTY = new ResolvedEntitySpawns(true, new int[0], new long[0], false, 0L, 0L);
+
+        final boolean resolved;
+        final int[] entitySpawnRowIds;
+        final long[] spawnBlockRowIds;
+        final boolean hasBlockTimeBounds;
+        final long minBlockTime;
+        final long maxBlockTime;
+
+        ResolvedEntitySpawns(boolean resolved, int[] entitySpawnRowIds, long[] spawnBlockRowIds,
+                boolean hasBlockTimeBounds, long minBlockTime, long maxBlockTime) {
+            this.resolved = resolved;
+            this.entitySpawnRowIds = entitySpawnRowIds;
+            this.spawnBlockRowIds = spawnBlockRowIds;
+            this.hasBlockTimeBounds = hasBlockTimeBounds;
+            this.minBlockTime = minBlockTime;
+            this.maxBlockTime = maxBlockTime;
+        }
+
+        boolean isResolved() {
+            return resolved;
+        }
+
+        boolean hasEntitySpawns() {
+            return entitySpawnRowIds.length > 0;
+        }
+
+        boolean hasSpawnBlocks() {
+            return spawnBlockRowIds.length > 0;
+        }
+    }
+
     private static final class FilterContext {
         final TablePrefix prefix;
         final DatabaseType type;
@@ -2485,8 +2895,9 @@ public class LookupRaw extends Queue {
         final boolean entityContainerLocation;
         final boolean entityInteractionLocation;
         final boolean currentEntityRadius;
-        final String[] loadedCandidatesArr;
-        final String[] loadedUuidsArr;
+        final UUID[] loadedCandidatesArr;
+        final UUID[] loadedUuidsArr;
+        final ResolvedEntitySpawns resolvedEntitySpawns;
         final List<String> messageFilters;
         final LookupCursor cursor;
         final boolean multiArmSplitBlock;
@@ -2504,8 +2915,9 @@ public class LookupRaw extends Queue {
                 int[] excludeBlockArr, int[] excludeEntityArr, boolean hasExcludeMaterial, boolean hasExcludeEntity,
                 long startTime, long endTime, LookupRollbackState rollbackState, Integer entityContainerId,
                 boolean entitySpawnLocation, boolean entityContainerLocation, boolean entityInteractionLocation,
-                boolean currentEntityRadius, String[] loadedCandidatesArr, String[] loadedUuidsArr,
-                List<String> messageFilters, LookupCursor cursor, boolean multiArmSplitBlock, String blockIndexHint) {
+                boolean currentEntityRadius, UUID[] loadedCandidatesArr, UUID[] loadedUuidsArr,
+                ResolvedEntitySpawns resolvedEntitySpawns, List<String> messageFilters, LookupCursor cursor,
+                boolean multiArmSplitBlock, String blockIndexHint) {
             this.prefix = prefix;
             this.type = type;
             this.lookup = lookup;
@@ -2552,6 +2964,7 @@ public class LookupRaw extends Queue {
             this.currentEntityRadius = currentEntityRadius;
             this.loadedCandidatesArr = loadedCandidatesArr;
             this.loadedUuidsArr = loadedUuidsArr;
+            this.resolvedEntitySpawns = resolvedEntitySpawns;
             this.messageFilters = messageFilters;
             this.cursor = cursor;
             this.multiArmSplitBlock = multiArmSplitBlock;

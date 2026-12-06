@@ -306,21 +306,30 @@ public class Lookup extends Queue {
                 messageFilters, entityContext, location, radius, rowData, lowerBound, endTime, offset, size + 1, restrictWorld,
                 true, entityContainerId, rollbackState, cursor, worldId, value -> source[0] = value);
         List<Object[]> raw = null;
-        // Global chronological top-N on compressed chunks can decompress and sort an entire chunk.
-        // A full page from a recent suffix is exactly the full query's page. Never return an
-        // incomplete probe: sparse/old histories still use the original unrestricted bounds.
+        // Chronological top-N on compressed TimescaleDB hypertables can lock and scan all historical
+        // chunks even when the newest rows already fill the requested page. Probe a narrow recent suffix
+        // first (5 min for global unfiltered, 24h for spatial/filtered lookups): a full page (> size rows)
+        // is mathematically guaranteed to be the exact global top-N. Sparse/old areas fall back seamlessly
+        // to the original unrestricted bounds.
         if (net.coreprotect.config.ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && (offset == 0 || cursor != null) && radius == null && restrictList.isEmpty()
-                && (checkUsers.isEmpty() || checkUsers.contains("#global"))) {
+                && (offset == 0 || cursor != null)
+                && !actions.contains(LookupActions.USERNAME)) {
+            boolean isGlobalUnfiltered = radius == null && restrictList.isEmpty()
+                    && (checkUsers.isEmpty() || checkUsers.contains("#global"));
             long anchor = cursor != null ? cursor.getTime() : endTime > 0 ? endTime : System.currentTimeMillis() / 1000L;
-            long probeStart = anchor - 300L;
+            long probeWindowSeconds = isGlobalUnfiltered ? 300L : 86_400L;
+            long probeStart = anchor - probeWindowSeconds;
             if (probeStart > Math.max(0L, startTime)) {
+                source[0] = 0;
                 raw = fetch.apply(probeStart);
                 hasQueryResult(raw, true);
-                if (raw.size() <= size) raw = null;
+                if (raw.size() <= size) {
+                    raw = null;
+                }
             }
         }
         if (raw == null) {
+            source[0] = 0;
             raw = fetch.apply(startTime);
             hasQueryResult(raw, true);
         }

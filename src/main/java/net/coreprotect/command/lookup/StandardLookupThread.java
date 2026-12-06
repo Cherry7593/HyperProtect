@@ -280,9 +280,9 @@ public class StandardLookupThread implements Runnable {
                     }
 
                     EntityLookupContext entityContext = EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet());
-                    boolean includeEntitySpawns = entityActionFilter.includesAnySpawn(actions, true);
+                    boolean includeEntitySpawns = !summaryLookup && entityActionFilter.includesAnySpawn(actions, true);
                     boolean includeEntityContainers = entityContainerId != null || actions.contains(LookupActions.CONTAINER) || LookupActions.isInventoryLookup(actions) || actions.isEmpty();
-                    boolean includeEntityInteractions = actions.isEmpty() || actions.contains(LookupActions.INTERACTION);
+                    boolean includeEntityInteractions = !summaryLookup && (actions.isEmpty() || actions.contains(LookupActions.INTERACTION));
                     if ((includeEntitySpawns || includeEntityContainers || includeEntityInteractions) && radius != null && finalLocation != null && finalLocation.getWorld() != null) {
                         Set<UUID> databaseCandidates = includeEntityContainers || includeEntityInteractions ? EntitySpawnStatement.loadActiveUuids(connection, finalLocation, radius) : EntitySpawnStatement.loadActiveUuids(connection, finalLocation, radius, timeStart, timeEnd);
                         EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(finalLocation, radius, databaseCandidates);
