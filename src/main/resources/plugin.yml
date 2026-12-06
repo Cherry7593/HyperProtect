@@ -17,6 +17,11 @@ commands:
     permission-message: §3HyperProtect §f- 你没有权限执行此操作。
     usage: /<command> <参数>
 permissions:
+    hyperprotect.*:
+        description: Gives access to all HyperProtect actions and commands
+        default: op
+        children:
+            coreprotect.*: true
     coreprotect.*:
         description: Gives access to all CoreProtect actions and commands
         default: op

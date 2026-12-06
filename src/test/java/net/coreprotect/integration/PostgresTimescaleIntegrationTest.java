@@ -27,11 +27,11 @@ import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.TablePrefix;
-import net.coreprotect.database.postgres.PostgresCopyWriteBatch;
-import net.coreprotect.database.postgres.PostgresHiLoSequence;
-import net.coreprotect.database.postgres.PostgresPurgeExecutor;
-import net.coreprotect.database.postgres.PostgresRollbackState;
-import net.coreprotect.database.postgres.PostgresSchema;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresHiLoSequence;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import net.coreprotect.model.lookup.LookupCursor;
 import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
@@ -631,7 +631,7 @@ class PostgresTimescaleIntegrationTest {
     @Test
     void rolledBackDedupInsertIsNeverPublishedAndPrefixesRemainIsolated() throws Exception {
         try (Connection conn = openConnection(); Statement stmt = conn.createStatement()) {
-            var store = new net.coreprotect.database.postgres.DeduplicationStore();
+            var store = new top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore();
             for (String prefix : List.of("hp_a_", "hp_b_")) {
                 stmt.execute("CREATE TEMP TABLE " + prefix + "item_meta_map(id bigserial primary key, meta_hash bytea unique, data bytea)");
             }

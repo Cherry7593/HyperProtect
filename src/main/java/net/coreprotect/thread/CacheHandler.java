@@ -21,7 +21,7 @@ import net.coreprotect.database.DatabaseType;
 import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
-import net.coreprotect.farm.MachineContainerCoalescer;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
 import net.coreprotect.utility.ErrorReporter;

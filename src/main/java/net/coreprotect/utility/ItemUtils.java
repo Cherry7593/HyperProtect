@@ -23,7 +23,7 @@ import net.coreprotect.utility.serialize.BlockMetaCodec;
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.utility.serialize.ItemMetaHandler;

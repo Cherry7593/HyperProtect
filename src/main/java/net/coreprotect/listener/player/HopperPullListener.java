@@ -15,7 +15,7 @@ import org.bukkit.inventory.ItemStack;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.HopperTransactionUtils;

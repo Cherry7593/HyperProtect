@@ -49,7 +49,7 @@ import org.bukkit.inventory.ItemStack;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.model.PendingBlockChange;

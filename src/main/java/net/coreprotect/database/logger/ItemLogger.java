@@ -16,7 +16,7 @@ import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.statement.ItemStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.event.CoreProtectPreLogEvent;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.model.item.ItemTransactionActions;
 import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.ItemUtils;

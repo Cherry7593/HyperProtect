@@ -13,7 +13,7 @@ import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.farm.MachineContainerCoalescer;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.ErrorReporter;

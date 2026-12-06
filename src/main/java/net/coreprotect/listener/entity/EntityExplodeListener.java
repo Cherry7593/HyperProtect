@@ -23,7 +23,7 @@ import org.bukkit.projectiles.ProjectileSource;
 
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.Config;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.listener.block.BlockExplodeListener;
 import net.coreprotect.utility.EntityUtils;
 

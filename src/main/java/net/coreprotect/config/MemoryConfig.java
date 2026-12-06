@@ -8,8 +8,8 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import net.coreprotect.consumer.BoundedDiskSpillQueue;
-import net.coreprotect.database.postgres.PostgresTuningGenerator;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 
 /**
  * Unified, human-friendly memory configuration for HyperProtect.

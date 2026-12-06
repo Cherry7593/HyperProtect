@@ -4,7 +4,7 @@ import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.PluginManager;
 
 import net.coreprotect.CoreProtect;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.listener.block.BlockBreakListener;
 import net.coreprotect.listener.block.BlockBurnListener;
 import net.coreprotect.listener.block.BlockDispenseListener;

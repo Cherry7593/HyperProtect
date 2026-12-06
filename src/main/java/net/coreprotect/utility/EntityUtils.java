@@ -28,7 +28,7 @@ import org.bukkit.projectiles.ProjectileSource;
 
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 
 public class EntityUtils {
 

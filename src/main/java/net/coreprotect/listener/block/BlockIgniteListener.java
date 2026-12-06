@@ -21,7 +21,7 @@ import org.bukkit.projectiles.BlockProjectileSource;
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.logger.ItemLogger;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.listener.player.ProjectileLaunchListener;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.thread.CacheHandler;

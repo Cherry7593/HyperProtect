@@ -14,7 +14,7 @@ import org.bukkit.block.data.BlockData;
 import org.junit.jupiter.api.Test;
 
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.utility.MinecraftVersion;
 

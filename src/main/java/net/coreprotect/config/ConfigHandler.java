@@ -77,10 +77,10 @@ import net.coreprotect.database.DatabaseMappingCache;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.RelationalConsumerWriteBatch;
 import net.coreprotect.database.RelationalDatabaseLock;
-import net.coreprotect.database.postgres.PostgresTuningGenerator;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import net.coreprotect.database.statement.UserStatement;
-import net.coreprotect.farm.FarmControlConfig;
-import net.coreprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.LanguageService;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
@@ -156,7 +156,10 @@ public class ConfigHandler {
         if (password != null && !password.isEmpty()) {
             return password;
         }
-        String env = System.getenv("COREPROTECT_MYSQL_PASSWORD");
+        String env = System.getenv("HYPERPROTECT_MYSQL_PASSWORD");
+        if (env == null || env.isEmpty()) {
+            env = System.getenv("COREPROTECT_MYSQL_PASSWORD");
+        }
         return env != null ? env : "";
     }
 
@@ -164,7 +167,10 @@ public class ConfigHandler {
         if (postgresPassword != null && !postgresPassword.isEmpty()) {
             return postgresPassword;
         }
-        String env = System.getenv("COREPROTECT_PG_PASSWORD");
+        String env = System.getenv("HYPERPROTECT_PG_PASSWORD");
+        if (env == null || env.isEmpty()) {
+            env = System.getenv("COREPROTECT_PG_PASSWORD");
+        }
         return env != null ? env : "";
     }
 

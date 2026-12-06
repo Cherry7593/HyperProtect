@@ -26,7 +26,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.EntitySpawnUpdateCoordinator;
-import net.coreprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.entity.EntityContainerRollbackUpdate;
 import net.coreprotect.model.entity.EntityInteractionOrigin;

@@ -13,8 +13,8 @@ import org.bukkit.inventory.ItemStack;
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.logger.ItemLogger;
-import net.coreprotect.farm.FarmControlEngine;
-import net.coreprotect.farm.FarmControlEngine.Decision;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
 
 public final class EntityPickupItemListener implements Listener {
 

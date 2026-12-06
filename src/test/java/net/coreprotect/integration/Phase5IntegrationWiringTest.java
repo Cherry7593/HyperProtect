@@ -31,11 +31,11 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
-import net.coreprotect.database.postgres.PostgresCopyWriteBatch;
-import net.coreprotect.database.postgres.PostgresRollbackState;
-import net.coreprotect.database.postgres.PostgresSchema;
-import net.coreprotect.farm.FarmControlConfig;
-import net.coreprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 
 /**
  * Cross-module wiring tests verifying Phase 2 (pg-engine), Phase 3 (farm-engine),

@@ -37,11 +37,11 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.projectiles.BlockProjectileSource;
 import org.junit.jupiter.api.Test;
 
-import net.coreprotect.farm.FarmControlConfig;
-import net.coreprotect.farm.FarmControlEngine;
-import net.coreprotect.farm.FarmControlEngine.Decision;
-import net.coreprotect.farm.FarmControlEngine.MobFarmCategory;
-import net.coreprotect.farm.MachineContainerCoalescer;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine.MobFarmCategory;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.listener.block.BlockExplodeListener;
 import net.coreprotect.listener.block.BlockFormListener;
 import net.coreprotect.listener.block.CauldronLevelChangeListener;

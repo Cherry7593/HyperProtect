@@ -30,7 +30,7 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.RelationalDatabaseLock;
-import net.coreprotect.database.postgres.PostgresPurgeExecutor;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;

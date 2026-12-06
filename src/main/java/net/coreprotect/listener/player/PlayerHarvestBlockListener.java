@@ -13,7 +13,7 @@ import org.bukkit.event.player.PlayerHarvestBlockEvent;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.BlockUtils;
 

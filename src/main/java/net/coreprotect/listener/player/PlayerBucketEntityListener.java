@@ -10,7 +10,7 @@ import org.bukkit.event.player.PlayerBucketEntityEvent;
 
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.listener.entity.EntityDeathListener;
 
 public final class PlayerBucketEntityListener implements Listener {

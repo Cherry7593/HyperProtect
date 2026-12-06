@@ -1,0 +1,220 @@
+package top.minesunshineone.hyperprotect.database.postgres;
+
+import java.util.Locale;
+
+import net.coreprotect.database.DatabaseType;
+
+/**
+ * Proportional, self-adapting memory and concurrency configuration generator for PostgreSQL 17,
+ * TimescaleDB 2.18+, and HyperProtect's JVM-side caches/queues.
+ *
+ * <p>All values are derived via percentage/ratio formulas with explicit {@code clamp(val, min, max)}
+ * guardrails — never hardcoded to a single machine size.
+ */
+public final class PostgresTuningGenerator {
+
+    public static final long MIB = 1024L * 1024L;
+    public static final long GIB = 1024L * MIB;
+
+    public static final int DEFAULT_WRITE_POOL_SIZE = 4;
+    public static final int DEFAULT_READ_POOL_SIZE = 16;
+    public static final int DEFAULT_CONNECTION_RESERVE = 15;
+
+    private static final long MIN_WORK_MEM = 8L * MIB;
+    private static final long MAX_WORK_MEM = 64L * MIB;
+    private static final long MIN_MAINTENANCE_WORK_MEM = 256L * MIB;
+    private static final long MAX_MAINTENANCE_WORK_MEM = 2L * GIB;
+    private static final int MIN_CACHED_CHUNKS = 32;
+    private static final int MAX_CACHED_CHUNKS = 512;
+    private static final int MAX_OPEN_CHUNKS_CAP = 16;
+
+    public record TuningRecommendation(
+            long memoryBudgetBytes,
+            int dbCores,
+            DatabaseType backendMode,
+            long sharedBuffersBytes,
+            long effectiveCacheSizeBytes,
+            long workMemBytes,
+            long maintenanceWorkMemBytes,
+            int maxConnections,
+            int maxCachedChunksPerHypertable,
+            int maxOpenChunksPerInsert,
+            int maxParallelWorkersPerGather,
+            long recommendedHotWindowSeconds,
+            String recommendedHotWindowLabel) {
+
+        public int recommendedMaxLocksPerTransaction() {
+            return backendMode.isTimescaleDB()
+                    ? PostgresMaintenance.DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION
+                    : PostgresMaintenance.MIN_SAFE_MAX_LOCKS_PER_TRANSACTION;
+        }
+
+        public String toPostgresqlConfSnippet() {
+            StringBuilder conf = new StringBuilder(1024);
+            conf.append("# HyperProtect Auto-Generated PostgreSQL Configuration\n");
+            conf.append("# Mode: ").append(backendMode.getDisplayName())
+                    .append(" | Budget: ").append(formatPostgresSize(memoryBudgetBytes))
+                    .append(" | CPU Cores: ").append(dbCores).append('\n');
+            conf.append("shared_buffers = ").append(formatPostgresSize(sharedBuffersBytes)).append('\n');
+            conf.append("effective_cache_size = ").append(formatPostgresSize(effectiveCacheSizeBytes)).append('\n');
+            conf.append("work_mem = ").append(formatPostgresSize(workMemBytes)).append('\n');
+            conf.append("maintenance_work_mem = ").append(formatPostgresSize(maintenanceWorkMemBytes)).append('\n');
+            conf.append("max_connections = ").append(maxConnections).append('\n');
+            conf.append("max_locks_per_transaction = ").append(recommendedMaxLocksPerTransaction()).append('\n');
+            conf.append("max_parallel_workers_per_gather = ").append(maxParallelWorkersPerGather).append('\n');
+            conf.append("default_toast_compression = 'lz4'\n");
+            conf.append("wal_compression = 'lz4'\n");
+            conf.append("random_page_cost = 1.1\n");
+            conf.append("effective_io_concurrency = 200\n");
+            conf.append("checkpoint_completion_target = 0.9\n");
+            if (backendMode.isTimescaleDB()) {
+                conf.append("shared_preload_libraries = 'timescaledb'\n");
+                conf.append("timescaledb.enable_chunk_skipping = on\n");
+                conf.append("timescaledb.max_cached_chunks_per_hypertable = ").append(maxCachedChunksPerHypertable).append('\n');
+                conf.append("timescaledb.max_open_chunks_per_insert = ").append(maxOpenChunksPerInsert).append('\n');
+            }
+            conf.append("# Recommended uncompressed hot window: ").append(recommendedHotWindowLabel)
+                    .append(" (compress_after => ").append(recommendedHotWindowSeconds).append("s)\n");
+            return conf.toString();
+        }
+    }
+
+    public record PluginMemoryBudget(
+            long jvmMaxHeapBytes,
+            long queueMemoryBytes,
+            long cacheMemoryBytes,
+            long dedupCacheBytes,
+            int rollbackMaxInflightRows) {
+    }
+
+    private PostgresTuningGenerator() {
+        throw new IllegalStateException("Utility class");
+    }
+
+    /**
+     * Derives a PostgreSQL memory budget as a fraction of host RAM (clamped to >= 512 MB).
+     */
+    public static long deriveMemoryBudgetBytes(long totalHostMemoryBytes, double budgetFraction) {
+        if (totalHostMemoryBytes <= 0L) {
+            throw new IllegalArgumentException("totalHostMemoryBytes must be positive");
+        }
+        if (budgetFraction <= 0.0d || budgetFraction > 1.0d) {
+            throw new IllegalArgumentException("budgetFraction must be in (0, 1]");
+        }
+        return Math.max(512L * MIB, (long) (totalHostMemoryBytes * budgetFraction));
+    }
+
+    /**
+     * Computes a proportional PostgreSQL / TimescaleDB tuning profile for the given memory budget {@code M}
+     * (in bytes) and CPU core count.
+     */
+    public static TuningRecommendation compute(long memoryBudgetBytes, int dbCores, DatabaseType backendMode) {
+        return compute(memoryBudgetBytes, dbCores, DEFAULT_WRITE_POOL_SIZE, DEFAULT_READ_POOL_SIZE, backendMode);
+    }
+
+    public static TuningRecommendation compute(
+            long memoryBudgetBytes,
+            int dbCores,
+            int writePoolSize,
+            int readPoolSize,
+            DatabaseType backendMode) {
+        if (memoryBudgetBytes < 256L * MIB) {
+            throw new IllegalArgumentException("memoryBudgetBytes must be at least 256MB");
+        }
+        int safeCores = Math.max(1, dbCores);
+        int safeWritePool = Math.max(1, writePoolSize);
+        int safeReadPool = Math.max(1, readPoolSize);
+        DatabaseType resolvedMode = (backendMode != null && backendMode.isPostgreSQL())
+                ? backendMode
+                : DatabaseType.POSTGRESQL_TIMESCALEDB;
+
+        long sharedBuffers = roundToMiB((long) (memoryBudgetBytes * 0.32d));
+        long effectiveCacheSize = roundToMiB((long) (memoryBudgetBytes * 0.78d));
+        long workMem = roundToMiB(clampLong(memoryBudgetBytes / 512L, MIN_WORK_MEM, MAX_WORK_MEM));
+        long maintenanceWorkMem = roundToMiB(clampLong(memoryBudgetBytes / 16L, MIN_MAINTENANCE_WORK_MEM, MAX_MAINTENANCE_WORK_MEM));
+
+        int maxConnections = safeWritePool + safeReadPool + DEFAULT_CONNECTION_RESERVE;
+
+        double memoryGiB = (double) memoryBudgetBytes / (double) GIB;
+        int cachedChunks = clampInt((int) Math.round(memoryGiB * 8.0d), MIN_CACHED_CHUNKS, MAX_CACHED_CHUNKS);
+        int openChunks = Math.max(1, Math.min(MAX_OPEN_CHUNKS_CAP, cachedChunks / 4));
+        int parallelWorkersPerGather = clampInt(safeCores / 4, 1, 4);
+
+        long hotWindowSeconds;
+        String hotWindowLabel;
+        if (memoryBudgetBytes >= 16L * GIB) {
+            hotWindowSeconds = 86_400L; // 24h
+            hotWindowLabel = "24h";
+        }
+        else if (memoryBudgetBytes >= 12L * GIB) {
+            hotWindowSeconds = 64_800L; // 18h (12h-24h range)
+            hotWindowLabel = "12h-24h";
+        }
+        else {
+            hotWindowSeconds = 43_200L; // 12h
+            hotWindowLabel = "12h";
+        }
+
+        return new TuningRecommendation(
+                memoryBudgetBytes,
+                safeCores,
+                resolvedMode,
+                sharedBuffers,
+                effectiveCacheSize,
+                workMem,
+                maintenanceWorkMem,
+                maxConnections,
+                cachedChunks,
+                openChunks,
+                parallelWorkersPerGather,
+                hotWindowSeconds,
+                hotWindowLabel);
+    }
+
+    /**
+     * Computes proportional JVM-side plugin memory budgets based on {@code jvmMaxHeapBytes}
+     * ({@code Runtime.getRuntime().maxMemory()}).
+     */
+    public static PluginMemoryBudget computePluginMemoryBudget(long jvmMaxHeapBytes) {
+        return computePluginMemoryBudget(jvmMaxHeapBytes, 0.15d, 32L, 512L, 0.08d, 16L, 256L, 10_000);
+    }
+
+    public static PluginMemoryBudget computePluginMemoryBudget(
+            long jvmMaxHeapBytes,
+            double queuePercent,
+            long queueMinMb,
+            long queueMaxMb,
+            double cachePercent,
+            long cacheMinMb,
+            long cacheMaxMb,
+            int rollbackMaxInflightRows) {
+        long safeHeap = Math.max(256L * MIB, jvmMaxHeapBytes);
+        long queueBytes = clampLong((long) (safeHeap * (queuePercent / 100.0d)), queueMinMb * MIB, queueMaxMb * MIB);
+        long cacheBytes = clampLong((long) (safeHeap * (cachePercent / 100.0d)), cacheMinMb * MIB, cacheMaxMb * MIB);
+        long dedupBytes = DeduplicationStore.computeProportionalCacheBytes(safeHeap);
+        return new PluginMemoryBudget(safeHeap, queueBytes, cacheBytes, dedupBytes, Math.max(1000, rollbackMaxInflightRows));
+    }
+
+    /**
+     * Formats byte sizes in PostgreSQL {@code postgresql.conf} unit syntax ({@code MB} or {@code GB}).
+     */
+    public static String formatPostgresSize(long bytes) {
+        long mib = Math.max(1L, bytes / MIB);
+        if (mib >= 1024L && mib % 1024L == 0L) {
+            return (mib / 1024L) + "GB";
+        }
+        return String.format(Locale.ROOT, "%dMB", mib);
+    }
+
+    private static long roundToMiB(long bytes) {
+        return Math.max(MIB, ((bytes + (MIB / 2L)) / MIB) * MIB);
+    }
+
+    private static long clampLong(long value, long min, long max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+}

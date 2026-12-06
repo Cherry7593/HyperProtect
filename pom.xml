@@ -1,6 +1,6 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>net.coreprotect</groupId>
+  <groupId>top.minesunshineone</groupId>
   <artifactId>HyperProtect</artifactId>
   <version>26.12.1</version>
   <properties>
@@ -107,31 +107,31 @@
               <relocations>
                 <relocation>
                   <pattern>org.bstats</pattern>
-                  <shadedPattern>net.coreprotect.shaded.bstats</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.bstats</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>com.zaxxer</pattern>
-                  <shadedPattern>net.coreprotect</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.hikari</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>org.postgresql</pattern>
-                  <shadedPattern>net.coreprotect.shaded.postgresql</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.postgresql</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>com.github.benmanes.caffeine</pattern>
-                  <shadedPattern>net.coreprotect.shaded.caffeine</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.caffeine</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>io.airlift.compress</pattern>
-                  <shadedPattern>net.coreprotect.shaded.airlift.compress</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.airlift.compress</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>org.jctools</pattern>
-                  <shadedPattern>net.coreprotect.shaded.jctools</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.jctools</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>org.jspecify</pattern>
-                  <shadedPattern>net.coreprotect.shaded.jspecify</shadedPattern>
+                  <shadedPattern>top.minesunshineone.hyperprotect.shaded.jspecify</shadedPattern>
                 </relocation>
               </relocations>
             </configuration>

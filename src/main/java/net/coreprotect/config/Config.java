@@ -208,8 +208,8 @@ public class Config {
         HEADERS.put("database-type", new String[] { "# 数据库引擎：timescaledb | postgresql | mysql" });
         HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB 转冷压缩（不删历史）：auto 或固定期限，如 12h、3d" });
         HEADERS.put("table-prefix", new String[] { "# 数据表前缀" });
-        HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB 连接（密码留空时读取环境变量 COREPROTECT_MYSQL_PASSWORD）" });
-        HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 COREPROTECT_PG_PASSWORD）" });
+        HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）" });
+        HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）" });
         HEADERS.put("language", new String[] { "# 语言：zh-cn | zh-tw | en" });
         HEADERS.put("auto-purge", new String[] { "# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）" });
         HEADERS.put("check-updates", new String[] { "# 启动检查更新" });
@@ -286,7 +286,10 @@ public class Config {
         this.POSTGRES_DATABASE = this.getString("postgresql-database");
         this.POSTGRES_SCHEMA = this.getString("postgresql-schema", "public");
         this.POSTGRES_USERNAME = this.getCredentialString("postgresql-username");
-        String envPgPassword = System.getenv("COREPROTECT_PG_PASSWORD");
+        String envPgPassword = System.getenv("HYPERPROTECT_PG_PASSWORD");
+        if (envPgPassword == null || envPgPassword.isEmpty()) {
+            envPgPassword = System.getenv("COREPROTECT_PG_PASSWORD");
+        }
         this.POSTGRES_PASSWORD = (envPgPassword != null && !envPgPassword.isEmpty())
                 ? envPgPassword
                 : this.getCredentialString("postgresql-password");

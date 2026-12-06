@@ -6,7 +6,7 @@ import org.bukkit.entity.Entity;
 
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.utility.EntityUtils;
 

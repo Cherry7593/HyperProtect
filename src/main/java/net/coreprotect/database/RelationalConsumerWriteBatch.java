@@ -20,7 +20,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.ConfigHandler.ActiveMappingTransaction;
 import net.coreprotect.config.ConfigHandler.StagedMappingEntry;
 import net.coreprotect.consumer.Consumer;
-import net.coreprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.database.statement.UserStatement.Identity;

@@ -11,7 +11,7 @@ import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.lookup.ChestTransactionLookup;
 import net.coreprotect.database.statement.EntitySpawnStatement;
-import net.coreprotect.farm.MachineContainerCoalescer;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.lookup.LookupSession;

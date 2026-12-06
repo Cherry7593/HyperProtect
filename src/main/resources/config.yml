@@ -8,7 +8,7 @@ table-prefix: hp_
 # 数据库连接池最大连接数
 maximum-pool-size: 10
 
-# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 COREPROTECT_PG_PASSWORD）
+# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）
 postgresql-host: 127.0.0.1
 postgresql-port: 5432
 postgresql-database: hyperprotect
@@ -21,7 +21,7 @@ postgresql-sslmode: prefer
 # TimescaleDB 转冷压缩期限（不删历史）：auto 按近一天的数据量和数据库内存调整；也可填 12h、3d。
 timescaledb-hot-window: auto
 
-# MySQL / MariaDB 连接（密码留空时读取环境变量 COREPROTECT_MYSQL_PASSWORD）
+# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）
 mysql-host: 127.0.0.1
 mysql-port: 3306
 mysql-database: database

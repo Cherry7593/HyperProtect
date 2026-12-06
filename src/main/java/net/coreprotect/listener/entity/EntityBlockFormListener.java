@@ -14,8 +14,8 @@ import org.bukkit.event.block.EntityBlockFormEvent;
 
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.farm.FarmControlConfig;
-import net.coreprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 
 public final class EntityBlockFormListener implements Listener {
 

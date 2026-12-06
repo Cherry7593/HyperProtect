@@ -7,7 +7,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 
 import io.papermc.paper.event.entity.ItemTransportingEntitySortEvent;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 
 public final class CopperGolemSortListener implements Listener {
 

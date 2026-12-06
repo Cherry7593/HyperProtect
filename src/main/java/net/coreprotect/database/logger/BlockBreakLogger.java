@@ -13,7 +13,7 @@ import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.statement.BlockStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.event.CoreProtectPreLogEvent;
-import net.coreprotect.integration.craftengine.CraftEngineFurnitureData;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineFurnitureData;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.utility.BlockTypeUtils;

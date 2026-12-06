@@ -6,7 +6,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.sql.*;
 import java.util.*;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.database.postgres.*;
+import top.minesunshineone.hyperprotect.database.postgres.*;
 import net.coreprotect.model.action.*;
 import net.coreprotect.model.lookup.*;
 import org.junit.jupiter.api.Tag;

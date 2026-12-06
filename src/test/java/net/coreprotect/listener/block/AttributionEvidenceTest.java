@@ -97,9 +97,9 @@ class AttributionEvidenceTest {
 
     @Test
     void bedMatchesItsOwnHeadInSameTickOnly() {
-        var prev = net.coreprotect.farm.FarmControlConfig.active();
-        net.coreprotect.farm.FarmControlConfig.setActive(
-                net.coreprotect.farm.FarmControlConfig.defaults().toBuilder().explosionPlayerAttribution(true).build());
+        var prev = top.minesunshineone.hyperprotect.farm.FarmControlConfig.active();
+        top.minesunshineone.hyperprotect.farm.FarmControlConfig.setActive(
+                top.minesunshineone.hyperprotect.farm.FarmControlConfig.defaults().toBuilder().explosionPlayerAttribution(true).build());
         try {
             World world = mock(World.class);
             when(world.getUID()).thenReturn(UUID.randomUUID());
@@ -126,7 +126,7 @@ class AttributionEvidenceTest {
             assertNull(BlockExplodeListener.consumeBlockDetonator(head));
         }
         finally {
-            net.coreprotect.farm.FarmControlConfig.setActive(prev);
+            top.minesunshineone.hyperprotect.farm.FarmControlConfig.setActive(prev);
         }
     }
 }

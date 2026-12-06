@@ -45,7 +45,7 @@ postgresql-host: 127.0.0.1
 postgresql-port: 5432
 postgresql-database: hyperprotect
 postgresql-username: hyperprotect
-postgresql-password: "" # or COREPROTECT_PG_PASSWORD env var
+postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 ```
 
 3. For **TimescaleDB**, enable the extension on your target database before first startup:

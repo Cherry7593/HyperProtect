@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 import net.coreprotect.command.parser.ActionParser;
 import net.coreprotect.command.parser.TimeParser;
 import net.coreprotect.database.DatabaseType;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.language.LanguageService;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.action.SessionActions;

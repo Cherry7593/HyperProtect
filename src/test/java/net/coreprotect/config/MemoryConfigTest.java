@@ -13,8 +13,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import net.coreprotect.consumer.BoundedDiskSpillQueue;
-import net.coreprotect.database.postgres.DeduplicationStore;
-import net.coreprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.thread.CacheHandler;
 
 class MemoryConfigTest {

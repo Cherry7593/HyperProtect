@@ -14,7 +14,7 @@ import java.util.Map;
 import org.bukkit.Material;
 
 import net.coreprotect.config.Config;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.MaterialUtils;

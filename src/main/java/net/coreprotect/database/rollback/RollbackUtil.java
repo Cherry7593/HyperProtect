@@ -39,7 +39,7 @@ import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.Lookup;
 import net.coreprotect.database.statement.BlockStatement;
-import net.coreprotect.integration.craftengine.CraftEngineBridge;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.model.item.ItemTransactionActions;
 import net.coreprotect.utility.AttributeUtils;

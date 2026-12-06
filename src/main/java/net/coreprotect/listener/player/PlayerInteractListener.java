@@ -50,7 +50,7 @@ import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.block.CampfireStartListener;
 import net.coreprotect.listener.player.inspector.BlockInspector;
@@ -191,8 +191,8 @@ public final class PlayerInteractListener implements Listener {
             return;
         }
 
-        if (net.coreprotect.integration.craftengine.CraftEngineBridge.isWithinRecentInspectWindow(player.getUniqueId())
-                || (event.getClickedBlock() != null && net.coreprotect.integration.craftengine.CraftEngineBridge.isCustomBlock(event.getClickedBlock()))) {
+        if (top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge.isWithinRecentInspectWindow(player.getUniqueId())
+                || (event.getClickedBlock() != null && top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge.isCustomBlock(event.getClickedBlock()))) {
             event.setCancelled(true);
             return;
         }
