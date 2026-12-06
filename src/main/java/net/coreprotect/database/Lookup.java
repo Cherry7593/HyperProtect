@@ -309,6 +309,45 @@ public class Lookup extends Queue {
         return newList;
     }
 
+    public static final long[] GLOBAL_STEPPED_PROBE_WINDOWS_SECONDS = {
+            300L,           // 5m
+            86_400L,        // 24h
+            7L * 86_400L,   // 7d
+            30L * 86_400L,  // 30d
+            180L * 86_400L  // 180d
+    };
+
+    public static final long[] DEFAULT_STEPPED_PROBE_WINDOWS_SECONDS = {
+            86_400L,        // 24h
+            7L * 86_400L,   // 7d
+            30L * 86_400L,  // 30d
+            180L * 86_400L  // 180d
+    };
+
+    /**
+     * Computes strictly descending recent probe start timestamps ({@code [5m ->] 24h -> 7d -> 30d -> 180d})
+     * that are strictly newer than {@code Math.max(0L, existingMinTime)}.
+     *
+     * <p>Callers iterate these lower bounds from narrowest to widest and fall back to {@code existingMinTime}
+     * (unbounded / full requested range) if none of the recent windows satisfy the page/limit.
+     */
+    public static long[] steppedProbeStarts(long anchorSeconds, long existingMinTime, boolean includeFiveMinuteTier) {
+        if (anchorSeconds <= 0L) {
+            return new long[0];
+        }
+        long floor = Math.max(0L, existingMinTime);
+        long[] windows = includeFiveMinuteTier ? GLOBAL_STEPPED_PROBE_WINDOWS_SECONDS : DEFAULT_STEPPED_PROBE_WINDOWS_SECONDS;
+        long[] starts = new long[windows.length];
+        int count = 0;
+        for (long windowSeconds : windows) {
+            long candidate = anchorSeconds - windowSeconds;
+            if (candidate > floor) {
+                starts[count++] = candidate;
+            }
+        }
+        return count == starts.length ? starts : java.util.Arrays.copyOf(starts, count);
+    }
+
     public static LookupPage detailPage(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
             List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actions,
             EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
@@ -322,10 +361,10 @@ public class Lookup extends Queue {
                 true, entityContainerId, rollbackState, cursor, worldId, value -> source[0] = value, entitySpawnCache);
         List<Object[]> raw = null;
         // Chronological top-N on partitioned PostgreSQL 17 / compressed TimescaleDB hypertables can lock
-        // and scan all historical chunks even when the newest rows already fill the requested page. Probe a
-        // narrow recent suffix first (5 min for global high-volume unfiltered, 24h for spatial/filtered lookups):
-        // a full page (> size rows, even after OFFSET) is mathematically guaranteed to be the exact global top-N.
-        // Sparse/old areas fall back seamlessly to the original bounds while reusing pre-resolved entity spawns.
+        // and scan all historical chunks even when the newest rows already fill the requested page. Probe
+        // stepped recent suffixes first ([5m ->] 24h -> 7d -> 30d -> 180d -> full): a full page (> size rows,
+        // even after OFFSET) is mathematically guaranteed to be the exact global top-N. Sparse/old areas
+        // smoothly expand all the way to the original bounds while reusing pre-resolved entity spawns.
         DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
         boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
                 && LookupRaw.useRollbackStateTable(dbType);
@@ -335,15 +374,14 @@ public class Lookup extends Queue {
             boolean isGlobalUnfiltered = isGlobalUnfilteredProbe(actions, checkUsers, restrictList, messageFilters,
                     radius, restrictWorld, worldId, entityContainerId, rollbackState);
             long anchor = cursor != null ? cursor.getTime() : endTime > 0 ? endTime : System.currentTimeMillis() / 1000L;
-            long probeWindowSeconds = isGlobalUnfiltered ? 300L : 86_400L;
-            long probeStart = anchor - probeWindowSeconds;
-            if (probeStart > Math.max(0L, startTime)) {
+            for (long probeStart : steppedProbeStarts(anchor, startTime, isGlobalUnfiltered)) {
                 source[0] = 0;
                 raw = fetch.apply(probeStart);
                 hasQueryResult(raw, true);
-                if (raw.size() <= size) {
-                    raw = null;
+                if (raw.size() > size) {
+                    break;
                 }
+                raw = null;
             }
         }
         if (raw == null) {

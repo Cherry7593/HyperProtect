@@ -372,6 +372,135 @@ class PostgresCoreProtectApiQueryTest {
         assertEquals(QueryGuard.DEFAULT_FETCH_SIZE, fetchSizeSet.get());
     }
 
+    @Test
+    void lookupFilterUsesParameterizedPgAnyAndEliminatesCoalesceDataOnPostgres() throws Exception {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        Class<?> filterClass = Class.forName("net.coreprotect.api.LookupFilter");
+        java.lang.reflect.Method forTest = filterClass.getDeclaredMethod("forTest",
+                Integer.class, int.class, Integer.class, RollbackState.class,
+                Location.class, Integer.class, int.class, int.class, int.class,
+                List.class, List.class, java.util.Map.class, String.class, String.class, boolean.class);
+        forTest.setAccessible(true);
+
+        java.util.Map<Integer, org.bukkit.Material> matTypes = java.util.Map.of(
+                1, org.bukkit.Material.STONE,
+                2, org.bukkit.Material.DIAMOND_ORE,
+                3, org.bukkit.Material.GOLD_ORE);
+        Object filter = forTest.invoke(null,
+                null, 0, null, RollbackState.ANY,
+                null, 1, 0, 0, 20,
+                List.of(org.bukkit.Material.STONE, org.bukkit.Material.DIAMOND_ORE, org.bukkit.Material.GOLD_ORE),
+                List.of(),
+                matTypes,
+                "10,20,30",
+                "40,50",
+                true);
+
+        java.lang.reflect.Method buildBlock = BlockAPI.class.getDeclaredMethod(
+                "buildBlockLookupQuery", filterClass, LookupOptions.class, boolean.class, TablePrefix.class, DatabaseType.class);
+        buildBlock.setAccessible(true);
+        LookupOptions opts = LookupOptions.builder().limit(0, 20).build();
+
+        LookupRaw.BoundSql pgBound = (LookupRaw.BoundSql) buildBlock.invoke(
+                null, filter, opts, true, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        String pgSql = pgBound.sql();
+        assertTrue(pgSql.contains("\"user\" = ANY(?::int[])"), "PG user include must use = ANY(?::int[]): " + pgSql);
+        assertTrue(pgSql.contains("NOT (\"user\" = ANY(?::int[]))"), "PG user exclude must use NOT (= ANY(?::int[])): " + pgSql);
+        assertTrue(pgSql.contains("type = ANY(?::int[])"), "PG material include must use = ANY(?::int[]): " + pgSql);
+        assertTrue(pgSql.contains("data NOT BETWEEN 1 AND 6"), "PG stone filter must avoid COALESCE(data, 0): " + pgSql);
+        assertFalse(pgSql.contains("COALESCE(data"), pgSql);
+        assertFalse(pgSql.contains("IN (10,20,30)"), pgSql);
+        assertFalse(pgSql.contains("IN (2,3)"), pgSql);
+
+        // MySQL keeps COALESCE(data,0) for legacy nullable columns
+        LookupRaw.BoundSql mysqlBound = (LookupRaw.BoundSql) buildBlock.invoke(
+                null, filter, opts, true, TablePrefix.of("co_"), DatabaseType.MYSQL);
+        assertTrue(mysqlBound.sql().contains("COALESCE(data,0) NOT BETWEEN 1 AND 6"), mysqlBound.sql());
+    }
+
+    @Test
+    void entityApiAvoidsEntityMapSubqueryOnPostgresAndUsesParameterizedAny() {
+        ConfigHandler.entities.put("creeper", 101);
+        ConfigHandler.entities.put("zombie", 102);
+        try {
+            TablePrefix prefix = TablePrefix.of("hp_");
+            LookupOptions opts = LookupOptions.builder()
+                    .time(3600)
+                    .includeEntities(List.of(org.bukkit.entity.EntityType.CREEPER, org.bukkit.entity.EntityType.ZOMBIE))
+                    .excludeEntities(List.of(org.bukkit.entity.EntityType.PLAYER))
+                    .limit(0, 25)
+                    .build();
+
+            LookupRaw.BoundSql pgSql = EntityAPI.buildEntityLookupSql(
+                    opts, null, null, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertFalse(pgSql.sql().contains("hp_entity_map"), "PG EntityAPI must resolve entity IDs in Java instead of subquery: " + pgSql.sql());
+            assertTrue(pgSql.sql().contains("entity_rows.type = ANY(?::int[])"), pgSql.sql());
+            assertTrue(pgSql.sql().contains("AND NOT (entity_rows.action = ? AND entity_rows.type = 0)"), pgSql.sql());
+
+            // MySQL retains entity_map subquery
+            LookupRaw.BoundSql mysqlSql = EntityAPI.buildEntityLookupSql(
+                    opts, null, null, TablePrefix.of("co_"), DatabaseType.MYSQL);
+            assertTrue(mysqlSql.sql().contains("co_entity_map"), mysqlSql.sql());
+        }
+        finally {
+            ConfigHandler.entities.remove("creeper");
+            ConfigHandler.entities.remove("zombie");
+        }
+    }
+
+    @Test
+    void containerLookupProjectsBlockTimeAndLookupFilterSteppedProbesExpandCleanly() throws Exception {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        LookupOptions opts = LookupOptions.builder()
+                .radius(mockLocation(10, 64, 20), 10)
+                .limit(0, 10)
+                .build();
+        LookupRaw.BoundSql containerSql = BlockAPI.buildContainerLookupSql(
+                opts, null, 1, prefix, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(containerSql.sql().contains(",0 AS block_rowid,0 AS block_time FROM "), containerSql.sql());
+        assertTrue(containerSql.sql().contains(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time FROM "), containerSql.sql());
+
+        // Verify LookupFilter.executeWithSteppedProbe expands 24h -> 7d -> stops on tier 2 when targetCount met
+        Class<?> filterClass = Class.forName("net.coreprotect.api.LookupFilter");
+        Class<?> readerClass = Class.forName("net.coreprotect.api.LookupFilter$TypedReader");
+        java.lang.reflect.Method fromTestOptions = filterClass.getDeclaredMethod(
+                "fromTestOptions", LookupOptions.class, Integer.class, Integer.class, java.util.Map.class);
+        fromTestOptions.setAccessible(true);
+        java.lang.reflect.Method getCheckTime = filterClass.getDeclaredMethod("getCheckTime");
+        getCheckTime.setAccessible(true);
+        java.lang.reflect.Method executeWithSteppedProbe = filterClass.getDeclaredMethod(
+                "executeWithSteppedProbe", Connection.class, filterClass, LookupOptions.class,
+                DatabaseType.class, long.class, readerClass, List.class);
+        executeWithSteppedProbe.setAccessible(true);
+
+        Object unboundedFilter = fromTestOptions.invoke(null, opts, null, 1, java.util.Collections.emptyMap());
+        List<Integer> observedCheckTimes = new java.util.ArrayList<>();
+        Object reader = Proxy.newProxyInstance(
+                readerClass.getClassLoader(),
+                new Class<?>[] { readerClass },
+                (proxy, method, args) -> {
+                    if ("read".equals(method.getName())) {
+                        int ct = (Integer) getCheckTime.invoke(args[1]);
+                        observedCheckTimes.add(ct);
+                        @SuppressWarnings("unchecked")
+                        List<String> out = (List<String>) args[3];
+                        int rowsToEmit = observedCheckTimes.size() == 2 ? 10 : 3;
+                        for (int i = 0; i < rowsToEmit; i++) {
+                            out.add("row-" + i);
+                        }
+                    }
+                    return null;
+                });
+
+        List<String> out = new java.util.ArrayList<>();
+        long now = 1_800_000_000L;
+        executeWithSteppedProbe.invoke(null, null, unboundedFilter, opts, DatabaseType.POSTGRESQL_TIMESCALEDB, now, reader, out);
+        assertEquals(10, out.size());
+        assertEquals(2, observedCheckTimes.size(), "Must stop at 7d tier when limit=10 rows found: " + observedCheckTimes);
+        assertEquals((int) (now - 86_400L), observedCheckTimes.get(0));
+        assertEquals((int) (now - 7L * 86_400L), observedCheckTimes.get(1));
+    }
+
     private static Connection recordingEmptyQueryConnection(List<String> preparedSqls) {
         java.sql.ResultSet emptyRs = (java.sql.ResultSet) Proxy.newProxyInstance(
                 java.sql.ResultSet.class.getClassLoader(),

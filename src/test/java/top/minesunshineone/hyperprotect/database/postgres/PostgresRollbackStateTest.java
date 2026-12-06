@@ -137,4 +137,30 @@ class PostgresRollbackStateTest {
         verify(ps).setLong(2, 1_600_000_000L);
         verify(ps).setLong(3, 1_700_000_000L);
     }
+
+    @Test
+    void applyByRowIdsWithTimeBoundsPushesTimeBetweenForPrimaryKeyChunkPruning() throws SQLException {
+        Connection conn = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        java.sql.Array sqlArray = mock(java.sql.Array.class);
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(conn.createArrayOf(org.mockito.ArgumentMatchers.eq("bigint"), org.mockito.ArgumentMatchers.any(Object[].class))).thenReturn(sqlArray);
+        when(ps.executeUpdate()).thenReturn(2);
+
+        int updated = PostgresRollbackState.applyByRowIds(
+                conn, "hp_", PostgresRollbackState.TABLE_BLOCK, 1,
+                List.of(1001L, 1002L), 1_700_000_000L, 1_700_000_120L, 1_700_000_999L);
+
+        assertEquals(2, updated);
+        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(conn).prepareStatement(sqlCaptor.capture());
+        String sql = sqlCaptor.getValue();
+        assertTrue(sql.contains("FROM hp_block WHERE time BETWEEN ? AND ? AND rowid=ANY(?::bigint[])"), sql);
+        verify(ps).setShort(1, PostgresRollbackState.TABLE_BLOCK);
+        verify(ps).setShort(2, (short) 1);
+        verify(ps).setLong(3, 1_700_000_000L);
+        verify(ps).setLong(4, 1_700_000_120L);
+        verify(ps).setArray(5, sqlArray);
+        verify(sqlArray).free();
+    }
 }

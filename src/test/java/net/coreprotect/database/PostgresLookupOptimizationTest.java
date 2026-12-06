@@ -612,8 +612,9 @@ class PostgresLookupOptimizationTest {
             assertTrue(executedSqlsHit.stream().filter(s -> s.contains("FROM hp_block ")).findFirst().orElse("").contains("AND time > ?"),
                     "Spatial probe query must apply time > probeStart for TimescaleDB chunk pruning");
 
-            // Case 2: Recent 24h probe returns 2 rows (<= page size 4) -> seamlessly falls back to full history
-            // AND reuses pre-resolved entity spawns (only 1 hp_entity_spawn query, NOT 2)!
+            // Case 2: Stepped expansion (24h -> 7d -> 30d -> 180d -> full):
+            // 2a: Sparse across all recent windows -> steps 24h -> 7d -> 30d -> 180d -> full (5 calls)
+            // AND reuses pre-resolved entity spawns (only 1 hp_entity_spawn query, NOT 5)!
             Connection connMiss = mock(Connection.class);
             Statement stmtMiss = mock(Statement.class);
             when(stmtMiss.getConnection()).thenReturn(connMiss);
@@ -634,7 +635,7 @@ class PostgresLookupOptimizationTest {
                 else {
                     int call = mainCallCount.incrementAndGet();
                     mainSqlsMiss.add(sql);
-                    int rowsToReturn = (call == 1) ? 2 : 3;
+                    int rowsToReturn = (call == 5) ? 3 : 2;
                     AtomicInteger rowNum = new AtomicInteger(0);
                     when(rs.next()).thenAnswer(r -> rowNum.incrementAndGet() <= rowsToReturn);
                     when(rs.getInt("tbl")).thenReturn(0);
@@ -664,10 +665,59 @@ class PostgresLookupOptimizationTest {
                     null, LookupRollbackState.ANY, null, 1, 1);
 
             assertEquals(3, missPage.getRows().size());
-            assertEquals(2, mainSqlsMiss.size(), "Sparse 24h probe must fall back to unrestricted history query");
-            assertEquals(1, spawnCallCount.get(), "Probe miss must reuse pre-resolved hp_entity_spawn without re-querying");
+            assertEquals(5, mainSqlsMiss.size(), "Sparse spatial probe must step 24h -> 7d -> 30d -> 180d -> full");
+            assertEquals(1, spawnCallCount.get(), "Stepped probes must reuse pre-resolved hp_entity_spawn without re-querying");
             assertTrue(mainSqlsMiss.get(0).contains("AND time > ?"));
-            assertFalse(mainSqlsMiss.get(1).contains("AND time > ?"));
+            assertTrue(mainSqlsMiss.get(3).contains("AND time > ?"));
+            assertFalse(mainSqlsMiss.get(4).contains("AND time > ?"));
+
+            // 2b: Early stop at tier 2 (7d) when 24h is sparse (2 rows) but 7d fills > page size (5 rows)
+            Connection connStepHit = mock(Connection.class);
+            Statement stmtStepHit = mock(Statement.class);
+            when(stmtStepHit.getConnection()).thenReturn(connStepHit);
+            when(stmtStepHit.getQueryTimeout()).thenReturn(20);
+            when(connStepHit.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> mock(Array.class));
+            AtomicInteger stepCall = new AtomicInteger(0);
+            when(connStepHit.prepareStatement(anyString())).thenAnswer(inv -> {
+                String sql = inv.getArgument(0);
+                PreparedStatement ps = mock(PreparedStatement.class);
+                ResultSet rs = mock(ResultSet.class);
+                if (sql.contains("FROM hp_entity_spawn")) {
+                    when(rs.next()).thenReturn(false);
+                }
+                else {
+                    int call = stepCall.incrementAndGet();
+                    int rowsToReturn = (call == 2) ? 5 : 2;
+                    AtomicInteger rowNum = new AtomicInteger(0);
+                    when(rs.next()).thenAnswer(r -> rowNum.incrementAndGet() <= rowsToReturn);
+                    when(rs.getInt("tbl")).thenReturn(0);
+                    when(rs.getLong("id")).thenAnswer(r -> 700L - rowNum.get());
+                    when(rs.getLong("time")).thenAnswer(r -> 1_790_000_000L - rowNum.get());
+                    when(rs.getInt("user")).thenReturn(77);
+                    when(rs.getInt("action")).thenReturn(LookupActions.BLOCK_PLACE);
+                    when(rs.getInt("effective_rolled_back")).thenReturn(0);
+                    when(rs.getInt("type")).thenReturn(1);
+                    when(rs.getInt("x")).thenReturn(105);
+                    when(rs.getInt("y")).thenReturn(64);
+                    when(rs.getInt("z")).thenReturn(205);
+                    when(rs.getInt("wid")).thenReturn(1);
+                    when(rs.getInt("data")).thenReturn(0);
+                    when(rs.getInt("amount")).thenReturn(-1);
+                    when(rs.getInt("entity_spawn_rowid")).thenReturn(0);
+                }
+                when(ps.executeQuery()).thenReturn(rs);
+                return ps;
+            });
+
+            LookupPage stepHitPage = Lookup.detailPage(
+                    stmtStepHit, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                    List.of(), EntityActionFilter.DEFAULT, List.of(),
+                    EntityLookupContext.legacy(Set.of(), Set.of()),
+                    null, RADIUS_5, new Long[5], 0L, 0L, 0, 4, true,
+                    null, LookupRollbackState.ANY, null, 1, 1);
+            assertEquals(4, stepHitPage.getRows().size());
+            assertNotNull(stepHitPage.getNextCursor());
+            assertEquals(2, stepCall.get(), "Must stop immediately at 7d tier (call 2) without scanning 30d/180d/full");
 
             // Case 3: Native PG 17 with direct offset > 0 jump ALSO probes recent window!
             ConfigHandler.databaseType = DatabaseType.POSTGRESQL;
@@ -1280,5 +1330,225 @@ class PostgresLookupOptimizationTest {
         finally {
             ConfigHandler.databaseType = prevType;
         }
+    }
+
+    @Test
+    void steppedProbeStartsComputeExpectedTiersAndRespectExistingLowerBound() {
+        long anchor = 1_800_000_000L;
+        long[] globalTiers = Lookup.steppedProbeStarts(anchor, 0L, true);
+        assertArrayEquals(new long[] {
+                anchor - 300L,
+                anchor - 86_400L,
+                anchor - 7L * 86_400L,
+                anchor - 30L * 86_400L,
+                anchor - 180L * 86_400L
+        }, globalTiers);
+
+        long[] defaultTiers = Lookup.steppedProbeStarts(anchor, 0L, false);
+        assertArrayEquals(new long[] {
+                anchor - 86_400L,
+                anchor - 7L * 86_400L,
+                anchor - 30L * 86_400L,
+                anchor - 180L * 86_400L
+        }, defaultTiers);
+
+        // When caller already bounded startTime to 10 days ago, only 24h and 7d tiers are strictly newer
+        long[] narrowed = Lookup.steppedProbeStarts(anchor, anchor - 10L * 86_400L, false);
+        assertArrayEquals(new long[] {
+                anchor - 86_400L,
+                anchor - 7L * 86_400L
+        }, narrowed);
+    }
+
+    @Test
+    void coveringGridIndexSpatialPredicateUsesRangeForRadiusAndExactEqualityForPoint() {
+        // 1. Exact single-block point lookup on grid-indexed table keeps x = ? AND z = ? AND y = ?
+        LookupRaw.BoundSql exactPoint = LookupRaw.buildSpatialPredicate(
+                "block", 1, 100, 100, 64, 64, -200, -200, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertEquals("wid = ? AND x = ? AND z = ? AND y = ? AND grid_x = ? AND grid_z = ?", exactPoint.sql());
+        assertEquals(List.of(1, 100, -200, 64, 0, -2), exactPoint.parameters());
+
+        // 2. Small radius (r:5 -> span 11 <= 21) on grid-indexed tables emits clean range + grid bounds (no Cartesian x = ANY)
+        for (String gridTable : List.of("block", "container", "item", "entity_container")) {
+            LookupRaw.BoundSql radiusBound = LookupRaw.buildSpatialPredicate(
+                    gridTable, 1, 100, 110, 60, 70, 200, 210, DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertEquals("wid = ? AND x >= ? AND x <= ? AND z >= ? AND z <= ? AND y >= ? AND y <= ? AND grid_x = ? AND grid_z = ?",
+                    radiusBound.sql(), "Expected covering _grid_idx range SQL for " + gridTable);
+            assertFalse(radiusBound.sql().contains("x = ANY"), radiusBound.sql());
+            assertFalse(radiusBound.sql().contains("z = ANY"), radiusBound.sql());
+        }
+
+        // 3. Non-grid PG table (sign) and MySQL still use discrete small-radius IN/ANY
+        LookupRaw.BoundSql pgSignSmall = LookupRaw.buildSpatialPredicate(
+                "sign", 1, 10, 12, 64, 64, 20, 22, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgSignSmall.sql().contains("x = ANY(?::int[]) AND z = ANY(?::int[])"), pgSignSmall.sql());
+        assertFalse(pgSignSmall.sql().contains("grid_x"), pgSignSmall.sql());
+    }
+
+    @Test
+    void pgTrgmSubstringWildcardMessageSearchEmitsIlikeAndPreservesPrefixIndex() {
+        List<String> pgSubBindings = new ArrayList<>();
+        String pgSub = LookupRaw.appendMessageFilters("", List.of("*diamond*"), List.of("*spam*"), "chat",
+                pgSubBindings, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgSub.contains("message ILIKE ? ESCAPE '~'"), pgSub);
+        assertTrue(pgSub.contains("message NOT ILIKE ? ESCAPE '~'"), pgSub);
+        assertFalse(pgSub.contains("LEFT(message"), "Substring search must hit pg_trgm GIN, not LEFT(message,64): " + pgSub);
+        assertEquals(List.of("%diamond%", "%spam%"), pgSubBindings);
+
+        // Leading-only wildcard *keyword also becomes %keyword%
+        List<String> pgLeadBindings = new ArrayList<>();
+        String pgLead = LookupRaw.appendMessageFilters("", List.of("*secret"), List.of(), "command",
+                pgLeadBindings, DatabaseType.POSTGRESQL);
+        assertTrue(pgLead.contains("message ILIKE ? ESCAPE '~'"), pgLead);
+        assertEquals(List.of("%secret%"), pgLeadBindings);
+
+        // MySQL wildcard uses LIKE with %keyword%
+        List<String> mysqlBindings = new ArrayList<>();
+        String mysqlSub = LookupRaw.appendMessageFilters("", List.of("*diamond*"), List.of(), "chat",
+                mysqlBindings, DatabaseType.MYSQL);
+        assertTrue(mysqlSub.contains("message LIKE ? ESCAPE '~'"), mysqlSub);
+        assertEquals(List.of("%diamond%"), mysqlBindings);
+    }
+
+    @Test
+    void snapshotBatchQueryPushesTimeBetweenForChunkPruningAndFallsBackCleanly() {
+        LookupRaw.BoundSql bounded = LookupRaw.buildSnapshotBatchQuery(
+                "block", 0, "rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back",
+                new long[] { 101L, 102L }, true, 1_700_000_000L, 1_700_000_500L, false, false,
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(bounded.sql().contains("FROM hp_block WHERE time BETWEEN ? AND ? AND rowid = ANY(?::bigint[])"), bounded.sql());
+        assertEquals(1_700_000_000L, bounded.parameters().get(0));
+        assertEquals(1_700_000_500L, bounded.parameters().get(1));
+
+        // Sign snapshot also includes time BETWEEN
+        LookupRaw.BoundSql boundedSign = LookupRaw.buildSnapshotBatchQuery(
+                "sign", 0, "rowid as id,time,\"user\",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,0 as rolled_back",
+                new long[] { 55L }, true, 1_700_000_100L, 1_700_000_200L, false, true,
+                PREFIX, DatabaseType.POSTGRESQL);
+        assertTrue(boundedSign.sql().contains("FROM hp_sign WHERE time BETWEEN ? AND ? AND rowid = ?"), boundedSign.sql());
+
+        // Unknown time bounds fallback omits time BETWEEN
+        LookupRaw.BoundSql untimed = LookupRaw.buildSnapshotBatchQuery(
+                "block", 0, "rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back",
+                new long[] { 101L, 102L }, false, 0L, 0L, false, false,
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertFalse(untimed.sql().contains("time BETWEEN"), untimed.sql());
+        assertTrue(untimed.sql().contains("WHERE rowid = ANY(?::bigint[])"), untimed.sql());
+    }
+
+    @Test
+    void reusableEntityLookupContextEliminatesDuplicateEntitySpawnSqlQuery() throws Exception {
+        Connection mockConn = mock(Connection.class);
+        UUID insideUuid = UUID.randomUUID();
+        UUID outsideUuid = UUID.randomUUID();
+        EntityLookupContext reusable = EntityLookupContext.reusable(
+                Set.of(), Set.of(),
+                List.of(
+                        new EntityLookupContext.Row(101, Long.valueOf(50001L), 1_700_001_000L, insideUuid, 1, 105.0, 64.0, 205.0),
+                        new EntityLookupContext.Row(102, Long.valueOf(50002L), 1_700_002_000L, outsideUuid, 1, 999.0, 64.0, 999.0)
+                ));
+
+        LookupRaw.BoundSql bound = LookupRaw.buildLookupSql(
+                mockConn, null, List.of(), List.of("#global"), List.of(), Map.of(), List.of(),
+                List.of(), EntityActionFilter.DEFAULT, List.of(),
+                reusable, null, RADIUS_5, 0L, 0L,
+                LookupRaw.QueryOptions.rows(LookupRaw.QueryMode.ROWS, 0, 5, true, true, null, LookupRollbackState.ANY, null, 1),
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+
+        // ZERO queries executed against hp_entity_spawn!
+        verify(mockConn, never()).prepareStatement(anyString());
+        assertFalse(bound.sql().contains("hp_entity_spawn"), bound.sql());
+        assertEquals(2, countOccurrences(bound.sql(), "FROM hp_block "), bound.sql());
+        assertTrue(bound.parameters().contains(50001L), "Inside entity block_rowid must be included");
+        assertFalse(bound.parameters().contains(50002L), "Outside entity block_rowid must be filtered out");
+    }
+
+    @Test
+    void keysetHistoryStackServesPreviousAndRevisitedPagesAndInvalidatesOnNewLookup() {
+        StandardLookupThread.clearCursorHistoryForTesting();
+        try {
+            int branch = 42;
+            int pageSize = 4;
+            long gen = 1L;
+            String player = "cursor_stack_tester";
+
+            LookupCursor c1 = new LookupCursor(1, pageSize, 1_700_000_900L, 0, 900L, true, 5L, branch);
+            LookupCursor c2 = new LookupCursor(2, pageSize, 1_700_000_800L, 0, 800L, true, 9L, branch);
+            LookupCursor c3 = new LookupCursor(3, pageSize, 1_700_000_700L, 0, 700L, true, 13L, branch);
+
+            net.coreprotect.model.lookup.LookupSession s1 = new net.coreprotect.model.lookup.LookupSession(null, new Long[] { 0L, 0L, 0L, 1L, 5L }, c1, 1L, null);
+            net.coreprotect.model.lookup.LookupSession s2 = new net.coreprotect.model.lookup.LookupSession(null, new Long[] { 0L, 0L, 0L, 1L, 9L }, c2, 2L, null);
+            net.coreprotect.model.lookup.LookupSession s3 = new net.coreprotect.model.lookup.LookupSession(null, new Long[] { 0L, 0L, 0L, 1L, 13L }, c3, 3L, null);
+            net.coreprotect.model.lookup.LookupSession s4 = new net.coreprotect.model.lookup.LookupSession(null, new Long[] { 0L, 0L, 0L, 0L, 15L }, null, 4L, null);
+
+            // Visit pages 1 -> 2 -> 3 -> 4
+            StandardLookupThread.recordHistoryCursor(player, gen, null, s1, c1, pageSize, branch);
+            StandardLookupThread.recordHistoryCursor(player, gen, s1, s2, c2, pageSize, branch);
+            StandardLookupThread.recordHistoryCursor(player, gen, s2, s3, c3, pageSize, branch);
+            StandardLookupThread.recordHistoryCursor(player, gen, s3, s4, null, pageSize, branch);
+
+            // Clicking Previous Page (4 -> 3) or jumping back to Page 2 resolves cached keyset cursor!
+            assertEquals(c2, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 3, pageSize, branch));
+            assertEquals(c1, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 2, pageSize, branch));
+            assertEquals(c3, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 4, pageSize, branch));
+
+            // Page 1 returns null (uses LIMIT OFFSET 0)
+            assertEquals(null, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 1, pageSize, branch));
+            // Changing pageSize or branch invalidates hit
+            assertEquals(null, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 2, 10, branch));
+            assertEquals(null, StandardLookupThread.resolveHistoryCursor(player, gen, s4, 2, pageSize, branch + 1));
+
+            // Starting a brand-new lookup (previousSession == null) resets cursor history
+            net.coreprotect.model.lookup.LookupSession newSession = new net.coreprotect.model.lookup.LookupSession(null, new Long[] { 0L, 0L, 0L, 0L, 1L }, null, 5L, null);
+            StandardLookupThread.recordHistoryCursor(player, gen, null, newSession, null, pageSize, branch);
+            assertEquals(null, StandardLookupThread.resolveHistoryCursor(player, gen, newSession, 2, pageSize, branch));
+        }
+        finally {
+            StandardLookupThread.clearCursorHistoryForTesting();
+        }
+    }
+
+    @Test
+    void rollbackQueryDoesNotCapTimeoutToFifteenSecondsAndStreamsWhenTransactional() throws Exception {
+        LookupRaw.BoundSql bound = new LookupRaw.BoundSql("SELECT 1", List.of());
+
+        // 1. Rollback query with callerStatement.getQueryTimeout() == 0 and autoCommit == false:
+        //    must NOT call setQueryTimeout(15), and MUST call setFetchSize(DEFAULT_FETCH_SIZE)!
+        Connection txConn = mock(Connection.class);
+        when(txConn.getAutoCommit()).thenReturn(false);
+        PreparedStatement rollbackPs = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(txConn.prepareStatement("SELECT 1")).thenReturn(rollbackPs);
+        when(rollbackPs.executeQuery()).thenReturn(rs);
+        Statement rollbackCaller = mock(Statement.class);
+        when(rollbackCaller.getConnection()).thenReturn(txConn);
+        when(rollbackCaller.getQueryTimeout()).thenReturn(0);
+
+        bound.executeClosingStatement(rollbackCaller, true);
+        verify(rollbackPs, never()).setQueryTimeout(anyInt());
+        verify(rollbackPs).setFetchSize(QueryGuard.DEFAULT_FETCH_SIZE);
+        verify(rollbackPs).closeOnCompletion();
+
+        // 2. Rollback query with autoCommit == true: does NOT setFetchSize, still does NOT cap to 15s
+        Connection autoConn = mock(Connection.class);
+        when(autoConn.getAutoCommit()).thenReturn(true);
+        PreparedStatement autoPs = mock(PreparedStatement.class);
+        when(autoConn.prepareStatement("SELECT 1")).thenReturn(autoPs);
+        when(autoPs.executeQuery()).thenReturn(rs);
+        Statement autoCaller = mock(Statement.class);
+        when(autoCaller.getConnection()).thenReturn(autoConn);
+        when(autoCaller.getQueryTimeout()).thenReturn(0);
+
+        bound.executeClosingStatement(autoCaller, true);
+        verify(autoPs, never()).setQueryTimeout(anyInt());
+        verify(autoPs, never()).setFetchSize(anyInt());
+
+        // 3. Normal lookup with callerStatement.getQueryTimeout() == 0: STILL enforces 15s default timeout!
+        PreparedStatement lookupPs = mock(PreparedStatement.class);
+        when(autoConn.prepareStatement("SELECT 1")).thenReturn(lookupPs);
+        when(lookupPs.executeQuery()).thenReturn(rs);
+
+        bound.executeClosingStatement(autoCaller, false);
+        verify(lookupPs).setQueryTimeout(QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
     }
 }

@@ -77,28 +77,25 @@ public final class EntityInteractionLookup {
             String order = type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC";
 
             long existingMinTime = minTime != null ? minTime.longValue() : 0L;
-            InspectorLookup.PreparedPage pageQuery;
+            InspectorLookup.PreparedPage pageQuery = null;
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (InspectorLookup.shouldProbeRecentWindow(type, safePage, existingMinTime, currentTime)) {
-                long probeTime = InspectorLookup.recentProbeStart(currentTime);
-                InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
-                        buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),
-                        columns, order, true, safePage, safeLimit);
-                FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
-                if (probeResult.hasMore) {
-                    pageQuery = probePage;
-                    fetchedRows = probeResult.rows;
-                    hasMore = true;
-                }
-                else {
-                    pageQuery = InspectorLookup.preparePage("entity_interaction", "",
-                            buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
+            if (type.isPostgreSQL() && safePage == 1) {
+                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(currentTime, existingMinTime, false)) {
+                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
+                            buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),
                             columns, order, true, safePage, safeLimit);
+                    FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
+                    if (probeResult.hasMore) {
+                        pageQuery = probePage;
+                        fetchedRows = probeResult.rows;
+                        hasMore = true;
+                        break;
+                    }
                 }
             }
-            else {
+            if (pageQuery == null) {
                 pageQuery = InspectorLookup.preparePage("entity_interaction", "",
                         buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
                         columns, order, true, safePage, safeLimit);

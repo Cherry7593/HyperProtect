@@ -74,6 +74,9 @@ public class LookupRaw extends Queue {
     public static final short ROLLBACK_TABLE_SIGN = 4;
     public static final short ROLLBACK_TABLE_ENTITY_INTERACTION = 5;
 
+    /** Dedicated higher query timeout (seconds) for unbounded rollback/restore SELECTs when caller did not specify unbounded (0). */
+    public static final int ROLLBACK_QUERY_TIMEOUT_SECONDS = 300;
+
     private static final int SNAPSHOT_BATCH_SIZE = 500;
     private static volatile boolean postgresRollbackStateTableEnabled = true;
 
@@ -146,9 +149,22 @@ public class LookupRaw extends Queue {
         }
 
         public PreparedStatement prepare(Connection connection, int timeoutSeconds) throws SQLException {
+            return prepare(connection, timeoutSeconds, false, false);
+        }
+
+        public PreparedStatement prepare(Connection connection, int timeoutSeconds,
+                boolean allowUnboundedTimeout, boolean enableStreaming) throws SQLException {
             PreparedStatement ps = connection.prepareStatement(sql);
             try {
-                QueryGuard.applyTimeout(ps, timeoutSeconds > 0 ? timeoutSeconds : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                int effectiveTimeout = timeoutSeconds > 0
+                        ? timeoutSeconds
+                        : (allowUnboundedTimeout ? 0 : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                if (effectiveTimeout > 0) {
+                    QueryGuard.applyTimeout(ps, effectiveTimeout);
+                }
+                if (enableStreaming) {
+                    applyStreamingFetchSizeIfTransactional(connection, ps);
+                }
                 bindParameters(connection, ps, parameters);
                 return ps;
             }
@@ -159,17 +175,24 @@ public class LookupRaw extends Queue {
         }
 
         public ResultSet executeClosingStatement(Statement callerStatement) throws SQLException {
-            int timeoutSeconds = QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS;
+            return executeClosingStatement(callerStatement, false);
+        }
+
+        public ResultSet executeClosingStatement(Statement callerStatement, boolean rollbackQuery) throws SQLException {
+            int timeoutSeconds = rollbackQuery ? ROLLBACK_QUERY_TIMEOUT_SECONDS : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS;
             try {
                 int callerTimeout = callerStatement.getQueryTimeout();
                 if (callerTimeout > 0) {
                     timeoutSeconds = callerTimeout;
                 }
+                else if (rollbackQuery && callerTimeout == 0) {
+                    timeoutSeconds = 0;
+                }
             }
             catch (SQLException ignored) {
                 // Keep default timeout.
             }
-            PreparedStatement ps = prepare(callerStatement.getConnection(), timeoutSeconds);
+            PreparedStatement ps = prepare(callerStatement.getConnection(), timeoutSeconds, rollbackQuery, rollbackQuery);
             try {
                 ps.closeOnCompletion();
                 return ps.executeQuery();
@@ -177,6 +200,17 @@ public class LookupRaw extends Queue {
             catch (SQLException | RuntimeException e) {
                 ps.close();
                 throw e;
+            }
+        }
+
+        private static void applyStreamingFetchSizeIfTransactional(Connection connection, PreparedStatement ps) {
+            try {
+                if (connection != null && !connection.getAutoCommit()) {
+                    ps.setFetchSize(QueryGuard.DEFAULT_FETCH_SIZE);
+                }
+            }
+            catch (SQLException ignored) {
+                // Driver does not support streaming fetchSize or autoCommit check; safe to ignore.
             }
         }
     }
@@ -524,13 +558,24 @@ public class LookupRaw extends Queue {
         }
         long spanX = (long) xmax - (long) xmin + 1L;
         long spanZ = (long) zmax - (long) zmin + 1L;
-        boolean useDiscreteIn = spanX >= 1L && spanX <= SMALL_RADIUS_IN_MAX_SPAN
+        boolean gridIndexed = supportsGridPruning(type, baseTable);
+        boolean exactPoint = xmin == xmax && zmin == zmax
+                && ymin != null && ymax != null && ymin.intValue() == ymax.intValue();
+        // On PG/TimescaleDB grid-indexed tables (block, container, item, entity_container),
+        // _grid_idx (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z) serves radius/box
+        // lookups via a single sort-free Index-Only Scan; avoid Cartesian x = ANY(21) AND z = ANY(21).
+        // Exact single-block point lookups keep x = ? AND z = ? AND y = ? for _spatial_idx.
+        boolean useDiscreteIn = !gridIndexed
+                && spanX >= 1L && spanX <= SMALL_RADIUS_IN_MAX_SPAN
                 && spanZ >= 1L && spanZ <= SMALL_RADIUS_IN_MAX_SPAN;
 
         if (needAnd) {
             sb.append(" AND ");
         }
-        if (useDiscreteIn) {
+        if (exactPoint) {
+            sb.append("x = ? AND z = ?").addInt(xmin).addInt(zmin);
+        }
+        else if (useDiscreteIn) {
             int[] xs = rangeArray(xmin, (int) spanX);
             int[] zs = rangeArray(zmin, (int) spanZ);
             sb.appendIntList("x", xs, false, type);
@@ -551,7 +596,7 @@ public class LookupRaw extends Queue {
             }
         }
 
-        if (supportsGridPruning(type, baseTable)) {
+        if (gridIndexed) {
             appendGridBounds(sb, xmin, xmax, zmin, zmax, type);
         }
     }
@@ -827,19 +872,19 @@ public class LookupRaw extends Queue {
             boolean containerOnlyQuery = !signQuery && !inventoryQuery && (actionList.contains(LookupActions.CONTAINER) || actionList.contains(LookupActions.INSPECT_CONTAINER));
             boolean itemOnlyQuery = !signQuery && !inventoryQuery && !containerOnlyQuery && actionList.contains(LookupActions.ITEM);
 
+            boolean hasTimeBounds = snapshot.hasTimeBounds();
+            long minTime = snapshot.minTime();
+            long maxTime = snapshot.maxTime();
+
             if (signQuery) {
                 List<?> signIncludes = !lookup ? List.copyOf(restrictList) : List.of();
                 List<?> signExcludes = !lookup ? List.copyOf(excludeList.keySet()) : List.of();
                 String columns = "rowid as id,time," + userColumn + ",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8"
                         + rolledBackExprForSign(rolledBackExpr, lookup);
                 for (long[] batchIds : sliceLongBatches(snapshot.signRowIds(), SNAPSHOT_BATCH_SIZE)) {
-                    SqlBuilder sb = new SqlBuilder();
-                    sb.append("SELECT 0 as tbl,").append(columns).append(" FROM ").append(prefix.table("sign")).append(" WHERE ");
-                    sb.appendLongList("rowid", batchIds, false, type);
-                    BoundSql query = useRollbackStateTable(type)
-                            ? wrapWithRollbackStateJoin(sb.build(), ROLLBACK_TABLE_SIGN, "", prefix, type)
-                            : sb.build();
-                    try (ResultSet results = query.executeClosingStatement(statement)) {
+                    BoundSql query = buildSnapshotBatchQuery("sign", 0, columns, batchIds,
+                            hasTimeBounds, minTime, maxTime, false, true, prefix, type);
+                    try (ResultSet results = query.executeClosingStatement(statement, !lookup)) {
                         while (results.next()) {
                             long eventTime = results.getLong("time");
                             Number resultTime = lookup ? (Number) Long.valueOf(eventTime) : Integer.valueOf(Math.toIntExact(eventTime));
@@ -875,10 +920,10 @@ public class LookupRaw extends Queue {
                 String containerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
                 String entityContainerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",entity_spawn_rowid";
                 String itemCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,data as raw_metadata" : "data as metadata") + ",0 as data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                querySnapshotBatches(statement, "block", InventorySources.BLOCK, blockCols, snapshot.blockRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "container", InventorySources.CONTAINER, containerCols, snapshot.containerRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "item", InventorySources.ITEM, itemCols, snapshot.itemRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "block", InventorySources.BLOCK, blockCols, snapshot.blockRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "container", InventorySources.CONTAINER, containerCols, snapshot.containerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "item", InventorySources.ITEM, itemCols, snapshot.itemRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 sortSnapshotRows(list, true);
                 return list;
             }
@@ -887,11 +932,11 @@ public class LookupRaw extends Queue {
                 boolean includeEntityContainers = entityContainerId != null || actionList.contains(LookupActions.CONTAINER);
                 if (entityContainerId == null) {
                     String containerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                    querySnapshotBatches(statement, "container", 0, containerCols, snapshot.containerRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
+                    querySnapshotBatches(statement, "container", 0, containerCols, snapshot.containerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 }
                 if (includeEntityContainers) {
                     String entityContainerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",entity_spawn_rowid";
-                    querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
+                    querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 }
                 sortSnapshotRows(list, true);
                 return list;
@@ -899,13 +944,13 @@ public class LookupRaw extends Queue {
 
             if (itemOnlyQuery) {
                 String itemCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,data as raw_metadata" : "data as metadata") + ",0 as data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                querySnapshotBatches(statement, "item", 0, itemCols, snapshot.itemRowIds(), true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "item", 0, itemCols, snapshot.itemRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 sortSnapshotRows(list, false);
                 return list;
             }
 
             String blockCols = "rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + (deferMeta ? "meta_id,meta as raw_metadata" : "meta") + ",blockdata," + rolledBackExpr;
-            querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRowIds(), false, lookup, invalidRollbackActions, prefix, type, list);
+            querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRowIds(), hasTimeBounds, minTime, maxTime, false, lookup, invalidRollbackActions, prefix, type, list);
             sortSnapshotRows(list, false);
             return list;
         }
@@ -915,23 +960,43 @@ public class LookupRaw extends Queue {
         }
     }
 
+    /**
+     * Builds a single snapshot batch query. On PostgreSQL/TimescaleDB when {@code hasTimeBounds} is true,
+     * emits {@code time BETWEEN ? AND ? AND rowid = ANY(?::bigint[])} so partition/chunk pruning and
+     * {@code PRIMARY KEY (time, rowid)} apply without requiring a standalone {@code _rowid_idx}.
+     */
+    static BoundSql buildSnapshotBatchQuery(String baseTable, int tblValue, String columns, long[] batchIds,
+            boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl, boolean signQuery,
+            TablePrefix prefix, DatabaseType type) {
+        SqlBuilder sb = new SqlBuilder();
+        sb.append("SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(columns)
+                .append(" FROM ").append(prefix.table(baseTable)).append(" WHERE ");
+        if (type != null && type.isPostgreSQL() && hasTimeBounds && maxTime >= minTime) {
+            sb.append("time BETWEEN ? AND ? AND ").addLong(minTime).addLong(maxTime);
+        }
+        sb.appendLongList("rowid", batchIds, false, type);
+        if (signQuery) {
+            return useRollbackStateTable(type)
+                    ? wrapWithRollbackStateJoin(sb.build(), ROLLBACK_TABLE_SIGN, "", prefix, type)
+                    : sb.build();
+        }
+        short tableId = rollbackStateTableId(baseTable);
+        String resolvedMetaColumn = (type != null && type.isPostgreSQL()) ? (hasTbl ? "metadata" : "meta") : null;
+        return (type != null && type.isPostgreSQL())
+                ? wrapWithRollbackStateJoin(sb.build(), tableId >= 0, tableId, resolvedMetaColumn, "", prefix, type)
+                : sb.build();
+    }
+
     private static void querySnapshotBatches(Statement statement, String baseTable, int tblValue, String columns,
-            long[] rowIds, boolean hasTbl, boolean lookup, List<Integer> invalidRollbackActions,
-            TablePrefix prefix, DatabaseType type, List<Object[]> out) throws Exception {
+            long[] rowIds, boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl, boolean lookup,
+            List<Integer> invalidRollbackActions, TablePrefix prefix, DatabaseType type, List<Object[]> out) throws Exception {
         if (rowIds == null || rowIds.length == 0) {
             return;
         }
-        short tableId = rollbackStateTableId(baseTable);
-        String resolvedMetaColumn = type.isPostgreSQL() ? (hasTbl ? "metadata" : "meta") : null;
         for (long[] batchIds : sliceLongBatches(rowIds, SNAPSHOT_BATCH_SIZE)) {
-            SqlBuilder sb = new SqlBuilder();
-            sb.append("SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(columns)
-                    .append(" FROM ").append(prefix.table(baseTable)).append(" WHERE ");
-            sb.appendLongList("rowid", batchIds, false, type);
-            BoundSql query = type.isPostgreSQL()
-                    ? wrapWithRollbackStateJoin(sb.build(), tableId >= 0, tableId, resolvedMetaColumn, "", prefix, type)
-                    : sb.build();
-            try (ResultSet results = query.executeClosingStatement(statement)) {
+            BoundSql query = buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds,
+                    hasTimeBounds, minTime, maxTime, hasTbl, false, prefix, type);
+            try (ResultSet results = query.executeClosingStatement(statement, !lookup)) {
                 while (results.next()) {
                     long eventTime = results.getLong("time");
                     Number resultTime = lookup ? (Number) Long.valueOf(eventTime) : Integer.valueOf(Math.toIntExact(eventTime));
@@ -1264,7 +1329,9 @@ public class LookupRaw extends Queue {
             TablePrefix prefix = TablePrefix.current();
             BoundSql bound = buildLookupSql(statement.getConnection(), user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
                     actionList, entityActionFilter, messageFilters, entityContext, location, radius, startTime, endTime, options, prefix, type);
-            return bound.executeClosingStatement(statement);
+            boolean rollbackSelect = !options.lookup
+                    || (options.limitOffset == -1 && options.limitCount == -1 && options.mode == QueryMode.ROWS);
+            return bound.executeClosingStatement(statement, rollbackSelect);
         }
         catch (Exception e) {
             Database.reportDatabaseFailure(e);
@@ -1448,13 +1515,18 @@ public class LookupRaw extends Queue {
         boolean crossWorldOnly = type.isPostgreSQL() && lookup && radius == null
                 && !entityContainerLocation && !entityInteractionLocation;
         ResolvedEntitySpawns resolvedEntitySpawns = ResolvedEntitySpawns.UNRESOLVED;
-        if (type.isPostgreSQL() && connection != null
+        if (type.isPostgreSQL()
                 && (entitySpawnLocation || entityContainerLocation || entityInteractionLocation)) {
             EntitySpawnCache spawnCache = options.entitySpawnCache;
             if (spawnCache != null && spawnCache.isPopulated()) {
                 resolvedEntitySpawns = spawnCache.resolveForWindow(startTime, endTime);
             }
-            else {
+            else if (entityContext != null && entityContext.isReusable() && radius != null) {
+                resolvedEntitySpawns = resolveEntitySpawnsFromContext(entityContext, locationWorldId, radius,
+                        currentEntityRadius, loadedEntityUuids, loadedEntityCandidates,
+                        startTime, endTime, spawnCache);
+            }
+            else if (connection != null) {
                 long queryStart = spawnCache != null ? spawnCache.resolveStartTime : startTime;
                 long queryEnd = spawnCache != null ? spawnCache.resolveEndTime : endTime;
                 resolvedEntitySpawns = resolveEntitySpawns(connection, prefix, type, locationWorldId, radius,
@@ -2528,6 +2600,128 @@ public class LookupRaw extends Queue {
         }
     }
 
+    private static ResolvedEntitySpawns resolveEntitySpawnsFromContext(EntityLookupContext entityContext,
+            int locationWorldId, Integer[] radius, boolean currentEntityRadius,
+            Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates,
+            long filterStartTime, long filterEndTime, EntitySpawnCache cache) {
+        List<EntityLookupContext.Row> contextRows = entityContext.getRows();
+        if (contextRows.isEmpty()) {
+            if (cache != null) {
+                cache.populateEmpty();
+            }
+            return ResolvedEntitySpawns.EMPTY;
+        }
+
+        List<Integer> entityIds = new ArrayList<>();
+        List<Long> rawBlockIds = new ArrayList<>();
+        List<Long> rawBlockTimes = new ArrayList<>();
+        List<Boolean> rawBlockTimeNulls = new ArrayList<>();
+        long minEntityTime = Long.MAX_VALUE;
+        boolean allEntityTimesValid = true;
+
+        for (EntityLookupContext.Row row : contextRows) {
+            boolean match;
+            if (loadedEntityUuids.contains(row.getUuid())) {
+                match = true;
+            }
+            else if (loadedEntityCandidates.contains(row.getUuid())) {
+                match = false;
+            }
+            else {
+                match = matchesEntitySpawnSpatial(row, locationWorldId, radius, currentEntityRadius);
+            }
+            if (!match) {
+                continue;
+            }
+            if (entityIds.size() >= ENTITY_SPAWN_PRERESOLVE_LIMIT) {
+                if (cache != null) {
+                    cache.populateUnresolved();
+                }
+                return ResolvedEntitySpawns.UNRESOLVED;
+            }
+            entityIds.add(row.getRowId());
+            Long blockRowId = row.getBlockRowId();
+            Long spawnTime = row.getTime();
+            boolean timeNull = (spawnTime == null);
+            if (timeNull) {
+                allEntityTimesValid = false;
+            }
+            else if (spawnTime.longValue() < minEntityTime) {
+                minEntityTime = spawnTime.longValue();
+            }
+            if (blockRowId != null && blockRowId.longValue() > 0L) {
+                rawBlockIds.add(blockRowId);
+                rawBlockTimes.add(timeNull ? 0L : spawnTime.longValue());
+                rawBlockTimeNulls.add(timeNull);
+            }
+        }
+
+        if (entityIds.isEmpty()) {
+            if (cache != null) {
+                cache.populateEmpty();
+            }
+            return ResolvedEntitySpawns.EMPTY;
+        }
+        int[] entityIdArr = toIntArray(entityIds);
+        long[] rawBlockIdArr = toLongArray(rawBlockIds);
+        long[] rawBlockTimeArr = toLongArray(rawBlockTimes);
+        boolean[] rawBlockTimeNullArr = new boolean[rawBlockTimeNulls.size()];
+        for (int i = 0; i < rawBlockTimeNulls.size(); i++) {
+            rawBlockTimeNullArr[i] = rawBlockTimeNulls.get(i).booleanValue();
+        }
+        boolean hasEntityTimeBound = allEntityTimesValid && minEntityTime < Long.MAX_VALUE;
+        long safeMinEntityTime = hasEntityTimeBound ? minEntityTime : 0L;
+        if (cache != null) {
+            cache.populate(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
+                    rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr);
+            return cache.resolveForWindow(filterStartTime, filterEndTime);
+        }
+        return buildResolvedEntitySpawns(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
+                rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr, filterStartTime, filterEndTime);
+    }
+
+    private static boolean matchesEntitySpawnSpatial(EntityLookupContext.Row row, int locationWorldId,
+            Integer[] radius, boolean currentEntityRadius) {
+        Integer rowWid = row.getCurrentWorldId();
+        if (rowWid == null || rowWid.intValue() != locationWorldId) {
+            return false;
+        }
+        if (radius == null) {
+            return true;
+        }
+        Double rx = row.getX();
+        Double rz = row.getZ();
+        if (rx == null || rz == null) {
+            return false;
+        }
+        long entityMinX = radius[1];
+        long entityMaxX = (long) radius[2] + 1L;
+        long entityMinZ = radius[5];
+        long entityMaxZ = (long) radius[6] + 1L;
+        if (currentEntityRadius) {
+            entityMinX = Math.floorDiv(radius[1], 16) << 4;
+            entityMaxX = ((long) Math.floorDiv(radius[2], 16) << 4) + 16L;
+            entityMinZ = Math.floorDiv(radius[5], 16) << 4;
+            entityMaxZ = ((long) Math.floorDiv(radius[6], 16) << 4) + 16L;
+        }
+        double x = rx.doubleValue();
+        double z = rz.doubleValue();
+        if (x < entityMinX || x >= entityMaxX || z < entityMinZ || z >= entityMaxZ) {
+            return false;
+        }
+        if (!currentEntityRadius && radius[3] != null && radius[4] != null) {
+            Double ry = row.getY();
+            if (ry == null) {
+                return false;
+            }
+            double y = ry.doubleValue();
+            if (y < radius[3].intValue() || y >= (long) radius[4].intValue() + 1L) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static ResolvedEntitySpawns resolveEntitySpawns(Connection connection, TablePrefix prefix, DatabaseType type,
             int locationWorldId, Integer[] radius, boolean currentEntityRadius, boolean crossWorldOnly,
             UUID[] loadedCandidates, UUID[] loadedUuids,
@@ -3067,18 +3261,21 @@ public class LookupRaw extends Queue {
                 query.append(" OR ");
             }
             String filter = messageFilters.get(index) == null ? "" : messageFilters.get(index);
+            boolean substring = isSubstringWildcardFilter(filter);
+            String pattern = toLikePattern(filter, substring);
             if (type.isPostgreSQL()) {
-                if (filter.length() <= MESSAGE_PREFIX_INDEX_LENGTH) {
+                if (!substring && filter.length() <= MESSAGE_PREFIX_INDEX_LENGTH) {
                     query.append("LOWER(LEFT(message, 64)) LIKE LOWER(?) ESCAPE '~'");
                 }
                 else {
+                    // Matches USING gin (message gin_trgm_ops) directly for substring (%kw%) and >64-char patterns.
                     query.append("message ILIKE ? ESCAPE '~'");
                 }
             }
             else {
                 query.append("message LIKE ? ESCAPE '~'");
             }
-            bindings.add(escapeLike(filter) + "%");
+            bindings.add(pattern);
         }
         return query.append(')').toString();
     }
@@ -3100,7 +3297,7 @@ public class LookupRaw extends Queue {
             query.append(")))");
 
             String filter = messageFilters.get(filterIndex) == null ? "" : messageFilters.get(filterIndex);
-            String message = escapeLike(filter) + "%";
+            String message = toLikePattern(filter, isSubstringWildcardFilter(filter));
             for (int line = 1; line <= 8; line++) {
                 bindings.add(message);
             }
@@ -3116,7 +3313,8 @@ public class LookupRaw extends Queue {
         StringBuilder query = new StringBuilder(baseQuery);
         for (String rawFilter : excluded) {
             String filter = rawFilter == null ? "" : rawFilter;
-            String pattern = escapeLike(filter) + "%";
+            boolean substring = isSubstringWildcardFilter(filter);
+            String pattern = toLikePattern(filter, substring);
             if (sign) {
                 query.append(" AND ((").append(SignLookupText.frontFace("face")).append(" AND (");
                 appendExcludedSignLines(query, 1, 4, signMatch);
@@ -3129,7 +3327,7 @@ public class LookupRaw extends Queue {
             }
             else {
                 if (type.isPostgreSQL()) {
-                    if (filter.length() <= MESSAGE_PREFIX_INDEX_LENGTH) {
+                    if (!substring && filter.length() <= MESSAGE_PREFIX_INDEX_LENGTH) {
                         query.append(" AND (message IS NULL OR LOWER(LEFT(message, 64)) NOT LIKE LOWER(?) ESCAPE '~')");
                     }
                     else {
@@ -3143,6 +3341,29 @@ public class LookupRaw extends Queue {
             }
         }
         return query.toString();
+    }
+
+    private static boolean isSubstringWildcardFilter(String filter) {
+        return filter != null && filter.length() > 1 && filter.startsWith("*") && !stripOuterWildcards(filter).isEmpty();
+    }
+
+    private static String stripOuterWildcards(String filter) {
+        int start = 0;
+        int end = filter.length();
+        while (start < end && filter.charAt(start) == '*') {
+            start++;
+        }
+        while (end > start && filter.charAt(end - 1) == '*') {
+            end--;
+        }
+        return filter.substring(start, end);
+    }
+
+    private static String toLikePattern(String filter, boolean substring) {
+        if (substring) {
+            return "%" + escapeLike(stripOuterWildcards(filter)) + "%";
+        }
+        return escapeLike(filter) + "%";
     }
 
     private static void appendExcludedSignLines(StringBuilder query, int firstLine, int lastLine, String match) {

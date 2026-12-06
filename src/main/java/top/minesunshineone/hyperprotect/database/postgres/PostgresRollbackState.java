@@ -188,6 +188,16 @@ public final class PostgresRollbackState {
      * ID-only overload: recover timestamps from the source rows. The final parameter is retained for compatibility.
      */
     public static int applyByRowIds(Connection connection, String prefix, short tableId, int rolledBack, Collection<Long> rowIds, long fallbackEventTime) throws SQLException {
+        return applyByRowIds(connection, prefix, tableId, rolledBack, rowIds, 0L, 0L, fallbackEventTime);
+    }
+
+    /**
+     * Time-bounded rowid overload: when {@code minTime > 0 && maxTime >= minTime}, adds
+     * {@code time BETWEEN ? AND ?} so PostgreSQL 17 partition pruning / TimescaleDB chunk exclusion
+     * and {@code PRIMARY KEY (time, rowid)} apply without requiring a standalone {@code _rowid_idx}.
+     */
+    public static int applyByRowIds(Connection connection, String prefix, short tableId, int rolledBack,
+            Collection<Long> rowIds, long minTime, long maxTime, long fallbackEventTime) throws SQLException {
         if (rowIds == null || rowIds.isEmpty()) {
             return 0;
         }
@@ -199,15 +209,24 @@ public final class PostgresRollbackState {
                 default -> throw new IllegalArgumentException("Unknown rollback table");
             };
             String p = PostgresSchema.validatePrefix(prefix);
-            // ID-only producers cannot supply the event time. The reverse restore join uses the
+            boolean hasTimeBounds = minTime > 0L && maxTime >= minTime;
+            // ID-only producers cannot supply the exact event time. The reverse restore join uses the
             // original event time, NOT the rollback clock. Never synthesize it from wall time.
             String sql = "INSERT INTO " + p + "rollback_state(table_id,event_rowid,event_time,rolled_back) SELECT ?,rowid,time,? FROM "
-                    + p + source + " WHERE rowid=ANY(?::bigint[]) ON CONFLICT(table_id,event_rowid) DO UPDATE SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
+                    + p + source + " WHERE "
+                    + (hasTimeBounds ? "time BETWEEN ? AND ? AND " : "")
+                    + "rowid=ANY(?::bigint[]) ON CONFLICT(table_id,event_rowid) DO UPDATE SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setShort(1, tableId);
                 ps.setShort(2, (short) rolledBack);
+                int idIndex = 3;
+                if (hasTimeBounds) {
+                    ps.setLong(3, minTime);
+                    ps.setLong(4, maxTime);
+                    idIndex = 5;
+                }
                 var ids = connection.createArrayOf("bigint", rowIds.toArray(Long[]::new));
-                try { ps.setArray(3, ids); return ps.executeUpdate(); }
+                try { ps.setArray(idIndex, ids); return ps.executeUpdate(); }
                 finally { ids.free(); }
             }
         }

@@ -22,6 +22,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LocationQuery;
+import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
@@ -57,6 +58,7 @@ final class LookupFilter {
     private final String includeUserIds;
     private final String excludeUserIds;
     private final boolean hasExcludeUsers;
+    private DatabaseType lastDialect;
 
     private LookupFilter(Integer userId, int checkTime, Integer checkEndTime, RollbackState rollbackState, Location location, Integer worldId, boolean invalidLocation, int radius, int limitOffset, int limitCount, List<Material> includeMaterials, List<Material> excludeMaterials, Map<Integer, Material> materialTypes, String includeUserIds, String excludeUserIds, boolean hasExcludeUsers) {
         this.userId = userId;
@@ -75,6 +77,22 @@ final class LookupFilter {
         this.includeUserIds = includeUserIds;
         this.excludeUserIds = excludeUserIds;
         this.hasExcludeUsers = hasExcludeUsers;
+    }
+
+    LookupFilter withCheckTime(int newCheckTime) {
+        LookupFilter copy = new LookupFilter(userId, newCheckTime, checkEndTime, rollbackState, location, worldId,
+                invalidLocation, radius, limitOffset, limitCount, includeMaterials, excludeMaterials, materialTypes,
+                includeUserIds, excludeUserIds, hasExcludeUsers);
+        copy.lastDialect = this.lastDialect;
+        return copy;
+    }
+
+    int getCheckTime() {
+        return checkTime;
+    }
+
+    Integer getCheckEndTime() {
+        return checkEndTime;
     }
 
     static LookupFilter fromTestOptions(LookupOptions options, Integer userId, Integer worldId, Map<Integer, Material> materialTypes) {
@@ -135,7 +153,8 @@ final class LookupFilter {
             if (connection != null) {
                 LookupFilter filter = fromOptions(connection, selected);
                 if (!filter.hasInvalidUser() && !filter.hasInvalidLocation()) {
-                    reader.read(connection, filter, selected, result);
+                    executeWithSteppedProbe(connection, filter, selected, activeType(),
+                            System.currentTimeMillis() / 1000L, reader, result);
                 }
             }
         }
@@ -143,6 +162,29 @@ final class LookupFilter {
             ErrorReporter.report(exception);
         }
         return result;
+    }
+
+    static <R> void executeWithSteppedProbe(Connection connection, LookupFilter filter, LookupOptions selected,
+            DatabaseType type, long nowSeconds, TypedReader<R> reader, List<R> result) throws Exception {
+        int targetCount = filter.effectiveLimitCount();
+        if (targetCount <= 0) {
+            return;
+        }
+        // For unbounded time-descending API lookups on PostgreSQL/TimescaleDB (startTime == 0),
+        // probe stepped recent windows (24h -> 7d -> 30d -> 180d -> full). Reaching targetCount rows
+        // within a recent window is mathematically guaranteed to be the exact global top-N.
+        if (type != null && type.isPostgreSQL() && filter.checkTime == 0) {
+            long anchor = filter.checkEndTime != null ? filter.checkEndTime.longValue() : nowSeconds;
+            for (long probeStart : Lookup.steppedProbeStarts(anchor, 0L, false)) {
+                List<R> probeResult = new ArrayList<>();
+                reader.read(connection, filter.withCheckTime(clampToInt(probeStart)), selected, probeResult);
+                if (probeResult.size() >= targetCount) {
+                    result.addAll(probeResult);
+                    return;
+                }
+            }
+        }
+        reader.read(connection, filter, selected, result);
     }
 
     @FunctionalInterface
@@ -255,6 +297,7 @@ final class LookupFilter {
     }
 
     void appendTimeAndUserWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type) {
+        this.lastDialect = type;
         String qualifier = qualifier(alias);
         sb.append("WHERE ").append(qualifier).append("time > ?").addInt(checkTime);
         if (checkEndTime != null) {
@@ -515,18 +558,26 @@ final class LookupFilter {
     }
 
     void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias) {
-        appendMaterialWhere(sb, alias, false);
+        appendMaterialWhere(sb, alias, false, effectiveDialect());
+    }
+
+    void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type) {
+        appendMaterialWhere(sb, alias, false, type);
     }
 
     void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, boolean inventoryBlock) {
+        appendMaterialWhere(sb, alias, inventoryBlock, effectiveDialect());
+    }
+
+    void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, boolean inventoryBlock, DatabaseType type) {
         String qualifier = qualifier(alias);
         if (!includeMaterials.isEmpty()) {
-            appendIdWhere(sb, qualifier + "type", materialIds(includeMaterials, inventoryBlock), true);
+            appendIdWhere(sb, qualifier + "type", materialIds(includeMaterials, inventoryBlock), true, type);
         }
         if (!excludeMaterials.isEmpty()) {
             String ids = materialIds(excludeMaterials, inventoryBlock);
             if (!ids.isEmpty()) {
-                appendIdWhere(sb, qualifier + "type", ids, false);
+                appendIdWhere(sb, qualifier + "type", ids, false, type);
             }
             else {
                 sb.append(" AND ").append(qualifier).append("type IS NOT NULL");
@@ -535,9 +586,13 @@ final class LookupFilter {
     }
 
     void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb) {
+        appendBlockMaterialWhere(sb, effectiveDialect());
+    }
+
+    void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb, DatabaseType type) {
         String entityActions = LookupActions.ENTITY_KILL + "," + LookupActions.ENTITY_SPAWN;
         if (!includeMaterials.isEmpty()) {
-            String predicate = blockMaterialPredicate(includeMaterials);
+            LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(includeMaterials, type);
             if (predicate == null) {
                 sb.append(" AND 1 = 0");
             }
@@ -546,7 +601,7 @@ final class LookupFilter {
             }
         }
         if (!excludeMaterials.isEmpty()) {
-            String predicate = blockMaterialPredicate(excludeMaterials);
+            LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(excludeMaterials, type);
             if (predicate != null) {
                 sb.append(" AND (action IN (").append(entityActions).append(") OR NOT ").append(predicate).append(")");
             }
@@ -554,6 +609,10 @@ final class LookupFilter {
                 sb.append(" AND (action IN (").append(entityActions).append(") OR type IS NOT NULL)");
             }
         }
+    }
+
+    private DatabaseType effectiveDialect() {
+        return lastDialect != null ? lastDialect : activeType();
     }
 
     void appendLimit(LookupRaw.SqlBuilder sb) {
@@ -624,39 +683,76 @@ final class LookupFilter {
         return LookupRaw.useRollbackStateTable(type) ? results.getInt("effective_rolled_back") : results.getInt("rolled_back");
     }
 
-    private String blockMaterialPredicate(List<Material> materials) {
+    private LookupRaw.BoundSql buildBlockMaterialPredicate(List<Material> materials, DatabaseType type) {
+        boolean isPg = type != null && type.isPostgreSQL();
         List<Material> blockMaterials = materials.stream().filter(material -> material != Material.STONE).collect(Collectors.toList());
-        String ids = materialIds(blockMaterials, false);
-        String stone = legacyStonePredicate(materials);
-        if (ids.isEmpty()) {
+        int[] nonStoneIds = materialIdArray(blockMaterials, false);
+        LookupRaw.BoundSql stone = buildLegacyStonePredicate(materials, type);
+        if (nonStoneIds.length == 0) {
             return stone;
         }
-        String type = "type IN (" + ids + ")";
-        return stone == null ? "(" + type + ")" : "(" + type + " OR " + stone + ")";
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append('(');
+        if (isPg) {
+            sb.appendIntList("type", nonStoneIds, false, type);
+        }
+        else {
+            sb.append("type IN (").append(joinIntIds(nonStoneIds)).append(')');
+        }
+        if (stone != null) {
+            sb.append(" OR ").append(stone);
+        }
+        sb.append(')');
+        return sb.build();
     }
 
-    private String legacyStonePredicate(List<Material> materials) {
-        StringJoiner stoneData = new StringJoiner(",");
+    private LookupRaw.BoundSql buildLegacyStonePredicate(List<Material> materials, DatabaseType type) {
+        boolean isPg = type != null && type.isPostgreSQL();
+        List<Integer> stoneDataList = new ArrayList<>();
         for (int data = 1; data <= 6; data++) {
             Material material = Material.getMaterial(StringUtils.nameFilter("stone", data).toUpperCase(Locale.ROOT));
             if (material != null && materials.contains(material)) {
-                stoneData.add(String.valueOf(data));
+                stoneDataList.add(Integer.valueOf(data));
             }
         }
-
-        StringJoiner predicates = new StringJoiner(" OR ");
-        if (materials.contains(Material.STONE)) {
-            predicates.add("COALESCE(data,0) NOT BETWEEN 1 AND 6");
+        boolean includeBaseStone = materials.contains(Material.STONE);
+        if (!includeBaseStone && stoneDataList.isEmpty()) {
+            return null;
         }
-        if (stoneData.length() > 0) {
-            predicates.add("COALESCE(data,0) IN (" + stoneData + ")");
-        }
-        if (predicates.length() == 0) {
+        int[] stoneIds = materialIdArray(List.of(Material.STONE), false);
+        if (stoneIds.length == 0) {
             return null;
         }
 
-        String ids = materialIds(List.of(Material.STONE), false);
-        return ids.isEmpty() ? null : "(type IN (" + ids + ") AND (" + predicates + "))";
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append('(');
+        if (isPg) {
+            sb.appendIntList("type", stoneIds, false, type);
+        }
+        else {
+            sb.append("type IN (").append(joinIntIds(stoneIds)).append(')');
+        }
+        sb.append(" AND (");
+        boolean added = false;
+        if (includeBaseStone) {
+            // On PG, hp_block.data is INTEGER NOT NULL DEFAULT 0; avoid non-sargable COALESCE(data, 0).
+            sb.append(isPg ? "data NOT BETWEEN 1 AND 6" : "COALESCE(data,0) NOT BETWEEN 1 AND 6");
+            added = true;
+        }
+        if (!stoneDataList.isEmpty()) {
+            if (added) {
+                sb.append(" OR ");
+            }
+            int[] dataArr = stoneDataList.stream().mapToInt(Integer::intValue).toArray();
+            if (isPg) {
+                sb.appendIntList("data", dataArr, false, type);
+            }
+            else {
+                sb.append("COALESCE(data,0) IN (").append(joinIntIds(dataArr)).append(')');
+            }
+        }
+        sb.append("))");
+        return sb.build();
     }
 
     static String userIds(Connection connection, List<String> users) throws Exception {
@@ -678,21 +774,29 @@ final class LookupFilter {
             String excludeUserIds, boolean hasExcludeUsers, DatabaseType type) {
         String column = qualifier(alias) + type.getUserColumn();
         if (includeUserIds != null) {
-            appendIdWhere(sb, column, includeUserIds, true);
+            appendIdWhere(sb, column, includeUserIds, true, type);
         }
         if (excludeUserIds == null) {
             sb.append(" AND 1 = 0");
         }
         else if (!excludeUserIds.isEmpty()) {
-            appendIdWhere(sb, column, excludeUserIds, false);
+            appendIdWhere(sb, column, excludeUserIds, false, type);
         }
         else if (hasExcludeUsers) {
             sb.append(" AND ").append(column).append(" IS NOT NULL");
         }
     }
 
-    private static void appendIdWhere(LookupRaw.SqlBuilder sb, String column, String ids, boolean include) {
+    private static void appendIdWhere(LookupRaw.SqlBuilder sb, String column, String ids, boolean include, DatabaseType type) {
         if (!ids.isEmpty()) {
+            if (type != null && type.isPostgreSQL()) {
+                int[] parsed = parseIntIds(ids);
+                if (parsed.length > 0) {
+                    sb.append(" AND ");
+                    sb.appendIntList(column, parsed, !include, type);
+                    return;
+                }
+            }
             sb.append(" AND ").append(column).append(include ? " IN (" : " NOT IN (").append(ids).append(")");
         }
         else if (include) {
@@ -700,15 +804,47 @@ final class LookupFilter {
         }
     }
 
-    private String materialIds(List<Material> materials, boolean inventoryBlock) {
-        StringJoiner result = new StringJoiner(",");
+    private static int[] parseIntIds(String ids) {
+        String[] parts = ids.split(",");
+        List<Integer> values = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                values.add(Integer.valueOf(trimmed));
+            }
+        }
+        int[] result = new int[values.size()];
+        for (int i = 0; i < values.size(); i++) {
+            result[i] = values.get(i).intValue();
+        }
+        return result;
+    }
+
+    private static String joinIntIds(int[] ids) {
+        StringJoiner joiner = new StringJoiner(",");
+        for (int id : ids) {
+            joiner.add(Integer.toString(id));
+        }
+        return joiner.toString();
+    }
+
+    private int[] materialIdArray(List<Material> materials, boolean inventoryBlock) {
+        List<Integer> result = new ArrayList<>();
         for (Map.Entry<Integer, Material> entry : materialTypes.entrySet()) {
             Material material = inventoryBlock ? ItemUtils.itemFilter(entry.getValue(), true) : entry.getValue();
             if (entry.getKey() >= 0 && material != null && materials.contains(material)) {
-                result.add(String.valueOf(entry.getKey()));
+                result.add(entry.getKey());
             }
         }
-        return result.toString();
+        int[] arr = new int[result.size()];
+        for (int i = 0; i < result.size(); i++) {
+            arr[i] = result.get(i).intValue();
+        }
+        return arr;
+    }
+
+    private String materialIds(List<Material> materials, boolean inventoryBlock) {
+        return joinIntIds(materialIdArray(materials, inventoryBlock));
     }
 
     private static String qualifier(String alias) {

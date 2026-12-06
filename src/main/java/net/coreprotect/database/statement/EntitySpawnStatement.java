@@ -504,7 +504,7 @@ public final class EntitySpawnStatement {
                 setNullableData(rollback, 7, serializedState);
                 rollback.setInt(8, data.getTrackingRowId());
                 requireTrackingUpdate(rollback.executeUpdate(), data.getTrackingRowId(), "entity spawn tracking rollback");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -515,7 +515,7 @@ public final class EntitySpawnStatement {
                 setLocation(restore, data.getLocation(), 2);
                 restore.setInt(8, data.getTrackingRowId());
                 requireTrackingUpdate(restore.executeUpdate(), data.getTrackingRowId(), "entity spawn tracking restore");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_SPAWN);
             });
             coordinator.entityFound(data.getUuid());
             coordinator.transitionApplied(data.getTrackingRowId());
@@ -528,7 +528,7 @@ public final class EntitySpawnStatement {
                 killRollback.setInt(8, data.getTrackingRowId());
                 killRollback.setInt(9, data.getKillRowId());
                 requireTrackingKillUpdate(killRollback.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), false, data.getUuid(), "tracked entity kill rollback");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
             });
             coordinator.entityFound(data.getUuid());
             coordinator.transitionApplied(data.getTrackingRowId());
@@ -540,7 +540,7 @@ public final class EntitySpawnStatement {
                 killRestore.setInt(7, data.getTrackingRowId());
                 killRestore.setInt(8, data.getKillRowId());
                 requireTrackingKillUpdate(killRestore.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity kill restore");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), data.getRolledBack(), LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -550,8 +550,8 @@ public final class EntitySpawnStatement {
                 compositeRestore.setInt(1, data.getTrackingRowId());
                 compositeRestore.setInt(2, data.getKillRowId());
                 requireTrackingKillUpdate(compositeRestore.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity composite restore");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), 0, LookupActions.ENTITY_SPAWN);
-                updateBlockState(data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 0, LookupActions.ENTITY_KILL);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), 0, LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getTrackingRowId(), data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 0, LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -563,8 +563,8 @@ public final class EntitySpawnStatement {
                 compositeRollback.setInt(8, data.getTrackingRowId());
                 compositeRollback.setInt(9, data.getKillRowId());
                 requireTrackingKillUpdate(compositeRollback.executeUpdate(), data.getTrackingRowId(), data.getKillRowId(), true, null, "tracked entity composite rollback");
-                updateBlockState(data.getBlockRowId(), data.getBlockRowTime(), 1, LookupActions.ENTITY_SPAWN);
-                updateBlockState(data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 1, LookupActions.ENTITY_KILL);
+                updateBlockState(data.getTrackingRowId(), data.getBlockRowId(), data.getBlockRowTime(), 1, LookupActions.ENTITY_SPAWN);
+                updateBlockState(data.getTrackingRowId(), data.getPairedBlockRowId(), data.getPairedBlockRowTime(), 1, LookupActions.ENTITY_KILL);
             });
             coordinator.transitionApplied(data.getTrackingRowId());
         }
@@ -586,7 +586,7 @@ public final class EntitySpawnStatement {
             return createdIdentity;
         }
 
-        private void updateBlockState(long blockRowId, long blockRowTime, int rolledBack, int action) throws Exception {
+        private void updateBlockState(int trackingRowId, long blockRowId, long blockRowTime, int rolledBack, int action) throws Exception {
             if (databaseType != null && databaseType.isPostgreSQL()) {
                 if (rolledBack == 0 || blockRowTime > 0L) {
                     PostgresRollbackState.apply(
@@ -597,12 +597,23 @@ public final class EntitySpawnStatement {
                             Collections.singletonList(new PostgresRollbackState.EventRef(blockRowId, blockRowTime > 0L ? blockRowTime : 0L)));
                 }
                 else {
+                    long minTime = 0L;
+                    long maxTime = 0L;
+                    if (action == LookupActions.ENTITY_SPAWN && trackingRowId > 0) {
+                        long spawnTime = loadTrackingSpawnTime(trackingRowId);
+                        if (spawnTime > 0L) {
+                            minTime = Math.max(1L, spawnTime - 60L);
+                            maxTime = spawnTime + 60L;
+                        }
+                    }
                     PostgresRollbackState.applyByRowIds(
                             transitionStatement.getConnection(),
                             tables.raw(),
                             PostgresRollbackState.TABLE_BLOCK,
                             rolledBack,
                             Collections.singletonList(blockRowId),
+                            minTime,
+                            maxTime,
                             System.currentTimeMillis() / 1000L);
                 }
                 return;
@@ -614,6 +625,20 @@ public final class EntitySpawnStatement {
             if (updated != 1 && (updated != 0 || !blockStateMatches(blockRowId, rolledBack, action))) {
                 throw new PermanentTransitionException("Expected one row for entity spawn block rollback state, updated " + updated);
             }
+        }
+
+        private long loadTrackingSpawnTime(int trackingRowId) throws SQLException {
+            String sql = "SELECT time FROM " + tables.raw() + "entity_spawn WHERE rowid=? LIMIT 1";
+            try (PreparedStatement ps = transitionStatement.getConnection().prepareStatement(sql)) {
+                ps.setInt(1, trackingRowId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        long t = rs.getLong(1);
+                        return rs.wasNull() ? 0L : t;
+                    }
+                }
+            }
+            return 0L;
         }
 
         private void requireTrackingUpdate(int updated, int trackingRowId, String operation) throws Exception {

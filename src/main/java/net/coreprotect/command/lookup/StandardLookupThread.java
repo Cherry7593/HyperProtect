@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -78,6 +79,14 @@ import net.coreprotect.utility.LookupThrottle;
 public class StandardLookupThread implements Runnable {
     private static final int SUMMARY_QUERY_TIMEOUT_SECONDS = 30;
     private static final AtomicBoolean SUMMARY_LOOKUP_ACTIVE = new AtomicBoolean(false);
+    static final int MAX_CURSOR_HISTORY_SESSIONS = 512;
+    static final int MAX_CACHED_CURSORS_PER_SESSION = 64;
+    private static final Map<String, PageCursorHistory> CURSOR_HISTORY = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, PageCursorHistory> eldest) {
+            return size() > MAX_CURSOR_HISTORY_SESSIONS;
+        }
+    };
 
     private final CommandSender player;
     private final Command command;
@@ -284,9 +293,9 @@ public class StandardLookupThread implements Runnable {
                     boolean includeEntityContainers = entityContainerId != null || actions.contains(LookupActions.CONTAINER) || LookupActions.isInventoryLookup(actions) || actions.isEmpty();
                     boolean includeEntityInteractions = !summaryLookup && (actions.isEmpty() || actions.contains(LookupActions.INTERACTION));
                     if ((includeEntitySpawns || includeEntityContainers || includeEntityInteractions) && radius != null && finalLocation != null && finalLocation.getWorld() != null) {
-                        Set<UUID> databaseCandidates = includeEntityContainers || includeEntityInteractions ? EntitySpawnStatement.loadActiveUuids(connection, finalLocation, radius) : EntitySpawnStatement.loadActiveUuids(connection, finalLocation, radius, timeStart, timeEnd);
-                        EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(finalLocation, radius, databaseCandidates);
-                        entityContext = EntityLookupContext.legacy(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
+                        entityContext = (includeEntityContainers || includeEntityInteractions)
+                                ? EntitySpawnStatement.loadLookupContext(connection, finalLocation, radius)
+                                : EntitySpawnStatement.loadLookupContext(connection, finalLocation, radius, timeStart, timeEnd);
                     }
 
                     Long[] rowData = new Long[] { 0L, 0L, 0L, 0L, 0L };
@@ -298,12 +307,18 @@ public class StandardLookupThread implements Runnable {
                     List<LookupSummaryRow> summaryRows = null;
                     int branch = LookupRaw.resolveLookupBranch(actions, entityContainerId, true);
                     LookupCursor previousCursor = previousSession != null ? previousSession.cursor : null;
-                    LookupCursor activeCursor = (outputMode == LookupOutputMode.DETAIL && previousCursor != null
-                            && page == previousCursor.getNextPage()
-                            && displayResults == previousCursor.getPageSize()
-                            && previousCursor.getLookupBranch() == branch)
-                            ? previousCursor
-                            : null;
+                    LookupCursor activeCursor = null;
+                    if (outputMode == LookupOutputMode.DETAIL && page > 1) {
+                        if (previousCursor != null
+                                && page == previousCursor.getNextPage()
+                                && displayResults == previousCursor.getPageSize()
+                                && previousCursor.getLookupBranch() == branch) {
+                            activeCursor = previousCursor;
+                        }
+                        else if (previousSession != null) {
+                            activeCursor = resolveHistoryCursor(identity, sessionGeneration, previousSession, page, displayResults, branch);
+                        }
+                    }
                     LookupCursor cursor = activeCursor;
 
                     if (cursor != null && cursor.getTotalRows() >= 0L) {
@@ -895,6 +910,8 @@ public class StandardLookupThread implements Runnable {
             }
             ConfigHandler.lookupSessions.put(name, session);
             ConfigHandler.lookupType.put(name, LookupSession.STANDARD_LOOKUP);
+            recordHistoryCursor(name, sessionGeneration, previousSession, session, cursor,
+                    request.pageSize, LookupRaw.resolveLookupBranch(request.filters.actions, entityContainerId, true));
             if (request.filters.actions.contains(LookupActions.INSPECT_CONTAINER)) {
                 if (entityContainerId != null) {
                     ConfigHandler.lookupEntityContainer.put(name, entityContainerId);
@@ -904,6 +921,84 @@ public class StandardLookupThread implements Runnable {
                 }
             }
         });
+    }
+
+    public static LookupCursor resolveHistoryCursor(String identity, long generation, LookupSession previousSession,
+            int targetPage, int pageSize, int branch) {
+        if (identity == null || previousSession == null || targetPage <= 1) {
+            return null;
+        }
+        synchronized (CURSOR_HISTORY) {
+            PageCursorHistory history = CURSOR_HISTORY.get(identity);
+            if (history == null || !history.matches(generation, previousSession, pageSize, branch)) {
+                return null;
+            }
+            return history.cursorForTargetPage(targetPage);
+        }
+    }
+
+    public static void recordHistoryCursor(String identity, long generation, LookupSession previousSession,
+            LookupSession newSession, LookupCursor nextCursor, int pageSize, int branch) {
+        if (identity == null || newSession == null) {
+            return;
+        }
+        synchronized (CURSOR_HISTORY) {
+            PageCursorHistory history = CURSOR_HISTORY.get(identity);
+            if (previousSession == null || history == null || !history.matches(generation, previousSession, pageSize, branch)) {
+                history = new PageCursorHistory(generation, pageSize, branch);
+                CURSOR_HISTORY.put(identity, history);
+            }
+            history.advance(newSession, nextCursor);
+        }
+    }
+
+    public static void clearCursorHistoryForTesting() {
+        synchronized (CURSOR_HISTORY) {
+            CURSOR_HISTORY.clear();
+        }
+    }
+
+    private static final class PageCursorHistory {
+        private final long generation;
+        private final int pageSize;
+        private final int branch;
+        private LookupSession currentSession;
+        private final Map<Integer, LookupCursor> cursorsByTargetPage = new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Integer, LookupCursor> eldest) {
+                return size() > MAX_CACHED_CURSORS_PER_SESSION;
+            }
+        };
+
+        private PageCursorHistory(long generation, int pageSize, int branch) {
+            this.generation = generation;
+            this.pageSize = pageSize;
+            this.branch = branch;
+        }
+
+        private boolean matches(long expectedGeneration, LookupSession expectedSession, int expectedPageSize, int expectedBranch) {
+            return this.generation == expectedGeneration
+                    && this.currentSession == expectedSession
+                    && this.pageSize == expectedPageSize
+                    && this.branch == expectedBranch;
+        }
+
+        private void advance(LookupSession newSession, LookupCursor nextCursor) {
+            this.currentSession = newSession;
+            if (nextCursor != null && nextCursor.getPageSize() == pageSize && nextCursor.getLookupBranch() == branch) {
+                cursorsByTargetPage.put(Integer.valueOf(nextCursor.getNextPage()), nextCursor);
+            }
+        }
+
+        private LookupCursor cursorForTargetPage(int targetPage) {
+            LookupCursor cursor = cursorsByTargetPage.get(Integer.valueOf(targetPage));
+            if (cursor != null && cursor.getNextPage() == targetPage
+                    && cursor.getPageSize() == pageSize
+                    && cursor.getLookupBranch() == branch) {
+                return cursor;
+            }
+            return null;
+        }
     }
 
     public record DetailTotalResolution(long rows, boolean lowerBound) {

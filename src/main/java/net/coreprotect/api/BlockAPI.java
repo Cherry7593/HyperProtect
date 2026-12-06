@@ -5,10 +5,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -20,6 +19,7 @@ import net.coreprotect.api.result.ContainerResult;
 import net.coreprotect.config.Config;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
@@ -81,32 +81,23 @@ public class BlockAPI {
             if (worldId < 0) {
                 return result;
             }
-            int checkTime = offset > 0 ? LookupFilter.clampToInt(Math.max(0L, System.currentTimeMillis() / 1000L - offset)) : 0;
+            long nowSeconds = System.currentTimeMillis() / 1000L;
+            int checkTime = offset > 0 ? LookupFilter.clampToInt(Math.max(0L, nowSeconds - offset)) : 0;
 
             DatabaseType type = LookupFilter.activeType();
             TablePrefix prefix = TablePrefix.current();
-            LookupRaw.BoundSql bound = buildBlockCoordinateQuery(worldId, x, y, z, checkTime, prefix, type);
 
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
-                    ResultSet results = statement.executeQuery()) {
-                QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
-                while (results.next() && budget.tryConsumeRow(256)) {
-                    String resultTime = results.getString("time");
-                    int resultUserId = results.getInt("user");
-                    String resultAction = results.getString("action");
-                    int resultType = results.getInt("type");
-                    String resultData = results.getString("data");
-                    byte[] resultBlockData = DatabaseUtils.getBytes(results, "blockdata");
-                    String resultRolledBack = String.valueOf(LookupFilter.readRolledBack(results, type));
-
-                    String resultUser = UserStatement.getName(connection, resultUserId);
-                    String blockData = BlockUtils.byteDataToString(resultBlockData, resultType);
-
-                    String[] lookupData = new String[] { resultTime, resultUser, String.valueOf(x), String.valueOf(y), String.valueOf(z), String.valueOf(resultType), resultData, resultAction, resultRolledBack, String.valueOf(worldId), blockData };
-
-                    result.add(StringUtils.toStringArray(lookupData));
+            try (QueryGuard.Permit ignored = QueryGuard.acquire()) {
+                if (type.isPostgreSQL() && checkTime == 0) {
+                    for (long probeStart : Lookup.steppedProbeStarts(nowSeconds, 0L, false)) {
+                        List<String[]> probed = readBlockCoordinateRows(connection, worldId, x, y, z,
+                                LookupFilter.clampToInt(probeStart), prefix, type);
+                        if (probed.size() >= QueryGuard.DEFAULT_API_MAX_ROWS) {
+                            return probed;
+                        }
+                    }
                 }
+                result.addAll(readBlockCoordinateRows(connection, worldId, x, y, z, checkTime, prefix, type));
             }
         }
         catch (Exception e) {
@@ -114,6 +105,32 @@ public class BlockAPI {
         }
 
         return result;
+    }
+
+    private static List<String[]> readBlockCoordinateRows(Connection connection, int worldId, int x, int y, int z,
+            int checkTime, TablePrefix prefix, DatabaseType type) throws Exception {
+        List<String[]> rows = new ArrayList<>();
+        LookupRaw.BoundSql bound = buildBlockCoordinateQuery(worldId, x, y, z, checkTime, prefix, type);
+        try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
+                ResultSet results = statement.executeQuery()) {
+            QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
+            while (results.next() && budget.tryConsumeRow(256)) {
+                String resultTime = results.getString("time");
+                int resultUserId = results.getInt("user");
+                String resultAction = results.getString("action");
+                int resultType = results.getInt("type");
+                String resultData = results.getString("data");
+                byte[] resultBlockData = DatabaseUtils.getBytes(results, "blockdata");
+                String resultRolledBack = String.valueOf(LookupFilter.readRolledBack(results, type));
+
+                String resultUser = UserStatement.getName(connection, resultUserId);
+                String blockData = BlockUtils.byteDataToString(resultBlockData, resultType);
+
+                String[] lookupData = new String[] { resultTime, resultUser, String.valueOf(x), String.valueOf(y), String.valueOf(z), String.valueOf(resultType), resultData, resultAction, resultRolledBack, String.valueOf(worldId), blockData };
+                rows.add(StringUtils.toStringArray(lookupData));
+            }
+        }
+        return rows;
     }
 
     public static LookupRaw.BoundSql buildBlockCoordinateQuery(int worldId, int x, int y, int z, int checkTime,
@@ -200,7 +217,7 @@ public class BlockAPI {
                 .append(filter.widIndexHint("block", resolvedType));
         filter.appendWhere(sb, "block", "", resolvedType);
         filter.appendRollbackWhere(sb, "block", "", false, prefix, resolvedType);
-        filter.appendBlockMaterialWhere(sb);
+        filter.appendBlockMaterialWhere(sb, resolvedType);
         int[] actions = blocksOnly && selected.getBlockActions().isEmpty()
                 ? new int[] { BlockAction.BREAK.id(), BlockAction.PLACE.id(), BlockAction.INTERACTION.id() }
                 : selected.getBlockActions().stream().mapToInt(BlockAction::id).toArray();
@@ -233,7 +250,7 @@ public class BlockAPI {
             LookupRaw.BoundSql bound = buildContainerLookupQuery(filter, selected, prefix, type);
 
             List<ContainerRow> rows = new ArrayList<>();
-            Set<Long> blockRowIds = new LinkedHashSet<>();
+            Map<Long, Long> blockRowTimes = new LinkedHashMap<>();
             try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
                     ResultSet results = statement.executeQuery()) {
                 QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
@@ -241,13 +258,13 @@ public class BlockAPI {
                     ContainerRow row = readContainerRow(connection, results, type);
                     rows.add(row);
                     if (row.source == InventorySources.ENTITY_CONTAINER && row.blockRowId > 0L) {
-                        blockRowIds.add(row.blockRowId);
+                        blockRowTimes.putIfAbsent(row.blockRowId, row.blockTime);
                     }
                 }
             }
-            Map<Long, Integer> entityBlockTypes = blockRowIds.isEmpty()
+            Map<Long, Integer> entityBlockTypes = blockRowTimes.isEmpty()
                     ? Collections.emptyMap()
-                    : BlockStatement.loadTypesByRowIds(connection, blockRowIds);
+                    : BlockStatement.loadTypesByRowIds(connection, blockRowTimes);
             for (ContainerRow row : rows) {
                 String containerType = row.source == InventorySources.ENTITY_CONTAINER && row.blockRowId > 0L
                         ? resolveEntityContainerType(entityBlockTypes.get(row.blockRowId))
@@ -295,11 +312,11 @@ public class BlockAPI {
                 .append(userColumn).append(" AS ").append(userColumn)
                 .append(",container_rows.wid AS wid,container_rows.x AS x,container_rows.y AS y,container_rows.z AS z,")
                 .append("container_rows.action AS action,container_rows.type AS type,container_rows.data AS data,container_rows.amount AS amount,")
-                .append(containerMetaCols).append(",0 AS block_rowid FROM ")
+                .append(containerMetaCols).append(",0 AS block_rowid,0 AS block_time FROM ")
                 .append(filter.baseTable("container", "container_rows", prefix)).append(' ');
         filter.appendWhere(sb, "container", "container_rows", resolvedType);
         filter.appendRollbackWhere(sb, "container", "container_rows", false, prefix, resolvedType);
-        filter.appendMaterialWhere(sb, "container_rows");
+        filter.appendMaterialWhere(sb, "container_rows", resolvedType);
         LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
         sb.append(" ORDER BY ").append(containerOrder).append(" LIMIT ?)").addLong(armLimit);
 
@@ -309,13 +326,13 @@ public class BlockAPI {
                 .append(userColumn).append(" AS ").append(userColumn)
                 .append(",spawn_rows.current_wid AS wid,spawn_rows.x AS x,spawn_rows.y AS y,spawn_rows.z AS z,")
                 .append("entity_rows.action AS action,entity_rows.type AS type,entity_rows.data AS data,entity_rows.amount AS amount,")
-                .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid FROM ")
+                .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time FROM ")
                 .append(filter.baseTable("entity_container", "entity_rows", prefix))
                 .append(" INNER JOIN ").append(prefix.table("entity_spawn"))
                 .append(" spawn_rows ON spawn_rows.rowid = entity_rows.entity_spawn_rowid ");
         filter.appendEntityContainerOriginalWhere(sb, "entity_rows", resolvedType);
         filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
-        filter.appendMaterialWhere(sb, "entity_rows");
+        filter.appendMaterialWhere(sb, "entity_rows", resolvedType);
         LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
         sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
 
@@ -326,13 +343,13 @@ public class BlockAPI {
                     .append(userColumn).append(" AS ").append(userColumn)
                     .append(",spawn_rows.current_wid AS wid,spawn_rows.x AS x,spawn_rows.y AS y,spawn_rows.z AS z,")
                     .append("entity_rows.action AS action,entity_rows.type AS type,entity_rows.data AS data,entity_rows.amount AS amount,")
-                    .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid FROM ")
+                    .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time FROM ")
                     .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
                     .append(filter.baseTable("entity_container", "entity_rows", prefix))
                     .append(" ON entity_rows.entity_spawn_rowid = spawn_rows.rowid ");
             filter.appendEntityContainerCurrentWhere(sb, "entity_rows", "spawn_rows", resolvedType);
             filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
-            filter.appendMaterialWhere(sb, "entity_rows");
+            filter.appendMaterialWhere(sb, "entity_rows", resolvedType);
             LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
             sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
         }
@@ -350,6 +367,7 @@ public class BlockAPI {
         return new ContainerRow(
                 results.getInt("source"),
                 results.getLong("block_rowid"),
+                results.getLong("block_time"),
                 results.getLong("time"),
                 resultUser,
                 WorldUtils.getWorldName(results.getInt("wid")),
@@ -379,6 +397,7 @@ public class BlockAPI {
     private static final class ContainerRow {
         private final int source;
         private final long blockRowId;
+        private final long blockTime;
         private final long time;
         private final String username;
         private final String worldName;
@@ -392,10 +411,11 @@ public class BlockAPI {
         private final int action;
         private final int rolledBack;
 
-        private ContainerRow(int source, long blockRowId, long time, String username, String worldName, int x, int y, int z,
+        private ContainerRow(int source, long blockRowId, long blockTime, long time, String username, String worldName, int x, int y, int z,
                              int type, int data, int amount, byte[] metadata, int action, int rolledBack) {
             this.source = source;
             this.blockRowId = blockRowId;
+            this.blockTime = blockTime;
             this.time = time;
             this.username = username;
             this.worldName = worldName;

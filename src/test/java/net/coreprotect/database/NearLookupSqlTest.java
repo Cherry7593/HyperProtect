@@ -53,6 +53,20 @@ class NearLookupSqlTest {
     }
 
     @Test
+    void gridIndexedSmallRadiusUsesRangeAndGridBoundsInsteadOfCartesianAny() throws Exception {
+        var context = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
+        String tsSql = sql(context, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        // Reusable empty context skips hp_near_candidates CTE entirely
+        assertFalse(tsSql.contains("hp_near_candidates"), tsSql);
+        // All 4 grid-indexed tables (block, container, entity_container, item) emit clean range predicates + grid bounds
+        // for covering _grid_idx INCLUDE (x,y,z) instead of Cartesian x = ANY AND z = ANY
+        String expectedGridPredicate = "(wid = ? AND x >= ? AND x <= ? AND z >= ? AND z <= ? AND grid_x = ANY(?::int[]) AND grid_z = ANY(?::int[]))";
+        assertEquals(5, tsSql.split(java.util.regex.Pattern.quote(expectedGridPredicate), -1).length, tsSql);
+        // Non-grid-indexed hp_entity_interaction still uses discrete x = ANY / z = ANY for small radius
+        assertTrue(tsSql.contains("FROM hp_entity_interaction WHERE (wid = ? AND x = ANY(?::int[]) AND z = ANY(?::int[]))"), tsSql);
+    }
+
+    @Test
     void worldOnlyFallbackCteRestrictsToCrossWorldMovers() throws Exception {
         var context = EntityLookupContext.legacy(Set.of(), Set.of());
         // Block-spawn-only world lookup restricts hp_near_candidates CTE to cross-world movers

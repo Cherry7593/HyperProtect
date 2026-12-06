@@ -120,30 +120,27 @@ public class BlockLookup {
                     + (entitySpawnRowId == null ? "" : ",wid,x,y,z");
             String order = InspectorLookup.descendingEventOrder(type);
 
-            InspectorLookup.PreparedPage pageQuery;
+            InspectorLookup.PreparedPage pageQuery = null;
             List<BlockRow> fetchedRows = null;
             boolean hasMore = false;
 
             if (entitySpawnRowId == null) {
                 int[] placedTypes = placedEntityTypeIds();
-                if (InspectorLookup.shouldProbeRecentWindow(type, safePage, checkTime, time)) {
-                    long probeTime = InspectorLookup.recentProbeStart(time);
-                    LookupRaw.BoundSql probeWhere = buildBlockWhere(worldId, x, y, z, probeTime, placedTypes, type);
-                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index, probeWhere,
-                            columns, order, true, false, -1, safePage, safeLimit);
-                    FetchResult probeResult = fetchBlockRows(statement, probePage, safeLimit, false);
-                    if (probeResult.hasMore) {
-                        pageQuery = probePage;
-                        fetchedRows = probeResult.rows;
-                        hasMore = true;
-                    }
-                    else {
-                        where = buildBlockWhere(worldId, x, y, z, checkTime, placedTypes, type);
-                        pageQuery = InspectorLookup.preparePage("block", index, where,
+                if (type.isPostgreSQL() && safePage == 1) {
+                    for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
+                        LookupRaw.BoundSql probeWhere = buildBlockWhere(worldId, x, y, z, probeTime, placedTypes, type);
+                        InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index, probeWhere,
                                 columns, order, true, false, -1, safePage, safeLimit);
+                        FetchResult probeResult = fetchBlockRows(statement, probePage, safeLimit, false);
+                        if (probeResult.hasMore) {
+                            pageQuery = probePage;
+                            fetchedRows = probeResult.rows;
+                            hasMore = true;
+                            break;
+                        }
                     }
                 }
-                else {
+                if (pageQuery == null) {
                     where = buildBlockWhere(worldId, x, y, z, checkTime, placedTypes, type);
                     pageQuery = InspectorLookup.preparePage("block", index, where,
                             columns, order, true, false, -1, safePage, safeLimit);
@@ -293,11 +290,27 @@ public class BlockLookup {
         if (LookupRaw.supportsGridPruning(type, "block")) {
             where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
         }
-        where.append(" AND (");
-        where.appendIntList("action", new int[] { LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN }, false, type);
-        where.append(" OR (action = ? AND ").addInt(LookupActions.ENTITY_KILL);
-        where.appendIntList("type", placedEntityTypes, false, type);
-        where.append(")) AND time >= ?").addLong(checkTime);
+        if (placedEntityTypes != null && placedEntityTypes.length > 0) {
+            where.append(" AND ");
+            where.appendIntList("action", new int[] {
+                    LookupActions.BLOCK_BREAK,
+                    LookupActions.BLOCK_PLACE,
+                    LookupActions.ENTITY_KILL,
+                    LookupActions.ENTITY_SPAWN
+            }, false, type);
+            where.append(" AND (action <> ? OR ").addInt(LookupActions.ENTITY_KILL);
+            where.appendIntList("type", placedEntityTypes, false, type);
+            where.append(") AND time >= ?").addLong(checkTime);
+        }
+        else {
+            where.append(" AND ");
+            where.appendIntList("action", new int[] {
+                    LookupActions.BLOCK_BREAK,
+                    LookupActions.BLOCK_PLACE,
+                    LookupActions.ENTITY_SPAWN
+            }, false, type);
+            where.append(" AND time >= ?").addLong(checkTime);
+        }
         return where.build();
     }
 

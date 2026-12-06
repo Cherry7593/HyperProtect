@@ -2,7 +2,10 @@ package net.coreprotect.database.lookup;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 import org.bukkit.block.Block;
@@ -59,63 +62,73 @@ public class InteractionLookup {
             long time = System.currentTimeMillis() / 1000L;
             long checkTime = offset > 0 ? time - offset : 0L;
 
-            LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
-
             String columns = "rowid as id,time," + type.getUserColumn() + ",action,type,data,rolled_back";
-            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("block", WorldUtils.getWidIndex("block"),
-                    where, columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
+            String index = WorldUtils.getWidIndex("block");
+            String order = InspectorLookup.descendingEventOrder(type);
 
-            StringBuilder resultBuilder = new StringBuilder();
-            int rowsRead = 0;
+            InspectorLookup.PreparedPage pageQuery = null;
+            List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = ps.executeQuery()) {
-                while (results.next()) {
-                    if (rowsRead >= safeLimit) {
+
+            if (type.isPostgreSQL() && safePage == 1) {
+                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
+                    LookupRaw.BoundSql probeWhere = buildInteractionWhere(worldId, x, y, z, probeTime, type);
+                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index,
+                            probeWhere, columns, order, true, safePage, safeLimit);
+                    FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
+                    if (probeResult.hasMore) {
+                        pageQuery = probePage;
+                        fetchedRows = probeResult.rows;
                         hasMore = true;
                         break;
                     }
-                    rowsRead++;
-                    int resultUserId = results.getInt("user");
-                    int resultType = results.getInt("type");
-                    int resultData = results.getInt("data");
-                    long resultTime = results.getLong("time");
-                    int resultRolledBack = InspectorLookup.readRolledBack(results, pageQuery);
-
-                    String resultUser = UserStatement.getName(statement.getConnection(), resultUserId);
-                    String timeAgo = ChatUtils.getTimeSince(resultTime, time, true);
-
-                    if (!found) {
-                        TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
-                        resultBuilder = new StringBuilder(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false) + "\n");
-                    }
-                    found = true;
-
-                    String rbFormat = "";
-                    if (resultRolledBack == 1 || resultRolledBack == 3) {
-                        rbFormat = Color.STRIKETHROUGH;
-                    }
-
-                    String target = MaterialUtils.getBlockDisplayName(resultType, resultData);
-                    if (target.length() > 0 && !target.contains(":")) {
-                        target = "minecraft:" + target.toLowerCase(Locale.ROOT);
-                    }
-                    String storedBlockName = MaterialUtils.getBlockName(resultType);
-                    String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
-
-                    target = InspectorLookup.displayTarget(target);
-                    String dataText = resultData > 0 ? Integer.toString(resultData) : null;
-                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
-
-                    String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
-                    String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
-                    String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip);
-                    resultBuilder.append(timeAgo + " " + Color.WHITE + "- ")
-                            .append(Phrase.build(Phrase.LOOKUP_INTERACTION, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + targetComponent + Color.WHITE, Selector.FIRST))
-                            .append("\n");
-                    PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
                 }
+            }
+            if (pageQuery == null) {
+                LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
+                pageQuery = InspectorLookup.preparePage("block", index, where, columns, order, true, safePage, safeLimit);
+            }
+            if (fetchedRows == null) {
+                FetchResult fullResult = fetchInteractionRows(statement, pageQuery, safeLimit);
+                fetchedRows = fullResult.rows;
+                hasMore = fullResult.hasMore;
+            }
+
+            StringBuilder resultBuilder = new StringBuilder();
+            int rowsRead = fetchedRows.size();
+            for (InteractionRow row : fetchedRows) {
+                String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
+                String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
+
+                if (!found) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
+                    resultBuilder = new StringBuilder(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false) + "\n");
+                }
+                found = true;
+
+                String rbFormat = "";
+                if (row.rolledBack == 1 || row.rolledBack == 3) {
+                    rbFormat = Color.STRIKETHROUGH;
+                }
+
+                String target = MaterialUtils.getBlockDisplayName(row.type, row.data);
+                if (target.length() > 0 && !target.contains(":")) {
+                    target = "minecraft:" + target.toLowerCase(Locale.ROOT);
+                }
+                String storedBlockName = MaterialUtils.getBlockName(row.type);
+                String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
+
+                target = InspectorLookup.displayTarget(target);
+                String dataText = row.data > 0 ? Integer.toString(row.data) : null;
+                String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
+
+                String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
+                String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
+                String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip);
+                resultBuilder.append(timeAgo + " " + Color.WHITE + "- ")
+                        .append(Phrase.build(Phrase.LOOKUP_INTERACTION, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + targetComponent + Color.WHITE, Selector.FIRST))
+                        .append("\n");
+                PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
             }
             long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             result = resultBuilder.toString();
@@ -166,5 +179,53 @@ public class InteractionLookup {
         }
         where.append(" AND action = ? AND time >= ?").addInt(LookupActions.INTERACTION).addLong(checkTime);
         return where.build();
+    }
+
+    private static FetchResult fetchInteractionRows(Statement statement, InspectorLookup.PreparedPage pageQuery, int safeLimit) throws SQLException {
+        List<InteractionRow> rows = new ArrayList<>(safeLimit);
+        boolean hasMore = false;
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = ps.executeQuery()) {
+            while (results.next()) {
+                if (rows.size() >= safeLimit) {
+                    hasMore = true;
+                    break;
+                }
+                rows.add(new InteractionRow(
+                        results.getInt("user"),
+                        results.getInt("type"),
+                        results.getInt("data"),
+                        results.getLong("time"),
+                        InspectorLookup.readRolledBack(results, pageQuery)));
+            }
+        }
+        return new FetchResult(rows, hasMore);
+    }
+
+    private static final class InteractionRow {
+        private final int userId;
+        private final int type;
+        private final int data;
+        private final long time;
+        private final int rolledBack;
+
+        private InteractionRow(int userId, int type, int data, long time, int rolledBack) {
+            this.userId = userId;
+            this.type = type;
+            this.data = data;
+            this.time = time;
+            this.rolledBack = rolledBack;
+        }
+    }
+
+    private static final class FetchResult {
+        private final List<InteractionRow> rows;
+        private final boolean hasMore;
+
+        private FetchResult(List<InteractionRow> rows, boolean hasMore) {
+            this.rows = rows;
+            this.hasMore = hasMore;
+        }
     }
 }

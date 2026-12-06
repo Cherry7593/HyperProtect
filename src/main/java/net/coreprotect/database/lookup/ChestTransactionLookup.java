@@ -121,30 +121,26 @@ public class ChestTransactionLookup {
 
             long existingMinTime = entityMinTime != null ? entityMinTime.longValue() : 0L;
             boolean doubleChestUnion = entitySpawnRowId == null && type.isPostgreSQL() && !exact && ((x != x2) ^ (z != z2));
-            InspectorLookup.PreparedPage pageQuery;
+            InspectorLookup.PreparedPage pageQuery = null;
             List<ChestRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (InspectorLookup.shouldProbeRecentWindow(type, safePage, existingMinTime, time)) {
-                long probeTime = InspectorLookup.recentProbeStart(time);
-                InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
-                        entitySpawnRowId, Long.valueOf(probeTime), doubleChestUnion, exact,
-                        worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
-                        safePage, safeLimit, prefix, type);
-                FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
-                if (probeResult.hasMore) {
-                    pageQuery = probePage;
-                    fetchedRows = probeResult.rows;
-                    hasMore = true;
-                }
-                else {
-                    pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
-                            entitySpawnRowId, entityMinTime, doubleChestUnion, exact,
+            if (type.isPostgreSQL() && safePage == 1) {
+                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, existingMinTime, false)) {
+                    InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                            entitySpawnRowId, Long.valueOf(probeTime), doubleChestUnion, exact,
                             worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
                             safePage, safeLimit, prefix, type);
+                    FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
+                    if (probeResult.hasMore) {
+                        pageQuery = probePage;
+                        fetchedRows = probeResult.rows;
+                        hasMore = true;
+                        break;
+                    }
                 }
             }
-            else {
+            if (pageQuery == null) {
                 pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
                         entitySpawnRowId, entityMinTime, doubleChestUnion, exact,
                         worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,

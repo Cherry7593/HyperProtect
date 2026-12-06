@@ -40,24 +40,22 @@ public class BlockLookup {
             int y = block.getY();
             int z = block.getZ();
             long cacheTimeMillis = System.currentTimeMillis();
+            long nowSeconds = cacheTimeMillis / 1000L;
             int worldId = WorldUtils.getWorldId(block.getWorld().getName());
             DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
             TablePrefix prefix = TablePrefix.current();
-            LookupRaw.BoundSql query = buildWhoPlacedSql(worldId, x, y, z, prefix, type);
 
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement prepared = query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = prepared.executeQuery()) {
-                while (results.next()) {
-                    int resultUserId = results.getInt("user");
-                    int resultType = results.getInt("type");
-
-                    result = UserStatement.getName(statement.getConnection(), resultUserId);
-                    if (result.length() > 0) {
-                        Material resultMaterial = MaterialUtils.getType(resultType);
-                        CacheHandler.lookupCache.put("" + x + "." + y + "." + z + "." + worldId + "", new Object[] { cacheTimeMillis, result, resultMaterial });
+            if (type.isPostgreSQL()) {
+                for (long probeStart : Lookup.steppedProbeStarts(nowSeconds, 0L, false)) {
+                    String probed = queryWhoPlaced(statement, worldId, x, y, z, probeStart, cacheTimeMillis, prefix, type);
+                    if (probed != null) {
+                        return probed;
                     }
                 }
+            }
+            String full = queryWhoPlaced(statement, worldId, x, y, z, 0L, cacheTimeMillis, prefix, type);
+            if (full != null) {
+                result = full;
             }
         }
         catch (Exception e) {
@@ -67,7 +65,31 @@ public class BlockLookup {
         return result;
     }
 
+    private static String queryWhoPlaced(Statement statement, int worldId, int x, int y, int z, long minTime,
+            long cacheTimeMillis, TablePrefix prefix, DatabaseType type) throws Exception {
+        LookupRaw.BoundSql query = buildWhoPlacedSql(worldId, x, y, z, minTime, prefix, type);
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement prepared = query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = prepared.executeQuery()) {
+            if (results.next()) {
+                int resultUserId = results.getInt("user");
+                int resultType = results.getInt("type");
+                String userName = UserStatement.getName(statement.getConnection(), resultUserId);
+                if (userName != null && userName.length() > 0) {
+                    Material resultMaterial = MaterialUtils.getType(resultType);
+                    CacheHandler.lookupCache.put("" + x + "." + y + "." + z + "." + worldId + "", new Object[] { cacheTimeMillis, userName, resultMaterial });
+                }
+                return userName == null ? "" : userName;
+            }
+        }
+        return null;
+    }
+
     public static LookupRaw.BoundSql buildWhoPlacedSql(int worldId, int x, int y, int z, TablePrefix prefix, DatabaseType type) {
+        return buildWhoPlacedSql(worldId, x, y, z, 0L, prefix, type);
+    }
+
+    public static LookupRaw.BoundSql buildWhoPlacedSql(int worldId, int x, int y, int z, long minTime, TablePrefix prefix, DatabaseType type) {
         DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
         String table = prefix.table("block");
         String index = resolvedType.isPostgreSQL() ? "" : WorldUtils.getWidIndex("block");
@@ -79,8 +101,11 @@ public class BlockLookup {
             sb.append("grid_x = ? AND grid_z = ? AND ").addInt(x >> 7).addInt(z >> 7);
         }
         LookupRaw.appendRollbackStatePredicate(sb, "block", "", LookupRollbackState.NOT_ROLLED_BACK, false, prefix, resolvedType);
-        sb.append(" AND action = ? ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType)).append(" LIMIT 1 OFFSET 0")
-                .addInt(LookupActions.BLOCK_PLACE);
+        sb.append(" AND action = ?").addInt(LookupActions.BLOCK_PLACE);
+        if (minTime > 0L) {
+            sb.append(" AND time >= ?").addLong(minTime);
+        }
+        sb.append(" ORDER BY ").append(InspectorLookup.descendingEventOrder(resolvedType)).append(" LIMIT 1 OFFSET 0");
         return sb.build();
     }
 

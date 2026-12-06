@@ -141,11 +141,9 @@ public class Rollback extends RollbackUtil {
             if ((!actionList.contains(LookupActions.CONTAINER) && !actionList.contains(5) && !checkUsers.contains("#container")) || exactEntityContainerId != null) {
                 boolean includeEntitySpawns = entityActionFilter.includesAnySpawn(actionList, Config.getGlobal().ROLLBACK_ENTITIES);
                 if (replaySnapshot == null && !lookup && rollbackType == 0 && radius != null && includeEntitySpawns) {
-                    Set<UUID> databaseCandidates = includeItemLookup
-                            ? EntitySpawnStatement.loadActiveUuids(statement.getConnection(), location, radius)
-                            : EntitySpawnStatement.loadActiveUuids(statement.getConnection(), location, radius, startTime, endTime);
-                    EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(location, radius, databaseCandidates);
-                    entityContext = EntityLookupContext.legacy(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
+                    entityContext = includeItemLookup
+                            ? EntitySpawnStatement.loadLookupContext(statement.getConnection(), location, radius)
+                            : EntitySpawnStatement.loadLookupContext(statement.getConnection(), location, radius, startTime, endTime);
                     entityLocationsReconciled = true;
                 }
                 if (replaySnapshot != null) {
@@ -247,9 +245,7 @@ public class Rollback extends RollbackUtil {
                 }
                 else {
                     if (!lookup && radius != null && !entityLocationsReconciled) {
-                        Set<UUID> databaseCandidates = EntitySpawnStatement.loadActiveUuids(statement.getConnection(), location, radius);
-                        EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(location, radius, databaseCandidates);
-                        entityContext = EntityLookupContext.legacy(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
+                        entityContext = EntitySpawnStatement.loadLookupContext(statement.getConnection(), location, radius);
                     }
                     LookupRollbackState itemRollbackState = resolveRestoreLookupState(rollbackType, lookup, itemActionList, null, true);
                     itemList = itemRollbackState == LookupRollbackState.ANY

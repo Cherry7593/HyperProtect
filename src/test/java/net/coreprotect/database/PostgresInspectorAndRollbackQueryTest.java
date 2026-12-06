@@ -61,8 +61,11 @@ class PostgresInspectorAndRollbackQueryTest {
         LookupRaw.BoundSql pgWhere = BlockLookup.buildBlockWhere(
                 1, -129, 64, -1, 0L, placedEntityTypes, DatabaseType.POSTGRESQL_TIMESCALEDB);
         assertTrue(pgWhere.sql().contains("wid = ? AND x = ? AND z = ? AND y = ? AND grid_x = ? AND grid_z = ?"));
-        assertTrue(pgWhere.sql().contains("action = ANY(?::int[])"));
-        assertTrue(pgWhere.sql().contains("type = ANY(?::int[])"));
+        assertTrue(pgWhere.sql().contains("AND action = ANY(?::int[]) AND (action <> ? OR type = ANY(?::int[])) AND time >= ?"),
+                "BlockLookup must use sargable action = ANY(0,1,3,13) AND (action <> 3 OR type = ANY(?)): " + pgWhere.sql());
+        LookupRaw.ArrayParam pgActions = assertInstanceOf(LookupRaw.ArrayParam.class, pgWhere.parameters().get(6));
+        assertEquals(List.of(LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE, LookupActions.ENTITY_KILL, LookupActions.ENTITY_SPAWN),
+                List.of(pgActions.elements()));
         // wid=1, x=-129, z=-1, y=64, grid_x=(-129 >> 7 = -2), grid_z=(-1 >> 7 = -1)
         assertEquals(1, pgWhere.parameters().get(0));
         assertEquals(-129, pgWhere.parameters().get(1));
@@ -106,7 +109,7 @@ class PostgresInspectorAndRollbackQueryTest {
         // MySQL keeps legacy IN(...) and USE INDEX(wid) with no grid_x/grid_z and legacy COUNT_CAP + 1
         LookupRaw.BoundSql mysqlWhere = BlockLookup.buildBlockWhere(1, 10, 64, 20, 0L, placedEntityTypes, DatabaseType.MYSQL);
         assertFalse(mysqlWhere.sql().contains("grid_x"));
-        assertTrue(mysqlWhere.sql().contains("action IN (?,?,?)"));
+        assertTrue(mysqlWhere.sql().contains("action IN (?,?,?,?) AND (action <> ? OR type IN (?,?))"), mysqlWhere.sql());
         InspectorLookup.PreparedPage mysqlPage = InspectorLookup.buildPage(
                 "block", "USE INDEX(wid) ", mysqlWhere, "rowid as id,time,user,action,type,data,rolled_back",
                 InspectorLookup.descendingEventOrder(DatabaseType.MYSQL),
@@ -432,18 +435,25 @@ class PostgresInspectorAndRollbackQueryTest {
     void signStatementUsesTimeFirstOrderAndLateralUnnestOnPostgres() throws Exception {
         String pgBefore = SignStatement.buildLoadBlockStateSql("hp_", DatabaseType.POSTGRESQL_TIMESCALEDB, true);
         assertTrue(pgBefore.contains("\"user\"=?"), pgBefore);
+        assertTrue(pgBefore.contains("AND face=?"), "PG sign state query must not wrap NOT NULL face in COALESCE: " + pgBefore);
+        assertFalse(pgBefore.contains("COALESCE(face"), pgBefore);
         assertTrue(pgBefore.endsWith("ORDER BY time DESC, rowid DESC LIMIT 1"), pgBefore);
 
         String pgAfter = SignStatement.buildLoadBlockStateSql("hp_", DatabaseType.POSTGRESQL, false);
+        assertTrue(pgAfter.contains("AND face=?"), pgAfter);
+        assertFalse(pgAfter.contains("COALESCE(face"), pgAfter);
         assertTrue(pgAfter.endsWith("ORDER BY time ASC, rowid ASC LIMIT 1"), pgAfter);
 
         String mysqlBefore = SignStatement.buildLoadBlockStateSql("co_", DatabaseType.MYSQL, true);
         assertTrue(mysqlBefore.contains("user=?"), mysqlBefore);
+        assertTrue(mysqlBefore.contains("AND COALESCE(face,0)=?"), mysqlBefore);
         assertTrue(mysqlBefore.endsWith("ORDER BY rowid DESC LIMIT 1"), mysqlBefore);
 
         String lateralSql = SignStatement.buildPostgresRollbackStatesSql("hp_");
         assertTrue(lateralSql.contains("unnest(?::bigint[], ?::bigint[], ?::smallint[], ?::int[], ?::int[], ?::int[], ?::smallint[])"), lateralSql);
         assertTrue(lateralSql.contains("CROSS JOIN LATERAL"), lateralSql);
+        assertTrue(lateralSql.contains("AND s.face = req.face "), "PG lateral sign query must use direct s.face = req.face: " + lateralSql);
+        assertFalse(lateralSql.contains("COALESCE(s.face"), lateralSql);
         assertTrue(lateralSql.contains("s.time <= req.after_time AND (s.time, s.rowid) < (req.after_time, req.after_id)"), lateralSql);
         assertTrue(lateralSql.contains("ORDER BY s.time DESC, s.rowid DESC LIMIT 1"), lateralSql);
         assertFalse(lateralSql.contains("UNION ALL"), lateralSql);
@@ -604,6 +614,124 @@ class PostgresInspectorAndRollbackQueryTest {
             ConfigHandler.inspecting.remove("ce_inspect_tester");
             top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge.clearRecentInspect(playerUuid);
         }
+    }
+
+    @Test
+    void blockStatementLoadTypesByRowIdsUsesTimeBoundsAndLateralUnnestOnPostgres() throws Exception {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        List<String> capturedSql = new ArrayList<>();
+        List<String> createdArrayTypes = new ArrayList<>();
+        AtomicInteger freedArrays = new AtomicInteger();
+        Connection conn = recordingConnection(capturedSql, createdArrayTypes, freedArrays);
+
+        java.util.Map<Long, Long> timedIds = new java.util.LinkedHashMap<>();
+        timedIds.put(1001L, 1_700_000_100L);
+        timedIds.put(1002L, 1_700_000_500L);
+        BlockStatement.loadTypesByRowIds(conn, timedIds);
+
+        assertEquals(1, capturedSql.size());
+        String sql = capturedSql.get(0);
+        assertTrue(sql.contains("unnest(?::bigint[], ?::bigint[], ?::bigint[]) AS req(target_id, min_time, max_time)"), sql);
+        assertTrue(sql.contains("CROSS JOIN LATERAL"), sql);
+        assertTrue(sql.contains("WHERE b.time BETWEEN ? AND ? AND b.time BETWEEN req.min_time AND req.max_time AND b.rowid = req.target_id LIMIT 1"), sql);
+        assertEquals(List.of("int8", "int8", "int8"), createdArrayTypes);
+        assertEquals(3, freedArrays.get(), "All 3 JDBC arrays must be freed");
+    }
+
+    @Test
+    void steppedTimeWindowProbesExpandAcrossInteractionSignAndWhoPlacedLookups() throws Exception {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        ConfigHandler.playerIdCacheReversed.put(77, "inspector_actor");
+        ConfigHandler.worlds.put("pg_step_world", 88);
+        ConfigHandler.worldsReversed.put(88, "pg_step_world");
+        new net.coreprotect.listener.channel.PluginChannelListener();
+        try {
+            // 1. SignMessageLookup.buildSignWhere supports minTime > 0
+            LookupRaw.BoundSql timedSign = SignMessageLookup.buildSignWhere(88, 10, 64, 20, 1_700_000_000L, DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertTrue(timedSign.sql().contains("AND time >= ?"), timedSign.sql());
+            assertEquals(1_700_000_000L, timedSign.parameters().get(timedSign.parameters().size() - 1));
+
+            // 2. BlockLookup.buildWhoPlacedSql supports minTime > 0
+            LookupRaw.BoundSql timedWhoPlaced = net.coreprotect.database.BlockLookup.buildWhoPlacedSql(
+                    88, 10, 64, 20, 1_700_000_000L, TablePrefix.of("hp_"), DatabaseType.POSTGRESQL_TIMESCALEDB);
+            assertTrue(timedWhoPlaced.sql().contains("AND time >= ? ORDER BY time DESC, rowid DESC LIMIT 1 OFFSET 0"), timedWhoPlaced.sql());
+            assertEquals(1_700_000_000L, timedWhoPlaced.parameters().get(timedWhoPlaced.parameters().size() - 1));
+
+            // 3. whoPlaced stepped probe stops immediately on tier 2 (7d) when tier 1 (24h) is empty!
+            List<String> whoPlacedSqls = new ArrayList<>();
+            AtomicInteger whoPlacedCall = new AtomicInteger(0);
+            Statement whoStmt = mockSteppedInspectorStatement(whoPlacedSqls, whoPlacedCall, 2, 1, false);
+            org.bukkit.World world = org.mockito.Mockito.mock(org.bukkit.World.class);
+            org.mockito.Mockito.when(world.getName()).thenReturn("pg_step_world");
+            org.bukkit.block.BlockState blockState = org.mockito.Mockito.mock(org.bukkit.block.BlockState.class);
+            org.mockito.Mockito.when(blockState.getWorld()).thenReturn(world);
+            org.mockito.Mockito.when(blockState.getX()).thenReturn(10);
+            org.mockito.Mockito.when(blockState.getY()).thenReturn(64);
+            org.mockito.Mockito.when(blockState.getZ()).thenReturn(20);
+
+            String placer = net.coreprotect.database.BlockLookup.whoPlaced(whoStmt, blockState);
+            assertEquals("inspector_actor", placer);
+            assertEquals(2, whoPlacedSqls.size(), "whoPlaced must stop at 7d tier (call 2) without scanning 30d/180d/full: " + whoPlacedSqls);
+            assertTrue(whoPlacedSqls.get(0).contains("AND time >= ?"), whoPlacedSqls.get(0));
+            assertTrue(whoPlacedSqls.get(1).contains("AND time >= ?"), whoPlacedSqls.get(1));
+
+            // 4. InteractionLookup stepped probe expands 24h -> 7d -> stops on tier 2 when > limit rows hit!
+            org.bukkit.command.CommandSender sender = org.mockito.Mockito.mock(org.bukkit.command.CommandSender.class);
+            org.mockito.Mockito.when(sender.getName()).thenReturn("step_tester");
+            org.mockito.Mockito.when(sender.hasPermission(org.mockito.ArgumentMatchers.anyString())).thenReturn(true);
+            List<String> interactionSqls = new ArrayList<>();
+            AtomicInteger interactionCall = new AtomicInteger(0);
+            Statement interactionStmt = mockSteppedInspectorStatement(interactionSqls, interactionCall, 2, 3, false);
+            String interactionText = InteractionLookup.performCoordinateLookup(
+                    "co", interactionStmt, 88, 10, 64, 20, sender, 0, 1, 2, 0L);
+            assertTrue(interactionText.contains("1/2+"), interactionText);
+            assertEquals(2, interactionSqls.size(), "InteractionLookup must stop at 7d tier when hasMore=true: " + interactionSqls);
+
+            // 5. SignMessageLookup stepped probe expands 24h -> 7d -> 30d -> 180d -> full (5 calls when sparse)
+            List<String> signSqls = new ArrayList<>();
+            AtomicInteger signCall = new AtomicInteger(0);
+            Statement signStmt = mockSteppedInspectorStatement(signSqls, signCall, 5, 1, true);
+            org.bukkit.Location signLoc = new org.bukkit.Location(world, 10, 64, 20);
+            List<String> signLines = SignMessageLookup.performLookup("co", signStmt, signLoc, sender, 1, 2, 0L);
+            assertFalse(signLines.isEmpty());
+            assertEquals(5, signSqls.size(), "Sparse SignMessageLookup must step 24h->7d->30d->180d->full: " + signSqls);
+            assertTrue(signSqls.get(0).contains("AND time >= ?"), signSqls.get(0));
+            assertFalse(signSqls.get(4).contains("AND time >= ?"), "Final full fallback must have no time lower bound: " + signSqls.get(4));
+        }
+        finally {
+            ConfigHandler.playerIdCacheReversed.remove(77);
+            ConfigHandler.worlds.remove("pg_step_world");
+            ConfigHandler.worldsReversed.remove(88);
+        }
+    }
+
+    private static Statement mockSteppedInspectorStatement(List<String> capturedSqls, AtomicInteger callCounter,
+            int hitOnCall, int hitRowCount, boolean signRows) {
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        capturedSqls.add((String) args[0]);
+                        return (PreparedStatement) Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (pProxy, pMethod, pArgs) -> {
+                                    if ("executeQuery".equals(pMethod.getName())) {
+                                        int call = callCounter.incrementAndGet();
+                                        return inspectorRowsResultSet(call >= hitOnCall ? hitRowCount : 0, signRows);
+                                    }
+                                    return defaultReturn(pMethod.getReturnType());
+                                });
+                    }
+                    if ("createArrayOf".equals(method.getName())) {
+                        return mockArray(new AtomicInteger());
+                    }
+                    return defaultReturn(method.getReturnType());
+                });
+        return statementFor(conn);
     }
 
     private static Statement mockInspectorRowsStatement(int rowCount, boolean signRows) {

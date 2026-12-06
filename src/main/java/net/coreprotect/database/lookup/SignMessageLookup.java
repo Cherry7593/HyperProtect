@@ -2,6 +2,7 @@ package net.coreprotect.database.lookup;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -66,40 +67,52 @@ public class SignMessageLookup {
             long time = (System.currentTimeMillis() / 1000L);
             int worldId = WorldUtils.getWorldId(l.getWorld().getName());
 
-            LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, type);
-
             String columns = "rowid as id,time," + type.getUserColumn() + ",face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,rolled_back";
-            InspectorLookup.PreparedPage pageQuery = InspectorLookup.preparePage("sign", WorldUtils.getWidIndex("sign"),
-                    where, columns, InspectorLookup.descendingEventOrder(type), true, safePage, safeLimit);
+            String index = WorldUtils.getWidIndex("sign");
+            String order = InspectorLookup.descendingEventOrder(type);
 
-            int rowsRead = 0;
+            InspectorLookup.PreparedPage pageQuery = null;
+            List<SignRow> fetchedRows = null;
             boolean hasMore = false;
-            try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                    PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                    ResultSet results = ps.executeQuery()) {
-                while (results.next()) {
-                    if (rowsRead >= safeLimit) {
+
+            if (type.isPostgreSQL() && safePage == 1) {
+                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, 0L, false)) {
+                    LookupRaw.BoundSql probeWhere = buildSignWhere(worldId, x, y, z, probeTime, type);
+                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("sign", index,
+                            probeWhere, columns, order, true, safePage, safeLimit);
+                    FetchResult probeResult = fetchSignRows(statement, probePage, safeLimit);
+                    if (probeResult.hasMore) {
+                        pageQuery = probePage;
+                        fetchedRows = probeResult.rows;
                         hasMore = true;
                         break;
                     }
-                    rowsRead++;
-                    long resultTime = results.getLong("time");
-                    int resultUserId = results.getInt("user");
-                    boolean isFront = results.getInt("face") == 0;
-                    String message = SignLookupText.read(results, isFront);
-                    String parsedMessage = HEX_FORMATTING.matcher(message).replaceAll("");
-                    String resultUser = UserStatement.getName(statement.getConnection(), resultUserId);
-                    String timeAgo = ChatUtils.getTimeSince(resultTime, time, true);
-
-                    if (!found) {
-                        TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
-                        result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.SIGN_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false));
-                    }
-                    found = true;
-                    String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
-                    result.add(timeAgo + Color.WHITE + " - " + actorAndSeparator(actorDisplay, InspectorLookup.readRolledBack(results, pageQuery)) + "\n" + parsedMessage);
-                    PluginChannelListener.getInstance().sendMessageData(commandSender, resultTime, resultUser, message, true, x, y, z, worldId);
                 }
+            }
+            if (pageQuery == null) {
+                LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, 0L, type);
+                pageQuery = InspectorLookup.preparePage("sign", index, where, columns, order, true, safePage, safeLimit);
+            }
+            if (fetchedRows == null) {
+                FetchResult fullResult = fetchSignRows(statement, pageQuery, safeLimit);
+                fetchedRows = fullResult.rows;
+                hasMore = fullResult.hasMore;
+            }
+
+            int rowsRead = fetchedRows.size();
+            for (SignRow row : fetchedRows) {
+                String parsedMessage = HEX_FORMATTING.matcher(row.message).replaceAll("");
+                String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
+                String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
+
+                if (!found) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, worldId, x, y, z);
+                    result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.SIGN_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(command, worldId, x, y, z, false, false));
+                }
+                found = true;
+                String actorDisplay = LocalizedNames.formatActorComponent(resultUser, command);
+                result.add(timeAgo + Color.WHITE + " - " + actorAndSeparator(actorDisplay, row.rolledBack) + "\n" + parsedMessage);
+                PluginChannelListener.getInstance().sendMessageData(commandSender, row.time, resultUser, row.message, true, x, y, z, worldId);
             }
             long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
@@ -141,11 +154,64 @@ public class SignMessageLookup {
     }
 
     public static LookupRaw.BoundSql buildSignWhere(int worldId, int x, int y, int z, DatabaseType type) {
+        return buildSignWhere(worldId, x, y, z, 0L, type);
+    }
+
+    public static LookupRaw.BoundSql buildSignWhere(int worldId, int x, int y, int z, long minTime, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ? AND x = ? AND z = ? AND y = ? AND ")
                 .addInt(worldId).addInt(x).addInt(z).addInt(y);
         where.appendIntList("action", new int[] { SignActions.PLACE, SignActions.EDIT }, false, type);
         where.append(" AND ").append(SignLookupText.HAS_VISIBLE_TEXT);
+        if (minTime > 0L) {
+            where.append(" AND time >= ?").addLong(minTime);
+        }
         return where.build();
+    }
+
+    private static FetchResult fetchSignRows(Statement statement, InspectorLookup.PreparedPage pageQuery, int safeLimit) throws SQLException {
+        List<SignRow> rows = new ArrayList<>(safeLimit);
+        boolean hasMore = false;
+        try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                PreparedStatement ps = pageQuery.query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
+                ResultSet results = ps.executeQuery()) {
+            while (results.next()) {
+                if (rows.size() >= safeLimit) {
+                    hasMore = true;
+                    break;
+                }
+                long resultTime = results.getLong("time");
+                int resultUserId = results.getInt("user");
+                boolean isFront = results.getInt("face") == 0;
+                String message = SignLookupText.read(results, isFront);
+                int rolledBack = InspectorLookup.readRolledBack(results, pageQuery);
+                rows.add(new SignRow(resultTime, resultUserId, message, rolledBack));
+            }
+        }
+        return new FetchResult(rows, hasMore);
+    }
+
+    private static final class SignRow {
+        private final long time;
+        private final int userId;
+        private final String message;
+        private final int rolledBack;
+
+        private SignRow(long time, int userId, String message, int rolledBack) {
+            this.time = time;
+            this.userId = userId;
+            this.message = message;
+            this.rolledBack = rolledBack;
+        }
+    }
+
+    private static final class FetchResult {
+        private final List<SignRow> rows;
+        private final boolean hasMore;
+
+        private FetchResult(List<SignRow> rows, boolean hasMore) {
+            this.rows = rows;
+            this.hasMore = hasMore;
+        }
     }
 }

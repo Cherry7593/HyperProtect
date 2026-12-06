@@ -59,10 +59,11 @@ public class SignStatement {
             order = before ? ConfigHandler.getDescendingEventOrder() : ConfigHandler.getAscendingEventOrder();
         }
         String comparison = before ? "<" : ">=";
+        String facePredicate = effectiveType.isPostgreSQL() ? "face=?" : "COALESCE(face,0)=?";
         return "SELECT rowid, time, color, color_secondary, data, waxed, line_1, line_2, line_3, line_4, line_5, line_6, line_7, line_8 FROM "
                 + prefix + "sign WHERE " + effectiveType.getUserColumn() + "=? AND "
                 + LocationQuery.predicate("wid", "=?") + " AND " + LocationQuery.predicate("x", "=?") + " AND y=? AND "
-                + LocationQuery.predicate("z", "=?") + " AND time" + comparison + "? AND COALESCE(face,0)=? ORDER BY " + order + " LIMIT 1";
+                + LocationQuery.predicate("z", "=?") + " AND time" + comparison + "? AND " + facePredicate + " ORDER BY " + order + " LIMIT 1";
     }
 
     public static SignState loadBlockState(Connection connection, int actor, int world, int x, int y, int z, int time, boolean before) throws SQLException {
@@ -130,7 +131,7 @@ public class SignStatement {
                 + "s.line_1, s.line_2, s.line_3, s.line_4, s.line_5, s.line_6, s.line_7, s.line_8 "
                 + "FROM " + prefix + "sign s "
                 + "WHERE s.wid = req.wid AND s.x = req.x AND s.y = req.y AND s.z = req.z "
-                + "AND COALESCE(s.face, 0) = req.face "
+                + "AND s.face = req.face "
                 + "AND s.time <= req.after_time AND (s.time, s.rowid) < (req.after_time, req.after_id) "
                 + "ORDER BY s.time DESC, s.rowid DESC LIMIT 1"
                 + ") AS previous_sign";
