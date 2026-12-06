@@ -103,13 +103,17 @@ public final class PurgeFilter {
      * @return the SQL condition, or null when the purge keeps every row of the table
      */
     public String deleteCondition(String table) {
-        return deleteCondition(table, ConfigHandler.prefix);
+        return deleteCondition(table, ConfigHandler.prefix, ConfigHandler.databaseType);
     }
 
     public String deleteCondition(String table, String prefix) {
+        return deleteCondition(table, prefix, ConfigHandler.databaseType);
+    }
+
+    public String deleteCondition(String table, String prefix, DatabaseType databaseType) {
         String safePrefix = safePrefix(prefix);
         if (table.equals("block")) {
-            return blockCondition("", safePrefix);
+            return blockCondition("", safePrefix, databaseType);
         }
         if (table.equals("entity")) {
             if (!purgesEntitiesByTime()) {
@@ -147,7 +151,7 @@ public final class PurgeFilter {
      *            the table prefix for entity_spawn active-tracking retention
      * @return the SQL condition
      */
-    private String blockCondition(String qualifier, String prefix) {
+    private String blockCondition(String qualifier, String prefix, DatabaseType databaseType) {
         String safePrefix = safePrefix(prefix);
         String blockRef = qualifier.isEmpty() ? safePrefix + "block." : qualifier;
         StringBuilder condition = new StringBuilder(timeCondition(qualifier));
@@ -155,6 +159,24 @@ public final class PurgeFilter {
             condition.append(" AND ").append(qualifier).append("wid = ").append(worldId);
         }
         if (radius != null) {
+            if (databaseType != null && databaseType.isPostgreSQL()) {
+                int minGridX = Math.min(radius[1], radius[2]) >> 7;
+                int maxGridX = Math.max(radius[1], radius[2]) >> 7;
+                int minGridZ = Math.min(radius[5], radius[6]) >> 7;
+                int maxGridZ = Math.max(radius[5], radius[6]) >> 7;
+                if (minGridX == maxGridX) {
+                    condition.append(" AND ").append(qualifier).append("grid_x = ").append(minGridX);
+                }
+                else {
+                    condition.append(" AND ").append(qualifier).append("grid_x BETWEEN ").append(minGridX).append(" AND ").append(maxGridX);
+                }
+                if (minGridZ == maxGridZ) {
+                    condition.append(" AND ").append(qualifier).append("grid_z = ").append(minGridZ);
+                }
+                else {
+                    condition.append(" AND ").append(qualifier).append("grid_z BETWEEN ").append(minGridZ).append(" AND ").append(maxGridZ);
+                }
+            }
             condition.append(" AND ").append(qualifier).append("x >= ").append(radius[1]).append(" AND ").append(qualifier).append("x <= ").append(radius[2]);
             if (radius[3] != null) {
                 condition.append(" AND ").append(qualifier).append("y >= ").append(radius[3]).append(" AND ").append(qualifier).append("y <= ").append(radius[4]);
@@ -195,13 +217,22 @@ public final class PurgeFilter {
      */
     public String deleteEntitiesOfPurgedKills(DatabaseType databaseType, String prefix) {
         String safePrefix = safePrefix(prefix);
-        if (databaseType.isMySQL()) {
+        if (databaseType != null && databaseType.isMySQL()) {
             // The join form avoids a dependent subquery on MySQL 5.7 and MariaDB.
             return "DELETE e FROM " + safePrefix + "entity AS e INNER JOIN " + safePrefix + "block AS b ON b.data = e.rowid WHERE "
-                    + killReference("b.") + " AND " + blockCondition("b.", safePrefix);
+                    + killReference("b.") + " AND " + blockCondition("b.", safePrefix, databaseType);
         }
-        return "DELETE FROM " + safePrefix + "entity WHERE rowid IN(SELECT data FROM " + safePrefix + "block WHERE "
-                + killReference("") + " AND " + blockCondition("", safePrefix) + ")";
+        return "DELETE FROM " + safePrefix + "entity WHERE " + purgedKillEntityWhereCondition(databaseType, safePrefix);
+    }
+
+    /**
+     * Builds the {@code WHERE} clause matching {@code co_entity} rows belonging to kill rows removed by this purge,
+     * suitable for batched deletion on PostgreSQL/TimescaleDB.
+     */
+    public String purgedKillEntityWhereCondition(DatabaseType databaseType, String prefix) {
+        String safePrefix = safePrefix(prefix);
+        return "rowid IN (SELECT data FROM " + safePrefix + "block WHERE "
+                + killReference("") + " AND " + blockCondition("", safePrefix, databaseType) + ")";
     }
 
     /**
@@ -317,14 +348,16 @@ public final class PurgeFilter {
     }
 
     private static String activeBlockNotExists(String prefix, String blockRef) {
-        return "NOT EXISTS (SELECT 1 FROM " + prefix + "entity_spawn AS es WHERE es.removed = 0 AND (es.block_rowid = "
-                + blockRef + "rowid OR (" + blockRef + "action = " + LookupActions.ENTITY_KILL
-                + " AND " + blockRef + "type <> 0 AND es.kill_rowid = " + blockRef + "data)))";
+        return "NOT EXISTS (SELECT 1 FROM " + prefix + "entity_spawn AS es WHERE es.removed = 0"
+                + " AND es.block_rowid IS NOT NULL AND es.block_rowid = " + blockRef + "rowid)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + prefix + "entity_spawn AS es WHERE es.removed = 0"
+                + " AND es.kill_rowid IS NOT NULL AND " + blockRef + "action = " + LookupActions.ENTITY_KILL
+                + " AND " + blockRef + "type <> 0 AND es.kill_rowid = " + blockRef + "data)";
     }
 
     private static String activeEntityNotExists(String prefix, String entityRowIdRef) {
-        return "NOT EXISTS (SELECT 1 FROM " + prefix + "entity_spawn AS es WHERE es.removed = 0 AND es.kill_rowid = "
-                + entityRowIdRef + ")";
+        return "NOT EXISTS (SELECT 1 FROM " + prefix + "entity_spawn AS es WHERE es.removed = 0"
+                + " AND es.kill_rowid IS NOT NULL AND es.kill_rowid = " + entityRowIdRef + ")";
     }
 
     private String timeCondition(String qualifier) {

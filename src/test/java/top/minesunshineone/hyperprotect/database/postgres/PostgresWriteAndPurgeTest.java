@@ -28,6 +28,8 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
+import net.coreprotect.command.PurgeCommand;
+import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
 
@@ -226,24 +228,49 @@ class PostgresWriteAndPurgeTest {
         assertEquals(1_700_043_200L, r1.toExclusive());
         assertNull(PostgresPurgeExecutor.parsePartitionRangeBounds("co_block_default", "DEFAULT"));
 
-        // Mock TimescaleDB online purge with no active entity references
+        // Mock TimescaleDB online purge with 1 expired chunk per event table and no active entity references
         Connection conn = mock(Connection.class);
+        PreparedStatement chunkPs = mock(PreparedStatement.class);
+        ResultSet chunkRs = mock(ResultSet.class);
         PreparedStatement checkPs = mock(PreparedStatement.class);
         ResultSet emptyRs = mock(ResultSet.class);
         PreparedStatement dropPs = mock(PreparedStatement.class);
         ResultSet dropRs = mock(ResultSet.class);
         PreparedStatement deletePs = mock(PreparedStatement.class);
+        PreparedStatement rollbackCleanupPs = mock(PreparedStatement.class);
+        List<String> executedDeletes = new ArrayList<>();
+
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("timescaledb_information.chunks"))).thenReturn(chunkPs);
+        when(chunkPs.executeQuery()).thenReturn(chunkRs);
+        // 9 event tables, 1 expired chunk each
+        when(chunkRs.next()).thenReturn(
+                true, false, true, false, true, false,
+                true, false, true, false, true, false,
+                true, false, true, false, true, false);
+        when(chunkRs.getString(1)).thenReturn("_timescaledb_internal");
+        when(chunkRs.getString(2)).thenReturn("_hyper_1_1_chunk");
+        when(chunkRs.getLong(3)).thenReturn(1_600_000_000L);
+        when(chunkRs.getLong(4)).thenReturn(1_600_043_200L);
+        when(chunkRs.getBoolean(5)).thenReturn(true);
 
         when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("drop_chunks"))).thenReturn(dropPs);
         when(dropPs.executeQuery()).thenReturn(dropRs);
-        when(dropRs.next()).thenReturn(true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false);
+        when(dropRs.next()).thenReturn(
+                true, false, true, false, true, false,
+                true, false, true, false, true, false,
+                true, false, true, false, true, false);
 
         when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("SELECT 1 FROM"))).thenReturn(checkPs);
         when(checkPs.executeQuery()).thenReturn(emptyRs);
         when(emptyRs.next()).thenReturn(false);
 
-        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("DELETE FROM"))).thenReturn(deletePs);
-        when(deletePs.executeUpdate()).thenReturn(5);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.startsWith("DELETE FROM "))).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedDeletes.add(sql);
+            return sql.startsWith("DELETE FROM co_rollback_state") ? rollbackCleanupPs : deletePs;
+        });
+        when(deletePs.executeUpdate()).thenReturn(4, 2); // entity=4, skull=2
+        when(rollbackCleanupPs.executeUpdate()).thenReturn(5, 0, 0, 0, 0, 0);
 
         PurgeFilter globalTimeFilter = new PurgeFilter(0L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
         assertTrue(PostgresPurgeExecutor.canRunOnline(globalTimeFilter));
@@ -251,9 +278,139 @@ class PostgresWriteAndPurgeTest {
         PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
                 conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "co_", globalTimeFilter, () -> {});
 
-        assertEquals(9L, summary.chunksOrPartitionsDropped()); // 9 event tables
+        assertEquals(9L, summary.chunksOrPartitionsDropped()); // 9 event tables dropped individually
         assertEquals(0L, summary.protectedSlicesWithTargetedDelete());
+        assertEquals(6L, summary.rowsDeleted()); // entity (4) + skull (2); zero unnecessary event-table DELETEs
         assertEquals(5L, summary.rollbackStateRowsDeleted());
+        assertTrue(executedDeletes.stream().anyMatch(s -> s.startsWith("DELETE FROM co_entity ")));
+        assertTrue(executedDeletes.stream().anyMatch(s -> s.startsWith("DELETE FROM co_skull ")));
+        assertFalse(executedDeletes.stream().anyMatch(s -> s.startsWith("DELETE FROM co_block ")));
+        verify(dropPs, times(9)).setLong(2, 1_600_043_200L);
+        verify(dropPs, times(9)).setLong(3, 1_599_999_999L);
+    }
+
+    @Test
+    void timescalePurgeDropsUnreferencedChunksEvenWhenAnotherOldChunkHasLiveEntity() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement chunkPs = mock(PreparedStatement.class);
+        ResultSet blockChunksRs = mock(ResultSet.class);
+        ResultSet emptyChunksRs = mock(ResultSet.class);
+        PreparedStatement activeCheckPs = mock(PreparedStatement.class);
+        ResultSet activeCheckRs = mock(ResultSet.class);
+        PreparedStatement matchCheckPs = mock(PreparedStatement.class);
+        ResultSet matchCheckRs = mock(ResultSet.class);
+        PreparedStatement dropPs = mock(PreparedStatement.class);
+        ResultSet dropRs = mock(ResultSet.class);
+        PreparedStatement deletePs = mock(PreparedStatement.class);
+        List<String> executedSql = new ArrayList<>();
+
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedSql.add(sql);
+            if (sql.contains("timescaledb_information.chunks")) {
+                return chunkPs;
+            }
+            if (sql.contains("drop_chunks")) {
+                return dropPs;
+            }
+            if (sql.contains("active_ref")) {
+                return activeCheckPs;
+            }
+            if (sql.startsWith("SELECT 1 FROM co_block WHERE ")) {
+                return matchCheckPs;
+            }
+            return deletePs;
+        });
+
+        when(chunkPs.executeQuery()).thenReturn(blockChunksRs, emptyChunksRs);
+        when(emptyChunksRs.next()).thenReturn(false);
+        // 3 expired chunks on co_block: chunk 1 has a live entity (protected), chunks 2 & 3 are clean (dropped!)
+        when(blockChunksRs.next()).thenReturn(true, true, true, false);
+        when(blockChunksRs.getString(1)).thenReturn("_timescaledb_internal");
+        when(blockChunksRs.getString(2)).thenReturn("chunk_1", "chunk_2", "chunk_3");
+        when(blockChunksRs.getLong(3)).thenReturn(1_600_000_000L, 1_600_043_200L, 1_600_086_400L);
+        when(blockChunksRs.getLong(4)).thenReturn(1_600_043_200L, 1_600_086_400L, 1_600_129_600L);
+        when(blockChunksRs.getBoolean(5)).thenReturn(true, true, false);
+
+        when(activeCheckPs.executeQuery()).thenReturn(activeCheckRs);
+        when(activeCheckRs.next()).thenReturn(true, false, false);
+
+        when(matchCheckPs.executeQuery()).thenReturn(matchCheckRs);
+        when(matchCheckRs.next()).thenReturn(true);
+
+        when(dropPs.executeQuery()).thenReturn(dropRs);
+        when(dropRs.next()).thenReturn(true, false, true, false);
+
+        when(deletePs.executeUpdate()).thenReturn(15, 0);
+
+        PurgeFilter filter = new PurgeFilter(0L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
+        PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
+                conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "co_", filter, () -> {});
+
+        assertEquals(2L, summary.chunksOrPartitionsDropped());
+        assertEquals(1L, summary.protectedSlicesWithTargetedDelete());
+        assertEquals(15L, summary.rowsDeleted());
+
+        // Active reference check on co_block splits OR into UNION ALL
+        assertTrue(executedSql.stream().anyMatch(s -> s.contains("UNION ALL") && s.contains("es.block_rowid IS NOT NULL") && s.contains("es.kill_rowid IS NOT NULL")));
+        assertFalse(executedSql.stream().anyMatch(s -> s.contains("es.block_rowid = b.rowid OR")));
+
+        // Targeted delete is strictly bounded to protected chunk 1 only
+        List<String> blockDeletes = executedSql.stream().filter(s -> s.startsWith("DELETE FROM co_block ")).toList();
+        assertEquals(1, blockDeletes.size());
+        assertTrue(blockDeletes.get(0).contains("time >= 1600000000 AND time < 1600043200"));
+        verify(dropPs).setLong(2, 1_600_086_400L);
+        verify(dropPs).setLong(3, 1_600_043_199L);
+        verify(dropPs).setLong(2, 1_600_129_600L);
+        verify(dropPs).setLong(3, 1_600_086_399L);
+    }
+
+    @Test
+    void timescalePurgeSkipsCompressedBoundaryChunkDeleteWhenNoRowsExistBeforeCutoff() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement chunkPs = mock(PreparedStatement.class);
+        ResultSet blockChunksRs = mock(ResultSet.class);
+        ResultSet emptyChunksRs = mock(ResultSet.class);
+        PreparedStatement matchCheckPs = mock(PreparedStatement.class);
+        ResultSet matchCheckRs = mock(ResultSet.class);
+        PreparedStatement deletePs = mock(PreparedStatement.class);
+        List<String> executedSql = new ArrayList<>();
+
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedSql.add(sql);
+            if (sql.contains("timescaledb_information.chunks")) {
+                return chunkPs;
+            }
+            if (sql.startsWith("SELECT 1 FROM co_block WHERE ")) {
+                return matchCheckPs;
+            }
+            return deletePs;
+        });
+
+        when(chunkPs.executeQuery()).thenReturn(blockChunksRs, emptyChunksRs);
+        when(emptyChunksRs.next()).thenReturn(false);
+        // Single compressed boundary chunk straddling cutoff 1_700_000_000
+        when(blockChunksRs.next()).thenReturn(true, false);
+        when(blockChunksRs.getString(1)).thenReturn("_timescaledb_internal");
+        when(blockChunksRs.getString(2)).thenReturn("boundary_chunk");
+        when(blockChunksRs.getLong(3)).thenReturn(1_699_980_000L);
+        when(blockChunksRs.getLong(4)).thenReturn(1_700_023_200L);
+        when(blockChunksRs.getBoolean(5)).thenReturn(true);
+
+        when(matchCheckPs.executeQuery()).thenReturn(matchCheckRs);
+        when(matchCheckRs.next()).thenReturn(false); // No rows < cutoff inside compressed boundary chunk
+        when(deletePs.executeUpdate()).thenReturn(0);
+
+        PurgeFilter filter = new PurgeFilter(0L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
+        PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
+                conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "co_", filter, () -> {});
+
+        assertEquals(0L, summary.chunksOrPartitionsDropped());
+        assertEquals(0L, summary.rowsDeleted());
+        assertTrue(executedSql.stream().anyMatch(s -> s.startsWith("SELECT 1 FROM co_block WHERE time >= 1699980000 AND time < 1700000000")));
+        assertFalse(executedSql.stream().anyMatch(s -> s.startsWith("DELETE FROM co_block ")),
+                "Compressed boundary chunk without matching rows < cutoff must NOT execute DELETE");
     }
 
     @Test
@@ -267,6 +424,7 @@ class PostgresWriteAndPurgeTest {
         ResultSet activeCheckRs = mock(ResultSet.class);
         Statement ddlStmt = mock(Statement.class);
         PreparedStatement deletePs = mock(PreparedStatement.class);
+        List<String> executedDeletes = new ArrayList<>();
 
         when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("pg_inherits"))).thenReturn(partQuery);
         when(partQuery.executeQuery()).thenReturn(blockPartsRs, emptyPartsRs);
@@ -289,11 +447,14 @@ class PostgresWriteAndPurgeTest {
             return false;
         });
 
-        when(conn.prepareStatement(org.mockito.ArgumentMatchers.contains("DELETE FROM"))).thenReturn(deletePs);
-        when(deletePs.executeUpdate()).thenReturn(12, 0);
         PreparedStatement orphanCleanup = mock(PreparedStatement.class);
-        when(conn.prepareStatement(org.mockito.ArgumentMatchers.startsWith("DELETE FROM co_rollback_state"))).thenReturn(orphanCleanup);
-        when(orphanCleanup.executeUpdate()).thenReturn(3);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.startsWith("DELETE FROM "))).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedDeletes.add(sql);
+            return sql.startsWith("DELETE FROM co_rollback_state") ? orphanCleanup : deletePs;
+        });
+        when(deletePs.executeUpdate()).thenReturn(12, 0);
+        when(orphanCleanup.executeUpdate()).thenReturn(3, 0, 0, 0, 0, 0);
 
         PurgeFilter filter = new PurgeFilter(0L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
         PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
@@ -306,6 +467,127 @@ class PostgresWriteAndPurgeTest {
         assertTrue(ddlExecuted.contains("ALTER TABLE co_block DETACH PARTITION co_block_p_old_clean CONCURRENTLY"));
         assertTrue(ddlExecuted.contains("DROP TABLE IF EXISTS co_block_p_old_clean"));
         assertFalse(ddlExecuted.stream().anyMatch(s -> s.contains("co_block_p_old_active")));
+        assertTrue(executedDeletes.stream().anyMatch(s -> s.startsWith("DELETE FROM co_skull ")));
+    }
+
+    @Test
+    void scopedPurgePushesGridPredicatesSplitsOrBatchesKillEntitiesAndCleansRollbackState() throws Exception {
+        Integer[] radius = new Integer[] { 10, 120, 140, 60, 70, -200, -180 };
+        PurgeFilter filter = new PurgeFilter(1_600_000_000L, 1_700_000_000L, 1, radius, List.of(), List.of(), List.of(), true);
+
+        String pgBlockCond = filter.deleteCondition("block", "hp_", DatabaseType.POSTGRESQL);
+        assertTrue(pgBlockCond.contains("grid_x BETWEEN 0 AND 1"), "Expected grid_x BETWEEN 0 AND 1, got: " + pgBlockCond);
+        assertTrue(pgBlockCond.contains("grid_z = -2"), "Expected grid_z = -2, got: " + pgBlockCond);
+        assertTrue(pgBlockCond.contains("NOT EXISTS (SELECT 1 FROM hp_entity_spawn AS es WHERE es.removed = 0 AND es.block_rowid IS NOT NULL AND es.block_rowid = hp_block.rowid)"));
+        assertTrue(pgBlockCond.contains("AND NOT EXISTS (SELECT 1 FROM hp_entity_spawn AS es WHERE es.removed = 0 AND es.kill_rowid IS NOT NULL AND hp_block.action = 3 AND hp_block.type <> 0 AND es.kill_rowid = hp_block.data)"));
+        assertFalse(pgBlockCond.contains("es.block_rowid = hp_block.rowid OR"));
+
+        String mysqlBlockCond = filter.deleteCondition("block", "hp_", DatabaseType.MYSQL);
+        assertFalse(mysqlBlockCond.contains("grid_x"), "MySQL blockCondition must not emit grid_x");
+        assertFalse(mysqlBlockCond.contains("grid_z"), "MySQL blockCondition must not emit grid_z");
+
+        Connection conn = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        List<String> executedSql = new ArrayList<>();
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            executedSql.add(inv.getArgument(0));
+            return ps;
+        });
+        when(ps.executeUpdate()).thenReturn(6, 10, 2); // entity kill batch (6), block batch (10), rollback_state (2)
+
+        long removed = PostgresPurgeExecutor.executeScopedPurge(
+                conn, "hp_", filter, List.of("block", "container"), () -> {});
+
+        assertEquals(18L, removed);
+        assertEquals(3, executedSql.size());
+        assertTrue(executedSql.get(0).startsWith("DELETE FROM hp_entity WHERE rowid IN (SELECT rowid FROM hp_entity WHERE rowid IN (SELECT data FROM hp_block WHERE ")
+                && executedSql.get(0).endsWith("LIMIT 10000)"));
+        assertTrue(executedSql.get(0).contains("grid_x BETWEEN 0 AND 1"));
+        assertTrue(executedSql.get(1).startsWith("DELETE FROM hp_block WHERE (time, rowid) IN (SELECT time, rowid FROM hp_block WHERE ")
+                && executedSql.get(1).endsWith("LIMIT 10000)"));
+        assertTrue(executedSql.get(2).startsWith("DELETE FROM hp_rollback_state rs WHERE rs.table_id = ? AND rs.event_time >= ? AND rs.event_time < ?")
+                && executedSql.get(2).contains("e.time = rs.event_time AND e.rowid = rs.event_rowid"));
+    }
+
+    @Test
+    void optimizeSweepsOrphanEntitiesGcsDedupMapsAndVacuumAnalyzesMutableHeapTables() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        Statement stmt = mock(Statement.class);
+        List<String> preparedSql = new ArrayList<>();
+        List<String> executedDdl = new ArrayList<>();
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            preparedSql.add(inv.getArgument(0));
+            return ps;
+        });
+        when(ps.executeUpdate()).thenReturn(4, 3, 2);
+        when(conn.createStatement()).thenReturn(stmt);
+        when(stmt.execute(anyString())).thenAnswer(inv -> {
+            executedDdl.add(inv.getArgument(0));
+            return false;
+        });
+        when(conn.getAutoCommit()).thenReturn(true, false);
+
+        PurgeFilter filter = new PurgeFilter(1_600_000_000L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
+        long orphanEntities = PostgresPurgeExecutor.sweepOrphanedEntities(conn, "hp_", filter, () -> {});
+        long dedupRemoved = PostgresPurgeExecutor.gcOrphanedDedupMaps(conn, "hp_", () -> {});
+
+        assertEquals(4L, orphanEntities);
+        assertEquals(5L, dedupRemoved);
+        assertTrue(preparedSql.get(0).startsWith("DELETE FROM hp_entity WHERE rowid IN (SELECT rowid FROM hp_entity WHERE time < 1700000000 AND time >= 1600000000")
+                && preparedSql.get(0).contains("b.time = hp_entity.time")
+                && preparedSql.get(0).endsWith("LIMIT 10000)"));
+        assertTrue(preparedSql.get(1).startsWith("DELETE FROM hp_skull_profile_map WHERE id IN (SELECT id FROM hp_skull_profile_map WHERE NOT EXISTS (SELECT 1 FROM hp_skull s WHERE s.profile_id = hp_skull_profile_map.id) LIMIT 10000)"));
+        assertTrue(preparedSql.get(2).startsWith("DELETE FROM hp_item_meta_map WHERE id IN (SELECT id FROM hp_item_meta_map WHERE NOT EXISTS (SELECT 1 FROM hp_block b WHERE b.meta_id = hp_item_meta_map.id)"));
+
+        PostgresPurgeExecutor.vacuumAnalyzeMutableTables(conn, "hp_", true, () -> {}, () -> {});
+        assertEquals(List.of(
+                "VACUUM ANALYZE hp_rollback_state",
+                "VACUUM ANALYZE hp_entity_spawn",
+                "VACUUM ANALYZE hp_entity",
+                "VACUUM ANALYZE hp_skull",
+                "VACUUM ANALYZE hp_item_meta_map",
+                "VACUUM ANALYZE hp_skull_profile_map"), executedDdl);
+
+        executedDdl.clear();
+        PostgresPurgeExecutor.vacuumAnalyzeMutableTables(conn, "hp_", false, () -> {}, () -> {});
+        assertEquals(List.of(
+                "ANALYZE hp_rollback_state",
+                "ANALYZE hp_entity_spawn",
+                "ANALYZE hp_entity",
+                "ANALYZE hp_skull"), executedDdl);
+    }
+
+    @Test
+    void deleteOrphanedEntityRowsBoundsByCutoffCorrelatesBlockTimeAndBatchesOnPostgres() throws Exception {
+        DatabaseType previousType = ConfigHandler.databaseType;
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        try {
+            Connection conn = mock(Connection.class);
+            PreparedStatement ps = mock(PreparedStatement.class);
+            List<String> executedSql = new ArrayList<>();
+            when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+                executedSql.add(inv.getArgument(0));
+                return ps;
+            });
+            when(ps.executeUpdate()).thenReturn(2, 3, 5);
+
+            PurgeFilter filter = new PurgeFilter(1_600_000_000L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
+            long deleted = PurgeCommand.deleteOrphanedEntityRows(conn, "hp_", filter);
+
+            assertEquals(5L, deleted);
+            assertEquals(3, executedSql.size());
+            assertTrue(executedSql.get(0).startsWith("UPDATE hp_entity_spawn SET kill_rowid = NULL WHERE rowid IN (SELECT es.rowid FROM hp_entity_spawn es WHERE es.time < 1700000000")
+                    && executedSql.get(0).endsWith("LIMIT 10000)"));
+            assertTrue(executedSql.get(1).startsWith("UPDATE hp_entity_spawn SET block_rowid = NULL WHERE rowid IN (SELECT es.rowid FROM hp_entity_spawn es WHERE es.time < 1700000000 AND es.time >= 1600000000")
+                    && executedSql.get(1).contains("e.time = es.time AND e.rowid = es.block_rowid")
+                    && executedSql.get(1).endsWith("LIMIT 10000)"));
+            assertTrue(executedSql.get(2).startsWith("DELETE FROM hp_entity_spawn WHERE rowid IN (SELECT rowid FROM hp_entity_spawn WHERE ")
+                    && executedSql.get(2).endsWith("LIMIT 10000)"));
+        }
+        finally {
+            ConfigHandler.databaseType = previousType;
+        }
     }
     @Test
     void systemicBatchFailureIsNotAcknowledgedOrRetriedAsAPoisonRow() throws Exception {

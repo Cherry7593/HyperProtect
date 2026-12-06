@@ -608,13 +608,31 @@ public class PurgeCommand {
                     removed = deleteRelationalRows(connection, player, filter);
                 }
 
-                if (ConfigHandler.databaseType.isMySQL() && optimize) {
-                    removed += sweepMySqlOrphans(connection, filter);
+                if (optimize && ConfigHandler.databaseType != null) {
+                    if (ConfigHandler.databaseType.isMySQL()) {
+                        removed += sweepMySqlOrphans(connection, filter);
+                    }
+                    else if (ConfigHandler.databaseType.isPostgreSQL()) {
+                        removed += PostgresPurgeExecutor.sweepOrphanedEntities(
+                                connection, retainedPrefix, filter, PurgeCommand::requirePurgeNotCancelled);
+                    }
                 }
                 removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
+                boolean pgDedupGcRan = false;
+                if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL() && consumerPaused) {
+                    removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
+                            connection, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
+                    Database.deduplicationStore().clearCaches();
+                    pgDedupGcRan = true;
+                }
                 deletesCompleted = true;
-                if (ConfigHandler.databaseType.isMySQL() && optimize) {
-                    optimizeMySqlTables(connection, player);
+                if (optimize && ConfigHandler.databaseType != null) {
+                    if (ConfigHandler.databaseType.isMySQL()) {
+                        optimizeMySqlTables(connection, player);
+                    }
+                    else if (ConfigHandler.databaseType.isPostgreSQL()) {
+                        optimizePostgresTables(connection, player, retainedPrefix, pgDedupGcRan);
+                    }
                 }
 
                 if (leaseScope != null) {
@@ -731,7 +749,7 @@ public class PurgeCommand {
         for (String table : ConfigHandler.databaseTables) {
             requirePurgeNotCancelled();
             Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_PROCESSING, formatPurgeTableName(table)));
-            String purgeCondition = purgeFilter.deleteCondition(table, ConfigHandler.prefix);
+            String purgeCondition = purgeFilter.deleteCondition(table, ConfigHandler.prefix, ConfigHandler.databaseType);
             if (purgeCondition == null) {
                 continue;
             }
@@ -833,19 +851,68 @@ public class PurgeCommand {
         }
     }
 
-    static long deleteOrphanedEntityRows(Connection connection, String retainedPrefix, PurgeFilter filter) throws Exception {
+    public static long deleteOrphanedEntityRows(Connection connection, String retainedPrefix, PurgeFilter filter) throws Exception {
+        long cutoff = filter.endTime();
+        long startTime = filter.startTime();
+        boolean isPostgres = ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL();
+        int batchSize = PostgresPurgeExecutor.DEFAULT_DELETE_BATCH_SIZE;
+
+        if (isPostgres) {
+            String killNullQuery = "UPDATE " + retainedPrefix + "entity_spawn SET kill_rowid = NULL "
+                    + "WHERE rowid IN (SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
+                    + "WHERE es.time < " + cutoff + " AND es.kill_rowid IS NOT NULL "
+                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity e WHERE e.rowid = es.kill_rowid) "
+                    + "LIMIT " + batchSize + ")";
+            executeBatchedPurgeUpdate(connection, killNullQuery, batchSize);
+
+            String blockTimeRange = "es.time < " + cutoff + (startTime > 0L ? " AND es.time >= " + startTime : "");
+            String blockNullQuery = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid = NULL "
+                    + "WHERE rowid IN (SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
+                    + "WHERE " + blockTimeRange + " AND es.block_rowid IS NOT NULL "
+                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e WHERE e.time = es.time AND e.rowid = es.block_rowid) "
+                    + "LIMIT " + batchSize + ")";
+            executeBatchedPurgeUpdate(connection, blockNullQuery, batchSize);
+
+            requirePurgeNotCancelled();
+            return PostgresPurgeExecutor.deleteBatchedByRowId(
+                    connection,
+                    retainedPrefix + "entity_spawn",
+                    filter.unreferencedSpawnCondition(retainedPrefix),
+                    batchSize,
+                    PurgeCommand::requirePurgeNotCancelled);
+        }
+
         String query;
         requirePurgeNotCancelled();
-        query = "UPDATE " + retainedPrefix + "entity_spawn SET kill_rowid=NULL WHERE kill_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity WHERE " + retainedPrefix + "entity.rowid=" + retainedPrefix + "entity_spawn.kill_rowid)";
+        query = "UPDATE " + retainedPrefix + "entity_spawn SET kill_rowid=NULL WHERE time < " + cutoff
+                + " AND kill_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity WHERE "
+                + retainedPrefix + "entity.rowid=" + retainedPrefix + "entity_spawn.kill_rowid)";
         executePurgeUpdate(connection, query);
 
         requirePurgeNotCancelled();
-        query = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid=NULL WHERE block_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block WHERE " + retainedPrefix + "block.rowid=" + retainedPrefix + "entity_spawn.block_rowid)";
+        String blockTimeBound = "time < " + cutoff + (startTime > 0L ? " AND time >= " + startTime : "");
+        query = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid=NULL WHERE " + blockTimeBound
+                + " AND block_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block WHERE "
+                + retainedPrefix + "block.rowid=" + retainedPrefix + "entity_spawn.block_rowid)";
         executePurgeUpdate(connection, query);
 
         requirePurgeNotCancelled();
         query = "DELETE FROM " + retainedPrefix + "entity_spawn WHERE " + filter.unreferencedSpawnCondition(retainedPrefix);
         return executePurgeUpdate(connection, query);
+    }
+
+    private static long executeBatchedPurgeUpdate(Connection connection, String query, int batchSize) throws SQLException, InterruptedException {
+        long total = 0L;
+        for (;;) {
+            requirePurgeNotCancelled();
+            long affected = executePurgeUpdate(connection, query);
+            total += affected;
+            Database.renewRelationalLockOnConnection(connection);
+            if (affected < batchSize) {
+                break;
+            }
+        }
+        return total;
     }
 
     private static String formatPurgeTableName(String table) {
@@ -878,5 +945,15 @@ public class PurgeCommand {
             executePurgeStatement(connection, query);
             Database.renewRelationalLockOnConnection(connection);
         }
+    }
+
+    static void optimizePostgresTables(Connection connection, CommandSender player, String retainedPrefix, boolean includeDedupTables) throws Exception {
+        Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_OPTIMIZING));
+        PostgresPurgeExecutor.vacuumAnalyzeMutableTables(
+                connection,
+                retainedPrefix,
+                includeDedupTables,
+                PurgeCommand::requirePurgeNotCancelled,
+                () -> Database.renewRelationalLockOnConnection(connection));
     }
 }

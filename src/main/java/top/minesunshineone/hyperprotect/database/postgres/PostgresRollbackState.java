@@ -33,6 +33,9 @@ public final class PostgresRollbackState {
     public static final short TABLE_SIGN = 4;
     public static final short TABLE_ENTITY_INTERACTION = 5;
 
+    public static final List<String> ROLLBACK_TABLES = List.of(
+            "block", "container", "item", "entity_container", "sign", "entity_interaction");
+
     public static final int DEFAULT_BATCH_SIZE = 1000;
 
     public record EventRef(long rowId, long eventTime) {
@@ -59,6 +62,10 @@ public final class PostgresRollbackState {
             return TABLE_ITEM;
         }
         return TABLE_BLOCK;
+    }
+
+    public static boolean isRollbackTrackedTable(String tableName) {
+        return tableName != null && ROLLBACK_TABLES.contains(tableName);
     }
 
     public static short tableIdForTableName(String tableName) {
@@ -249,22 +256,53 @@ public final class PostgresRollbackState {
     }
 
     /**
-     * Deletes expired rollback override rows across all tables older than {@code cutoffEpochSeconds}.
+     * Deletes expired rollback override rows across all rollback-tracked tables older than {@code cutoffEpochSeconds}.
+     * Scopes each delete by {@code rs.table_id = ?} and correlates on {@code e.time = rs.event_time AND e.rowid = rs.event_rowid}
+     * so {@code rollback_state_time_idx (table_id, event_time DESC, event_rowid DESC)} and event PK {@code (time, rowid)}
+     * chunk/partition pruning apply.
      */
     public static int deleteAllBefore(Connection connection, String prefix, long cutoffEpochSeconds) throws SQLException {
         String p = PostgresSchema.validatePrefix(prefix);
         // A protected event may outlive the cutoff. Its override must live just as long.
-        StringBuilder sql = new StringBuilder("DELETE FROM ").append(p).append("rollback_state rs WHERE event_time < ? AND (");
-        for (String table : List.of("block", "container", "item", "entity_container", "sign", "entity_interaction")) {
-            if (!table.equals("block")) {
-                sql.append(" OR ");
+        int deleted = 0;
+        for (String table : ROLLBACK_TABLES) {
+            short tableId = tableIdForTableName(table);
+            String sql = "DELETE FROM " + p + "rollback_state rs "
+                    + "WHERE rs.table_id = ? AND rs.event_time < ? "
+                    + "AND NOT EXISTS (SELECT 1 FROM " + p + table + " e "
+                    + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid)";
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setShort(1, tableId);
+                ps.setLong(2, cutoffEpochSeconds);
+                deleted += ps.executeUpdate();
             }
-            sql.append("(rs.table_id = ").append(tableIdForTableName(table)).append(" AND NOT EXISTS (SELECT 1 FROM ")
-                    .append(p).append(table).append(" e WHERE e.rowid = rs.event_rowid))");
         }
-        sql.append(')');
-        try (PreparedStatement ps = connection.prepareStatement(sql.toString())) {
-            ps.setLong(1, cutoffEpochSeconds);
+        return deleted;
+    }
+
+    /**
+     * Deletes orphaned rollback override rows for a single rollback-tracked table within {@code [startTimeInclusive, endTimeExclusive)}.
+     * Used after scoped/filtered purges so purged event rows do not leave stale entries in {@code rollback_state}.
+     */
+    public static int deleteOrphanedInRange(
+            Connection connection,
+            String prefix,
+            String tableName,
+            long startTimeInclusive,
+            long endTimeExclusive) throws SQLException {
+        if (!isRollbackTrackedTable(tableName)) {
+            return 0;
+        }
+        String p = PostgresSchema.validatePrefix(prefix);
+        short tableId = tableIdForTableName(tableName);
+        String sql = "DELETE FROM " + p + "rollback_state rs "
+                + "WHERE rs.table_id = ? AND rs.event_time >= ? AND rs.event_time < ? "
+                + "AND NOT EXISTS (SELECT 1 FROM " + p + tableName + " e "
+                + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setShort(1, tableId);
+            ps.setLong(2, startTimeInclusive);
+            ps.setLong(3, endTimeExclusive);
             return ps.executeUpdate();
         }
     }

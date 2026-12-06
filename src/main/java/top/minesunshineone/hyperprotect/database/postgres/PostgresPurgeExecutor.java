@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
@@ -35,12 +36,22 @@ public final class PostgresPurgeExecutor {
 
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
     public static final int DEFAULT_DELETE_BATCH_SIZE = 10_000;
+    public static final List<String> MUTABLE_HEAP_TABLES = List.of("rollback_state", "entity_spawn", "entity", "skull");
+    public static final List<String> DEDUP_GC_TABLES = List.of("item_meta_map", "skull_profile_map");
 
     private static final Pattern RANGE_BOUND_PATTERN = Pattern.compile(
             "FOR\\s+VALUES\\s+FROM\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)\\s+TO\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)",
             Pattern.CASE_INSENSITIVE);
 
     public record PartitionRange(String partitionName, long fromInclusive, long toExclusive) {
+    }
+
+    public record TimescaleChunk(
+            String chunkSchema,
+            String chunkName,
+            long fromInclusive,
+            long toExclusive,
+            boolean compressed) {
     }
 
     public record PurgeSummary(
@@ -95,12 +106,38 @@ public final class PostgresPurgeExecutor {
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
             String fullTable = p + table;
+            String condition = buildEventTableDeleteCondition(filter, table, p, databaseType);
             if (databaseType.isTimescaleDB()) {
-                if (requiresActiveEntitySpawnCheck(table) && hasActiveEntityReferencesBefore(connection, p, table, cutoff)) {
-                    protectedSlices++;
+                List<TimescaleChunk> chunks = findTimescaleChunksBefore(connection, fullTable, cutoff);
+                List<TimescaleChunk> targetedDeleteChunks = new ArrayList<>();
+                for (TimescaleChunk chunk : chunks) {
+                    checkCancelled(cancellationCheck);
+                    if (chunk.toExclusive() <= cutoff) {
+                        if (requiresActiveEntitySpawnCheck(table)
+                                && hasActiveEntityReferencesInRange(connection, p, table, chunk.fromInclusive(), chunk.toExclusive())) {
+                            protectedSlices++;
+                            targetedDeleteChunks.add(chunk);
+                        }
+                        else {
+                            droppedSlices += dropTimescaleChunk(connection, fullTable, chunk);
+                        }
+                    }
+                    else if (chunk.fromInclusive() < cutoff) {
+                        targetedDeleteChunks.add(chunk);
+                    }
                 }
-                else {
-                    droppedSlices += dropTimescaleChunks(connection, fullTable, cutoff);
+                for (TimescaleChunk chunk : targetedDeleteChunks) {
+                    checkCancelled(cancellationCheck);
+                    long sliceFrom = Math.max(filter.startTime(), chunk.fromInclusive());
+                    long sliceTo = Math.min(cutoff, chunk.toExclusive());
+                    if (sliceFrom >= sliceTo || condition == null) {
+                        continue;
+                    }
+                    String sliceCondition = boundConditionToTimeRange(condition, sliceFrom, sliceTo);
+                    if (chunk.compressed() && !hasMatchingRows(connection, fullTable, sliceCondition)) {
+                        continue;
+                    }
+                    deletedRows += deleteBatched(connection, fullTable, sliceCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
                 }
             }
             else {
@@ -116,22 +153,26 @@ public final class PostgresPurgeExecutor {
                         droppedSlices++;
                     }
                 }
+                // Drop only whole slices; finish the cutoff slice, default partition and retained
+                // partitions through the parent. Correlated retention predicates name the parent.
+                if (condition != null) {
+                    deletedRows += deleteBatched(connection, fullTable, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                }
             }
-            // Drop only whole slices; finish the cutoff slice, default partition and retained
-            // partitions through the parent. Correlated retention predicates name the parent.
-            String condition = filter.deleteCondition(table, p);
-            if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
-                condition += " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_spawn es WHERE es.removed = 0"
-                        + " AND es.rowid = " + fullTable + ".entity_spawn_rowid)";
-            }
-            deletedRows += deleteBatched(connection, fullTable, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
         }
 
         // Clean co_entity rows safely (excluding any row referenced by active co_entity_spawn)
         checkCancelled(cancellationCheck);
-        String entityCondition = filter.deleteCondition("entity", p);
+        String entityCondition = filter.deleteCondition("entity", p, databaseType);
         if (entityCondition != null) {
-            deletedRows += deleteBatched(connection, p + "entity", entityCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            deletedRows += deleteBatchedByRowId(connection, p + "entity", entityCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+        }
+
+        // Clean co_skull rows older than cutoff
+        checkCancelled(cancellationCheck);
+        String skullCondition = filter.deleteCondition("skull", p, databaseType);
+        if (skullCondition != null) {
+            deletedRows += deleteBatchedByRowId(connection, p + "skull", skullCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
         }
 
         // Coordinate co_rollback_state cleanup with expired time cutoff
@@ -142,7 +183,8 @@ public final class PostgresPurgeExecutor {
     }
 
     /**
-     * Executes a scoped/filtered purge on PostgreSQL using batched {@code (time,rowid) ... LIMIT 10000} deletes.
+     * Executes a scoped/filtered purge on PostgreSQL using batched {@code (time,rowid) ... LIMIT 10000} deletes,
+     * batched kill-entity cleanup, and per-table {@code rollback_state} orphan cleanup.
      */
     public static long executeScopedPurge(
             Connection connection,
@@ -157,17 +199,25 @@ public final class PostgresPurgeExecutor {
 
         for (String table : tables) {
             checkCancelled(cancellationCheck);
-            String condition = filter.deleteCondition(table, p);
+            String condition = buildEventTableDeleteCondition(filter, table, p, DatabaseType.POSTGRESQL);
             if (condition == null) {
                 continue;
             }
             if (table.equals("block") && filter.removesKills() && !filter.purgesEntitiesByTime()) {
-                String entityKillSql = filter.deleteEntitiesOfPurgedKills(DatabaseType.POSTGRESQL, p);
-                try (PreparedStatement ps = connection.prepareStatement(entityKillSql)) {
-                    totalRemoved += ps.executeUpdate();
-                }
+                String entityKillWhere = filter.purgedKillEntityWhereCondition(DatabaseType.POSTGRESQL, p);
+                totalRemoved += deleteBatchedByRowId(connection, p + "entity", entityKillWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
             }
-            totalRemoved += deleteBatched(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            if ("entity".equals(table) || "skull".equals(table)) {
+                totalRemoved += deleteBatchedByRowId(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            }
+            else {
+                totalRemoved += deleteBatched(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+            }
+            if (PostgresRollbackState.isRollbackTrackedTable(table)) {
+                checkCancelled(cancellationCheck);
+                totalRemoved += PostgresRollbackState.deleteOrphanedInRange(
+                        connection, p, table, filter.startTime(), filter.endTime());
+            }
         }
         return totalRemoved;
     }
@@ -196,6 +246,198 @@ public final class PostgresPurgeExecutor {
             }
         }
         return total;
+    }
+
+    /**
+     * Batched PostgreSQL {@code DELETE} using the single-column {@code rowid} primary key for non-partitioned heap tables
+     * ({@code entity}, {@code skull}, {@code entity_spawn}).
+     */
+    public static long deleteBatchedByRowId(
+            Connection connection,
+            String fullTable,
+            String whereClause,
+            int batchSize,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        return deleteBatchedByKey(connection, fullTable, "rowid", whereClause, batchSize, cancellationCheck);
+    }
+
+    static long deleteBatchedByKey(
+            Connection connection,
+            String fullTable,
+            String keyColumn,
+            String whereClause,
+            int batchSize,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        int limit = Math.max(1, batchSize);
+        String sql = "DELETE FROM " + fullTable + " WHERE " + keyColumn + " IN (SELECT " + keyColumn + " FROM " + fullTable
+                + " WHERE " + whereClause + " LIMIT " + limit + ")";
+        long total = 0L;
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (;;) {
+                checkCancelled(cancellationCheck);
+                int affected = ps.executeUpdate();
+                total += affected;
+                if (affected < limit) {
+                    break;
+                }
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Batched orphan sweep of {@code <prefix>entity} rows inside the purge time range that have no matching kill row
+     * in {@code <prefix>block} and no active {@code <prefix>entity_spawn} reference (for {@code #optimize}).
+     */
+    public static long sweepOrphanedEntities(
+            Connection connection,
+            String prefix,
+            PurgeFilter filter,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        Objects.requireNonNull(connection, "connection");
+        Objects.requireNonNull(filter, "filter");
+        String p = PostgresSchema.validatePrefix(prefix);
+        String entityTable = p + "entity";
+        String where = "time < " + filter.endTime() + " AND time >= " + filter.startTime()
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.time = " + entityTable + ".time"
+                + " AND b.action = " + LookupActions.ENTITY_KILL + " AND b.type <> 0 AND b.data = " + entityTable + ".rowid)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_spawn es WHERE es.removed = 0"
+                + " AND es.kill_rowid IS NOT NULL AND es.kill_rowid = " + entityTable + ".rowid)";
+        return deleteBatchedByRowId(connection, entityTable, where, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+    }
+
+    /**
+     * Batched orphan GC for {@code <prefix>skull_profile_map} and {@code <prefix>item_meta_map}.
+     * Must only be invoked while Consumer writes are paused so in-memory {@link DeduplicationStore} caches can be
+     * cleared safely without racing concurrent {@code WriteDictionary} inserts.
+     */
+    public static long gcOrphanedDedupMaps(
+            Connection connection,
+            String prefix,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        Objects.requireNonNull(connection, "connection");
+        String p = PostgresSchema.validatePrefix(prefix);
+        long removed = 0L;
+
+        checkCancelled(cancellationCheck);
+        String skullMapTable = p + "skull_profile_map";
+        String skullOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "skull s WHERE s.profile_id = " + skullMapTable + ".id)";
+        removed += deleteBatchedByKey(connection, skullMapTable, "id", skullOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+
+        checkCancelled(cancellationCheck);
+        String itemMapTable = p + "item_meta_map";
+        String itemOrphanWhere = "NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.meta_id = " + itemMapTable + ".id)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "container c WHERE c.meta_id = " + itemMapTable + ".id)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "item i WHERE i.meta_id = " + itemMapTable + ".id)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_container ec WHERE ec.meta_id = " + itemMapTable + ".id)";
+        removed += deleteBatchedByKey(connection, itemMapTable, "id", itemOrphanWhere, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+
+        return removed;
+    }
+
+    /**
+     * Runs {@code VACUUM ANALYZE} on mutable PostgreSQL heap tables ({@code rollback_state}, {@code entity_spawn},
+     * {@code entity}, {@code skull}, plus deduplication maps when {@code includeDedupTables} is true).
+     * Falls back to {@code ANALYZE} if the connection is inside an explicit transaction block.
+     */
+    public static void vacuumAnalyzeMutableTables(
+            Connection connection,
+            String prefix,
+            boolean includeDedupTables,
+            CancellationCheck cancellationCheck,
+            Runnable renewLock) throws SQLException, InterruptedException {
+        Objects.requireNonNull(connection, "connection");
+        String p = PostgresSchema.validatePrefix(prefix);
+        List<String> targets = new ArrayList<>(MUTABLE_HEAP_TABLES);
+        if (includeDedupTables) {
+            targets.addAll(DEDUP_GC_TABLES);
+        }
+        boolean canVacuum = connection.getAutoCommit();
+        if (!canVacuum) {
+            LOGGER.warning("Skipping VACUUM on PostgreSQL mutable tables because connection is inside a transaction; running ANALYZE instead.");
+        }
+        String commandPrefix = canVacuum ? "VACUUM ANALYZE " : "ANALYZE ";
+        try (Statement stmt = connection.createStatement()) {
+            for (String table : targets) {
+                checkCancelled(cancellationCheck);
+                String safeFullTable = PostgresSchema.validatePrefix(p + table);
+                stmt.execute(commandPrefix + safeFullTable);
+                if (renewLock != null) {
+                    renewLock.run();
+                }
+            }
+        }
+    }
+
+    private static String buildEventTableDeleteCondition(PurgeFilter filter, String table, String p, DatabaseType databaseType) {
+        String condition = filter.deleteCondition(table, p, databaseType);
+        if (condition == null) {
+            return null;
+        }
+        if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
+            condition += " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_spawn es WHERE es.removed = 0"
+                    + " AND es.rowid = " + p + table + ".entity_spawn_rowid)";
+        }
+        return condition;
+    }
+
+    static String boundConditionToTimeRange(String condition, long fromInclusive, long toExclusive) {
+        return "time >= " + fromInclusive + " AND time < " + toExclusive + " AND (" + condition + ")";
+    }
+
+    static List<TimescaleChunk> findTimescaleChunksBefore(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
+        List<TimescaleChunk> chunks = new ArrayList<>();
+        String sql = "SELECT chunk_schema, chunk_name, range_start_integer, range_end_integer, COALESCE(is_compressed, false) "
+                + "FROM timescaledb_information.chunks "
+                + "WHERE hypertable_schema = current_schema() "
+                + "AND hypertable_name = ? "
+                + "AND range_start_integer IS NOT NULL "
+                + "AND range_end_integer IS NOT NULL "
+                + "AND range_start_integer < ? "
+                + "ORDER BY range_start_integer ASC";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, fullTable.toLowerCase(Locale.ROOT));
+            ps.setLong(2, cutoffEpochSeconds);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs != null && rs.next()) {
+                    chunks.add(new TimescaleChunk(
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getLong(3),
+                            rs.getLong(4),
+                            rs.getBoolean(5)));
+                }
+            }
+        }
+        return chunks;
+    }
+
+    static long dropTimescaleChunk(Connection connection, String fullTable, TimescaleChunk chunk) throws SQLException {
+        long dropped = 0L;
+        if (chunk.fromInclusive() > Long.MIN_VALUE) {
+            try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?, newer_than => ?)")) {
+                ps.setString(1, fullTable);
+                ps.setLong(2, chunk.toExclusive());
+                ps.setLong(3, chunk.fromInclusive() - 1L);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs != null && rs.next()) {
+                        dropped++;
+                    }
+                }
+            }
+        }
+        else {
+            dropped = dropTimescaleChunks(connection, fullTable, chunk.toExclusive());
+        }
+        return dropped;
+    }
+
+    static boolean hasMatchingRows(Connection connection, String fullTable, String whereClause) throws SQLException {
+        String sql = "SELECT 1 FROM " + fullTable + " WHERE " + whereClause + " LIMIT 1";
+        try (PreparedStatement ps = connection.prepareStatement(sql);
+                ResultSet rs = ps.executeQuery()) {
+            return rs != null && rs.next();
+        }
     }
 
     static long dropTimescaleChunks(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
@@ -286,29 +528,42 @@ public final class PostgresPurgeExecutor {
     }
 
     static boolean hasActiveEntityReferencesInRange(Connection connection, String prefix, String table, long fromInclusive, long toExclusive) throws SQLException {
-        String sql;
         if ("block".equals(table)) {
-            sql = "SELECT 1 FROM " + prefix + "block b "
+            String sql = "SELECT 1 FROM ("
+                    + "(SELECT 1 FROM " + prefix + "block b "
                     + "WHERE b.time >= ? AND b.time < ? "
                     + "AND EXISTS (SELECT 1 FROM " + prefix + "entity_spawn es WHERE es.removed = 0 "
-                    + "AND (es.block_rowid = b.rowid OR (b.action = " + LookupActions.ENTITY_KILL
-                    + " AND b.type <> 0 AND es.kill_rowid = b.data))) LIMIT 1";
-        }
-        else if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
-            sql = "SELECT 1 FROM " + prefix + table + " t "
-                    + "JOIN " + prefix + "entity_spawn es ON es.rowid = t.entity_spawn_rowid "
-                    + "WHERE t.time >= ? AND t.time < ? AND es.removed = 0 LIMIT 1";
-        }
-        else {
-            return false;
-        }
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setLong(1, fromInclusive);
-            ps.setLong(2, toExclusive);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs != null && rs.next();
+                    + "AND es.block_rowid IS NOT NULL AND es.block_rowid = b.rowid) LIMIT 1) "
+                    + "UNION ALL "
+                    + "(SELECT 1 FROM " + prefix + "block b "
+                    + "WHERE b.time >= ? AND b.time < ? "
+                    + "AND b.action = " + LookupActions.ENTITY_KILL + " AND b.type <> 0 "
+                    + "AND EXISTS (SELECT 1 FROM " + prefix + "entity_spawn es WHERE es.removed = 0 "
+                    + "AND es.kill_rowid IS NOT NULL AND es.kill_rowid = b.data) LIMIT 1)"
+                    + ") active_ref LIMIT 1";
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setLong(1, fromInclusive);
+                ps.setLong(2, toExclusive);
+                ps.setLong(3, fromInclusive);
+                ps.setLong(4, toExclusive);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs != null && rs.next();
+                }
             }
         }
+        if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
+            String sql = "SELECT 1 FROM " + prefix + table + " t "
+                    + "JOIN " + prefix + "entity_spawn es ON es.rowid = t.entity_spawn_rowid "
+                    + "WHERE t.time >= ? AND t.time < ? AND es.removed = 0 LIMIT 1";
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setLong(1, fromInclusive);
+                ps.setLong(2, toExclusive);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs != null && rs.next();
+                }
+            }
+        }
+        return false;
     }
 
     private static void checkCancelled(CancellationCheck check) throws InterruptedException {
