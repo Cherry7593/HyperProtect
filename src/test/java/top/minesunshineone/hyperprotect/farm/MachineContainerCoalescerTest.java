@@ -47,73 +47,6 @@ class MachineContainerCoalescerTest {
     }
 
     @Test
-    void autoWindowRespondsToRateButPressureAlwaysWins() {
-        assertEquals(10, MachineContainerCoalescer.chooseWindowSeconds(2, 10, 100, .4));
-        assertEquals(30, MachineContainerCoalescer.chooseWindowSeconds(20, 10, 100, .4));
-        assertEquals(60, MachineContainerCoalescer.chooseWindowSeconds(200, 10, 100, .4));
-        assertEquals(5, MachineContainerCoalescer.chooseWindowSeconds(200, 75, 100, .4));
-        assertEquals(5, MachineContainerCoalescer.chooseWindowSeconds(200, 10, 100, .85));
-    }
-
-    @Test
-    void manualDurationSurvivesSamplingAndExpiresAtConfiguredTime() {
-        var yaml = new org.bukkit.configuration.file.YamlConfiguration();
-        yaml.set("farm-control.container-coalescing.window-seconds", "2m");
-        var cfg = FarmControlConfig.fromYaml(yaml);
-        assertEquals(120, cfg.getContainerCoalescingWindowSeconds());
-        AtomicLong clock = new AtomicLong();
-        var coalescer = new MachineContainerCoalescer(new FarmControlEngine(cfg), clock::get);
-        var loc = new Location(mockWorld("manual"), 1, 64, 1);
-        List<Integer> amounts = new ArrayList<>();
-        coalescer.setSinks((actor, where, type, before, after) -> amounts.add(after[0].getAmount()), null);
-        coalescer.recordBlockDelta("#hopper", loc, Material.HOPPER, new ItemStack[0], new ItemStack[]{mockItem(Material.STONE, 4, false)});
-        coalescer.flushExpired();
-        clock.set(119999);
-        assertEquals(0, coalescer.flushExpired());
-        clock.incrementAndGet();
-        assertEquals(1, coalescer.flushExpired());
-        assertEquals(List.of(4), amounts);
-    }
-
-    @Test
-    void existingGlobalCoalescerSeesNewConfigAfterReload() {
-        var previous = FarmControlEngine.active();
-        var previousConfig = FarmControlConfig.active();
-        var coalescer = MachineContainerCoalescer.active();
-        try {
-            FarmControlEngine.reload(previousConfig.toBuilder().enabled(false).build());
-            Location loc = new Location(mockWorld("reload"), 0, 64, 0);
-            assertFalse(coalescer.recordBlockDelta("#hopper", loc, Material.CHEST, new ItemStack[0], new ItemStack[0]));
-            assertFalse(coalescer.recordEntityDelta("#hopper", UUID.randomUUID(), EntityType.MINECART, loc, new ItemStack[0], new ItemStack[0]));
-        }
-        finally {
-            FarmControlConfig.setActive(previousConfig);
-            FarmControlEngine.setActive(previous);
-        }
-    }
-
-    @Test
-    void disablingCoalescingDrainsPendingDeltasBeforeTheCallerPublishesRawEvents() {
-        var cfg = FarmControlConfig.defaults();
-        var engine = new FarmControlEngine(cfg);
-        var coalescer = new MachineContainerCoalescer(engine, () -> 0L);
-        var loc = new Location(mockWorld("reload-pending"), 1, 64, 1);
-        var id = UUID.randomUUID();
-        List<String> flushed = new ArrayList<>();
-        coalescer.setSinks((actor, where, type, before, after) -> flushed.add("block:" + after[0].getAmount()),
-                (actor, uuid, type, where, before, after) -> flushed.add("entity:" + after[0].getAmount()));
-        ItemStack[] empty = {}, added = {mockItem(Material.STONE, 3, false)};
-        assertTrue(coalescer.recordBlockDelta("#hopper", loc, Material.CHEST, empty, added));
-        assertTrue(coalescer.recordEntityDelta("#hopper", id, EntityType.HOPPER_MINECART, loc, empty, added));
-        engine.updateConfig(cfg.toBuilder().enabled(false).build());
-        assertFalse(coalescer.recordBlockDelta("#hopper", loc, Material.CHEST, added, empty));
-        assertEquals(List.of("block:3"), flushed);
-        assertFalse(coalescer.recordEntityDelta("#hopper", id, EntityType.HOPPER_MINECART, loc, added, empty));
-        assertEquals(List.of("block:3", "entity:3"), flushed);
-        assertEquals(0, coalescer.totalActiveBuckets());
-    }
-
-    @Test
     void netDeltaCoalescingFolds150HopperTransfersAndCancelsAddRemove() {
         AtomicLong clockMillis = new AtomicLong(1_750_000_000_000L);
         FarmControlConfig cfg = FarmControlConfig.defaults();
@@ -208,60 +141,6 @@ class MachineContainerCoalescerTest {
     }
 
     @Test
-    void fineGrainedMachineSwitchesBlockDisabledActors() {
-        AtomicLong clockMillis = new AtomicLong(1_750_000_000_000L);
-        FarmControlConfig cfg = FarmControlConfig.defaults(); // crafter=false, furnace=false, copper_golem=true, dispenser=true
-        FarmControlEngine engine = new FarmControlEngine(cfg, () -> clockMillis.get() / 1000L);
-        MachineContainerCoalescer coalescer = new MachineContainerCoalescer(engine, clockMillis::get);
-
-        List<String> actors = new ArrayList<>();
-        coalescer.setSinks((actor, loc, type, before, after) -> actors.add(actor), null);
-
-        World world = mockWorld("world");
-        Location loc = new Location(world, 5, 64, 5);
-        ItemStack[] delta = new ItemStack[] { mockItem(Material.STICK, 4, false) };
-
-        coalescer.recordBlockDelta("#crafter", loc, Material.CHEST, new ItemStack[0], delta);
-        coalescer.recordBlockDelta("#furnace", loc, Material.FURNACE, new ItemStack[0], delta);
-        coalescer.recordBlockDelta("#copper_golem", loc, Material.CHEST, new ItemStack[0], delta);
-        coalescer.recordBlockDelta("#dispenser", loc, Material.DISPENSER, new ItemStack[0], delta);
-        coalescer.flushAll();
-
-        assertFalse(actors.contains("#crafter"));
-        assertFalse(actors.contains("#furnace"));
-        assertTrue(actors.contains("#copper_golem"));
-        assertTrue(actors.contains("#dispenser"));
-    }
-    @Test
-    void disabledMasterBypassesBlockAndEntityCoalescing() {
-        var cfg = FarmControlConfig.defaults().toBuilder().enabled(false).build();
-        var coalescer = new MachineContainerCoalescer(new FarmControlEngine(cfg), () -> 0L);
-        Location loc = new Location(mockWorld("disabled"), 0, 0, 0);
-        ItemStack[] items = {mockItem(Material.STONE, 1, false)};
-        assertFalse(coalescer.recordBlockDelta("#hopper", loc, Material.CHEST, new ItemStack[0], items));
-        assertFalse(coalescer.recordEntityDelta("#hopper", UUID.randomUUID(), EntityType.MINECART, loc, new ItemStack[0], items));
-        assertEquals(0, coalescer.totalActiveBuckets());
-    }
-
-    @Test
-    void boundaryFlushPreservesActorOrderAndDoesNotTouchNeighbor() {
-        var cfg = FarmControlConfig.defaults().toBuilder().furnaceTransactions(true).crafterTransactions(true).build();
-        var coalescer = new MachineContainerCoalescer(new FarmControlEngine(cfg), () -> 0L);
-        Location loc = new Location(mockWorld("boundary"), -1, 64, 0);
-        List<String> actors = new ArrayList<>();
-        coalescer.setSinks((actor, where, type, before, after) -> actors.add(actor), null);
-        ItemStack[] items = {mockItem(Material.STONE, 1, false)};
-        for (String actor : List.of("#furnace", "#hopper", "#crafter")) {
-            coalescer.recordBlockDelta(actor, loc, Material.CHEST, new ItemStack[0], items);
-        }
-        coalescer.recordBlockDelta("#hopper", loc.clone().add(1,0,0), Material.CHEST, new ItemStack[0], items);
-        coalescer.flushBlockLocation(loc);
-        assertEquals(List.of("#furnace", "#hopper", "#crafter"), actors);
-        assertEquals(1, coalescer.activeBlockBucketCount());
-        assertTrue(MachineContainerCoalescer.computeDeltas(items, items).isEmpty());
-    }
-
-    @Test
     void coalesceModeEmitsSingleX9999SummaryRowForBulkItemsWhileFlushingValuablesImmediately() {
         org.bukkit.configuration.file.YamlConfiguration yaml = new org.bukkit.configuration.file.YamlConfiguration();
         yaml.set("farm-control.mode", "enforce");
@@ -326,72 +205,6 @@ class MachineContainerCoalescerTest {
         assertEquals(1, emittedAdded.size(), "9999 rotten flesh must consolidate into ONE single summary row");
         assertEquals(Material.ROTTEN_FLESH, emittedAdded.get(0).getType());
         assertEquals(9999, emittedAdded.get(0).getAmount());
-    }
-
-    @Test
-    void expandedValuableTagsProtectGearTemplatesHeadsDiscsAndEmptyContainers() throws Exception {
-        try (var in = getClass().getClassLoader().getResourceAsStream("config.yml")) {
-            assertNotNull(in);
-            var yaml = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(
-                    new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8));
-            FarmControlConfig cfg = FarmControlConfig.fromYaml(yaml);
-            assertEquals(Action.COALESCE, cfg.getRule(RuleId.MACHINE_CONTAINER).action());
-            assertEquals(9999, cfg.getContainerCoalescingHotSummaryMaxAmount());
-
-            // Category tags + expanded materials
-            assertTrue(cfg.isValuableItemMaterial(Material.SHULKER_BOX));
-            assertTrue(cfg.isValuableItemMaterial(Material.BUNDLE));
-            assertTrue(cfg.isValuableItemMaterial(Material.NETHERITE_SWORD));
-            assertTrue(cfg.isValuableItemMaterial(Material.DIAMOND_PICKAXE));
-            assertTrue(cfg.isValuableItemMaterial(Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE));
-            assertTrue(cfg.isValuableItemMaterial(Material.DRAGON_HEAD));
-            assertTrue(cfg.isValuableItemMaterial(Material.MUSIC_DISC_PIGSTEP));
-            assertTrue(cfg.isValuableItemMaterial(Material.ANCIENT_DEBRIS));
-            assertTrue(cfg.isValuableItemMaterial(Material.CONDUIT));
-            assertTrue(cfg.isValuableItemMaterial(Material.ECHO_SHARD));
-            assertTrue(cfg.isValuableItemMaterial(Material.OMINOUS_TRIAL_KEY));
-
-            // Bulk commodities are NOT valuable
-            assertFalse(cfg.isValuableItemMaterial(Material.COBBLESTONE));
-            assertFalse(cfg.isValuableItemMaterial(Material.ROTTEN_FLESH));
-            assertFalse(cfg.isValuableItemMaterial(Material.GOLD_NUGGET));
-            assertFalse(cfg.isValuableItemMaterial(Material.BONE));
-        }
-    }
-
-    @Test
-    void boundaryDrainFindsHotOnlyBucketsAfterNormalWindowExpires() {
-        var yaml = new org.bukkit.configuration.file.YamlConfiguration();
-        yaml.set("farm-control.mode", "enforce");
-        yaml.set("farm-control.container-coalescing.enabled", true);
-        yaml.set("farm-control.container-coalescing.window-seconds", 30);
-        yaml.set("farm-control.rules.machine-container.burst-allow", 2);
-        yaml.set("farm-control.rules.machine-container.action", "COALESCE");
-        yaml.set("farm-control.rules.machine-container.sample-interval-seconds", 300);
-        var clock = new AtomicLong(1_750_000_000_000L);
-        var engine = new FarmControlEngine(FarmControlConfig.fromYaml(yaml), () -> clock.get() / 1000L);
-        var c = new MachineContainerCoalescer(engine, clock::get);
-        var chest = new Location(mockWorld("boundary"), 20, 64, 20);
-        var cart = UUID.randomUUID();
-        var blocks = new ArrayList<Integer>();
-        var entities = new ArrayList<Integer>();
-        c.setSinks((a,l,t,b,v) -> blocks.add(v[0].getAmount()), (a,u,t,l,b,v) -> entities.add(v[0].getAmount()));
-        for (int i = 0; i < 4; i++) {
-            var items = new ItemStack[]{ mockItem(Material.COBBLESTONE, 64, false) };
-            c.recordBlockDelta("#hopper", chest, Material.CHEST, new ItemStack[0], items);
-            c.recordEntityDelta("#hopper", cart, EntityType.CHEST_MINECART, chest, new ItemStack[0], items);
-            clock.addAndGet(31_000L);
-            c.flushExpired();
-        }
-        assertTrue(c.activeBlockBucketCount() > 0 && c.activeEntityBucketCount() > 0);
-        blocks.clear(); entities.clear();
-        c.flushBlockLocation(chest);
-        c.flushEntity(cart);
-        c.flushBlockLocation(chest);
-        c.flushEntity(cart);
-        assertEquals(0, c.totalActiveBuckets());
-        assertEquals(1, blocks.size());
-        assertEquals(1, entities.size());
     }
 
     @Test

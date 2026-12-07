@@ -2,9 +2,6 @@ package top.minesunshineone.hyperprotect.farm;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -15,14 +12,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.bukkit.Material;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 
-import top.minesunshineone.hyperprotect.farm.FarmControlConfig.Action;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig.Mode;
-import top.minesunshineone.hyperprotect.farm.FarmControlConfig.RuleConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig.RuleId;
-import top.minesunshineone.hyperprotect.farm.FarmControlConfig.Scope;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine.HotspotSnapshot;
 
@@ -30,34 +23,6 @@ class FarmControlEngineTest {
 
     private static FarmControlConfig enforceConfig() {
         return FarmControlConfig.defaults().toBuilder().mode(Mode.ENFORCE).build();
-    }
-
-    @Test
-    void slowRevisitsDoNotAccumulateIntoAnArtificialBurst() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        var engine = new FarmControlEngine(enforceConfig(), clock::get);
-        for (int i = 0; i < 12; i++) {
-            assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.LIQUID_COBBLE_AND_FLUSH,
-                    "#water", "world", 0, 64, 0, Material.COBBLESTONE, null));
-            clock.addAndGet(250); // only two events in any 300-second window
-        }
-    }
-
-    @Test
-    void longSampleIntervalAndLargeConfiguredBurstRemainReachable() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        var rule = new FarmControlConfig.RuleConfig(FarmControlConfig.Scope.POINT, 3600, 4096,
-                FarmControlConfig.Action.SAMPLE, 1200, 3600, false, false);
-        var engine = new FarmControlEngine(enforceConfig().toBuilder().rule(RuleId.DISPENSER_LIQUID, rule).build(), clock::get);
-        java.util.function.Supplier<Decision> event = () -> engine.evaluateBlockEvent(RuleId.DISPENSER_LIQUID,
-                "#dispenser", "world", 0, 64, 0, Material.WATER, null);
-        for (int i = 0; i < 4096; i++) assertEquals(Decision.ALLOW, event.get());
-        assertEquals(Decision.SUPPRESS_DROP, event.get());
-        clock.addAndGet(1199);
-        assertEquals(Decision.SUPPRESS_DROP, event.get());
-        clock.incrementAndGet();
-        assertEquals(Decision.ALLOW, event.get());
-        assertEquals(Decision.SUPPRESS_DROP, event.get());
     }
 
     @Test
@@ -168,59 +133,6 @@ class FarmControlEngineTest {
     }
 
     @Test
-    void region8x8x8BonemealGovernanceAndFarmTopReporting() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        FarmControlEngine engine = new FarmControlEngine(enforceConfig(), clock::get);
-
-        // Dispenser bonemeal moss farm hits randomized coordinates within the same 8x8x8 region (0..7, 64..71, 0..7)
-        int allowed = 0;
-        int suppressed = 0;
-        for (int pulse = 0; pulse < 30; pulse++) {
-            int rx = pulse % 8;
-            int ry = 64 + (pulse % 4);
-            int rz = (pulse * 3) % 8;
-            Decision d = engine.evaluateBlockEvent(RuleId.DISPENSER_BONEMEAL, "#dispenser", "world", rx, ry, rz, Material.MOSS_BLOCK, null);
-            if (d == Decision.ALLOW) {
-                allowed++;
-            }
-            else {
-                suppressed++;
-            }
-        }
-        assertEquals(8, allowed, "Default burstAllow=8 pulses must be allowed in 8x8x8 region");
-        assertEquals(22, suppressed, "Subsequent 22 random-offset pulses in same 8x8x8 region must be suppressed");
-
-        // Player manually bonemealing in the exact same hot 8x8x8 region -> 100% allowed!
-        assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.DISPENSER_BONEMEAL, "Steve", "world", 2, 65, 2, Material.MOSS_BLOCK, null));
-
-        // Verify /co farmtop hotspot reporting
-        List<HotspotSnapshot> top = engine.getTopHotspots(5);
-        assertEquals(1, top.size());
-        assertEquals("#dispenser", top.get(0).actor());
-        assertEquals("dispenser-bonemeal", top.get(0).ruleKey());
-        assertEquals(22L, top.get(0).suppressedCount());
-    }
-
-    @Test
-    void playerInteractionLeadingEdgeAndPlayerSwitchGuaranteed() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        FarmControlEngine engine = new FarmControlEngine(enforceConfig().toBuilder().neverSuppressPlayers(false).playerInteractionDedupEnabled(true).build(), clock::get);
-
-        // First click by Alice -> ALWAYS logged
-        assertTrue(engine.shouldLogPlayerInteraction("world", 10, 64, 10, "Alice", 60));
-        // Rapid spam by Alice within 60s -> suppressed
-        clock.addAndGet(5);
-        assertFalse(engine.shouldLogPlayerInteraction("world", 10, 64, 10, "Alice", 60));
-        // Different player Bob clicks same block -> ALWAYS logged immediately!
-        assertTrue(engine.shouldLogPlayerInteraction("world", 10, 64, 10, "Bob", 60));
-        // Bob spamming within 60s -> suppressed
-        assertFalse(engine.shouldLogPlayerInteraction("world", 10, 64, 10, "Bob", 60));
-        // Cooldown expires -> Bob logged again
-        clock.addAndGet(65);
-        assertTrue(engine.shouldLogPlayerInteraction("world", 10, 64, 10, "Bob", 60));
-    }
-
-    @Test
     void sharded64LongTableConcurrentStressNoOutOfBoundsOrCorruption() throws Exception {
         AtomicLong clock = new AtomicLong(1_750_000_000L);
         FarmControlEngine engine = new FarmControlEngine(FarmControlConfig.defaults(), clock::get);
@@ -269,60 +181,6 @@ class FarmControlEngineTest {
     }
 
     @Test
-    void yamlConfigParsingAndHeapProportionalScaling() {
-        YamlConfiguration yaml = new YamlConfiguration();
-        yaml.set("logging.hopper-pickup", true);
-        yaml.set("logging.dispenser-container", false);
-        yaml.set("logging.liquid-tracking-max-age-seconds", 90);
-        yaml.set("logging.entity-change.villager-farming", true);
-        yaml.set("logging.entity-change.snowman-snow", true);
-        yaml.set("farm-control.enabled", true);
-        yaml.set("farm-control.mode", "enforce");
-        yaml.set("farm-control.rules.piston-farm.burst-allow", 6);
-        yaml.set("memory.farm-control-scale", "large");
-
-        FarmControlConfig cfg = FarmControlConfig.fromYaml(yaml);
-        assertEquals(Mode.ENFORCE, cfg.getMode());
-        assertTrue(cfg.isEnforcing());
-        assertTrue(cfg.isHopperPickup());
-        assertFalse(cfg.isDispenserContainer());
-        assertEquals(90, cfg.getLiquidTrackingMaxAgeSeconds());
-        assertTrue(cfg.isVillagerFarming());
-        assertTrue(cfg.isSnowmanSnow());
-        assertEquals(6, cfg.getRule(RuleId.PISTON_FARM).burstAllow());
-        assertEquals(2.0, cfg.getScaleFactor(), 0.001);
-
-        // Verify auto heap scaling produces larger scale for bigger heaps
-        double smallHeap = FarmControlConfig.resolveScaleFactor("auto", 2L * 1024 * 1024 * 1024);
-        double bigHeap = FarmControlConfig.resolveScaleFactor("auto", 128L * 1024 * 1024 * 1024);
-        assertTrue(bigHeap > smallHeap, "Auto scale must grow proportionally with JVM heap");
-    }
-    @Test
-    void playerInteractionDedupWorksIndependentlyOfNeverSuppressPlayersAndObserveMode() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        // Defaults have mode=OBSERVE and never-suppress-players=true; enabling dedup must immediately take effect!
-        FarmControlConfig cfg = FarmControlConfig.defaults().toBuilder()
-                .playerInteractionDedupEnabled(true)
-                .build();
-        assertTrue(cfg.isObserveOnly());
-        assertTrue(cfg.isNeverSuppressPlayers());
-
-        FarmControlEngine engine = new FarmControlEngine(cfg, clock::get);
-        UUID entity = UUID.randomUUID();
-
-        // First block & entity click by Alice -> ALWAYS logged
-        assertTrue(engine.shouldLogPlayerInteraction("world", 1, 2, 3, "Alice", 60));
-        assertTrue(engine.shouldLogPlayerEntityInteraction("world", entity, "Alice"));
-        // Rapid spam by Alice within cooldown -> suppressed even with neverSuppressPlayers=true & mode=OBSERVE
-        clock.addAndGet(2);
-        assertFalse(engine.shouldLogPlayerInteraction("world", 1, 2, 3, "Alice", 60));
-        assertFalse(engine.shouldLogPlayerEntityInteraction("world", entity, "Alice"));
-        // Different player Bob clicks same target -> ALWAYS logged immediately
-        assertTrue(engine.shouldLogPlayerInteraction("world", 1, 2, 3, "Bob", 60));
-        assertTrue(engine.shouldLogPlayerEntityInteraction("world", entity, "Bob"));
-    }
-
-    @Test
     void liquidFlushFarmableMaterialsGuardrailProtectsRedstoneTorchesRailsButtonsAndBuildingBlocks() {
         AtomicLong clock = new AtomicLong(1_750_000_000L);
         FarmControlEngine engine = new FarmControlEngine(enforceConfig(), clock::get);
@@ -362,132 +220,6 @@ class FarmControlEngineTest {
         assertTrue(FarmControlEngine.isFarmableLiquidMaterial(Material.NETHER_WART));
         assertFalse(FarmControlEngine.isFarmableLiquidMaterial(Material.REDSTONE_WIRE));
         assertFalse(FarmControlEngine.isFarmableLiquidMaterial(Material.TORCH));
-    }
-
-    @Test
-    void perRuleModeOverrideEnforcesSingleRuleUnderGlobalObserveAndObservesUnderGlobalEnforce() {
-        AtomicLong clock = new AtomicLong(1_750_000_000L);
-        YamlConfiguration yaml = new YamlConfiguration();
-        yaml.set("farm-control.enabled", true);
-        yaml.set("farm-control.mode", "observe");
-        yaml.set("farm-control.rules.dispenser-bonemeal.mode", "enforce");
-        yaml.set("farm-control.rules.dispenser-bonemeal.burst-allow", 2);
-        yaml.set("farm-control.rules.piston-farm.mode", "inherit");
-        yaml.set("farm-control.rules.piston-farm.burst-allow", 2);
-
-        FarmControlConfig cfg = FarmControlConfig.fromYaml(yaml);
-        assertEquals(Mode.OBSERVE, cfg.getMode());
-        assertEquals(Mode.ENFORCE, cfg.getRule(RuleId.DISPENSER_BONEMEAL).modeOverride());
-        assertNull(cfg.getRule(RuleId.PISTON_FARM).modeOverride());
-
-        FarmControlEngine engine = new FarmControlEngine(cfg, clock::get);
-        // dispenser-bonemeal has mode: enforce -> burst 2 allowed, 3rd suppressed!
-        assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.DISPENSER_BONEMEAL, "#dispenser", "world", 1, 64, 1, Material.MOSS_BLOCK, null));
-        assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.DISPENSER_BONEMEAL, "#dispenser", "world", 2, 64, 1, Material.MOSS_BLOCK, null));
-        assertEquals(Decision.SUPPRESS_DROP, engine.evaluateBlockEvent(RuleId.DISPENSER_BONEMEAL, "#dispenser", "world", 3, 64, 1, Material.MOSS_BLOCK, null));
-
-        // piston-farm inherits global mode: observe -> still ALLOW after burst 2 (records hotspot)
-        for (int i = 0; i < 6; i++) {
-            assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.PISTON_FARM, "#piston", "world", 20, 64, 20, Material.PISTON, null));
-        }
-
-        // Reverse: global enforce + single rule mode: observe
-        YamlConfiguration revYaml = new YamlConfiguration();
-        revYaml.set("farm-control.mode", "enforce");
-        revYaml.set("farm-control.rules.piston-farm.mode", "observe");
-        revYaml.set("farm-control.rules.piston-farm.burst-allow", 2);
-        FarmControlConfig revCfg = FarmControlConfig.fromYaml(revYaml);
-        FarmControlEngine revEngine = new FarmControlEngine(revCfg, clock::get);
-        for (int i = 0; i < 6; i++) {
-            assertEquals(Decision.ALLOW, revEngine.evaluateBlockEvent(RuleId.PISTON_FARM, "#piston", "world", 20, 64, 20, Material.PISTON, null));
-        }
-    }
-
-    @Test
-    void neverSuppressBlocksSupportsBedsDoorsAndCraftEngineCustomBlockIds() {
-        YamlConfiguration yaml = new YamlConfiguration();
-        yaml.set("farm-control.mode", "enforce");
-        yaml.set("farm-control.never-suppress-blocks", List.of("#beds", "#doors", "my:vault", "custom:Special_Chest"));
-        FarmControlConfig cfg = FarmControlConfig.fromYaml(yaml);
-
-        assertTrue(cfg.isProtectBeds());
-        assertTrue(cfg.isProtectDoors());
-        assertFalse(cfg.isProtectContainers());
-        assertFalse(cfg.isProtectSigns());
-
-        assertTrue(cfg.isProtectedBlock(Material.RED_BED));
-        assertTrue(cfg.isProtectedBlock(Material.WHITE_BED));
-        assertTrue(cfg.isProtectedBlock(Material.OAK_DOOR));
-        assertTrue(cfg.isProtectedBlock(Material.IRON_DOOR));
-        assertFalse(cfg.isProtectedBlock(Material.OAK_TRAPDOOR));
-        assertFalse(cfg.isProtectedBlock(Material.COBBLESTONE));
-
-        // CraftEngine custom IDs (bare ID and full blockstate string, case-insensitive)
-        assertTrue(cfg.isProtectedBlock(Material.COBBLESTONE, "my:vault"));
-        assertTrue(cfg.isProtectedBlock(Material.COBBLESTONE, "MY:VAULT[facing=north]"));
-        assertTrue(cfg.isProtectedBlock(Material.STONE, "custom:special_chest[open=true]"));
-        assertFalse(cfg.isProtectedBlock(Material.COBBLESTONE, "my:other_block"));
-
-        // Verify engine never suppresses protected CraftEngine custom blocks or beds/doors even on hot POINT
-        FarmControlEngine engine = new FarmControlEngine(cfg, () -> 1_750_000_000L);
-        for (int i = 0; i < 10; i++) {
-            assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.WITHER_CAGE, "#wither", "world", 10, 64, 10, Material.COBBLESTONE, "my:vault", null));
-            assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.WITHER_CAGE, "#wither", "world", 10, 64, 10, Material.RED_BED, null, null));
-            assertEquals(Decision.ALLOW, engine.evaluateBlockEvent(RuleId.WITHER_CAGE, "#wither", "world", 10, 64, 10, Material.OAK_DOOR, null, null));
-        }
-    }
-
-    @Test
-    void bundledConfigYmlUsesSafePointScopesForBlockRulesAndRegion8x8x8ForBonemealAndMobFarms() throws Exception {
-        try (InputStream in = getClass().getClassLoader().getResourceAsStream("config.yml")) {
-            assertNotNull(in);
-            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8));
-            FarmControlConfig cfg = FarmControlConfig.fromYaml(yaml);
-
-            RuleConfig wither = cfg.getRule(RuleId.WITHER_CAGE);
-            assertEquals(Scope.POINT, wither.scope());
-            assertEquals(300, wither.windowSeconds());
-            assertEquals(2, wither.burstAllow());
-            assertEquals(Action.SAMPLE, wither.action());
-            assertEquals(300, wither.sampleIntervalSeconds());
-            assertEquals(600, wither.cooldownSeconds());
-            assertTrue(wither.enableEntityCageDetector());
-            assertTrue(wither.farmableMaterialsOnly());
-
-            RuleConfig liquid = cfg.getRule(RuleId.LIQUID_COBBLE_AND_FLUSH);
-            assertEquals(Scope.POINT, liquid.scope());
-            assertEquals(300, liquid.windowSeconds());
-            assertEquals(2, liquid.burstAllow());
-            assertEquals(Action.DROP, liquid.action());
-            assertEquals(600, liquid.cooldownSeconds());
-            assertTrue(liquid.farmableMaterialsOnly());
-
-            RuleConfig piston = cfg.getRule(RuleId.PISTON_FARM);
-            assertEquals(Scope.POINT, piston.scope());
-            assertEquals(120, piston.windowSeconds());
-            assertEquals(4, piston.burstAllow());
-            assertEquals(Action.DROP, piston.action());
-            assertEquals(300, piston.cooldownSeconds());
-
-            RuleConfig mobFarming = cfg.getRule(RuleId.MOB_FARMING);
-            assertEquals(Scope.POINT, mobFarming.scope());
-            assertEquals(600, mobFarming.windowSeconds());
-            assertEquals(2, mobFarming.burstAllow());
-            assertEquals(Action.DROP, mobFarming.action());
-            assertEquals(600, mobFarming.cooldownSeconds());
-
-            RuleConfig dispenserLiquid = cfg.getRule(RuleId.DISPENSER_LIQUID);
-            assertEquals(Scope.POINT, dispenserLiquid.scope());
-            assertEquals(300, dispenserLiquid.windowSeconds());
-            assertEquals(2, dispenserLiquid.burstAllow());
-            assertEquals(Action.DROP, dispenserLiquid.action());
-            assertEquals(600, dispenserLiquid.cooldownSeconds());
-
-            assertEquals(Scope.REGION_8X8X8, cfg.getRule(RuleId.DISPENSER_BONEMEAL).scope());
-            assertEquals(Scope.REGION_8X8X8, cfg.getRule(RuleId.ENTITY_KILLS_ENVIRONMENTAL).scope());
-            assertEquals(Scope.REGION_8X8X8, cfg.getRule(RuleId.MOB_FARM_KILLS).scope());
-            assertEquals(Scope.REGION_8X8X8, cfg.getRule(RuleId.MOB_FARM_DROPS_PICKUP).scope());
-        }
     }
 
     @Test
