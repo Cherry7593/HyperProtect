@@ -101,44 +101,45 @@ public class PluginInitializationService {
             // Initialize configuration
             start = ConfigHandler.performInitialization(true);
             if (start) {
-                runtime.markEnabled();
                 new ListenerHandler(plugin);
+
+                // Display startup messages
+                displayStartupMessages(plugin);
+
+                // Start background services (starts Consumer last so pre-consumer failures stay clean)
+                startBackgroundServices(plugin);
+
+                // Mark runtime activated only after listeners and background services are live
+                runtime.markEnabled();
+
+                // Start metrics
+                enableMetrics(plugin);
             }
             else {
-                EntitySpawnTracking.clearSession();
-                runtime.markEnableFailed();
-                ErrorReporter.abortOnStartupFailure();
-                CoreProtectRuntime.unbindActive(runtime);
+                cleanupFailedStartup(runtime);
             }
         }
         catch (Exception e) {
             ErrorReporter.report(e);
-            EntitySpawnTracking.clearSession();
-            runtime.markEnableFailed();
-            ErrorReporter.abortOnStartupFailure();
-            CoreProtectRuntime.unbindActive(runtime);
+            cleanupFailedStartup(runtime);
             return false;
         }
         catch (Error e) {
-            EntitySpawnTracking.clearSession();
-            runtime.markEnableFailed();
-            ErrorReporter.abortOnStartupFailure();
-            CoreProtectRuntime.unbindActive(runtime);
+            cleanupFailedStartup(runtime);
             throw e;
         }
 
-        if (start) {
-            // Display startup messages
-            displayStartupMessages(plugin);
-
-            // Start background services
-            startBackgroundServices(plugin);
-
-            // Start metrics
-            enableMetrics(plugin);
-        }
-
         return start;
+    }
+
+    private static void cleanupFailedStartup(CoreProtectRuntime runtime) {
+        EntitySpawnTracking.clearSession();
+        if (!Consumer.isRunning()) {
+            Consumer.shutdownCleanup();
+        }
+        runtime.markEnableFailed();
+        ErrorReporter.abortOnStartupFailure();
+        CoreProtectRuntime.unbindActive(runtime);
     }
 
     /**
@@ -213,8 +214,8 @@ public class PluginInitializationService {
         // Start inspector lookup threads
         BaseInspector.startLookups();
 
-        Consumer.startConsumer();
         EntitySpawnTracking.initializeLoadedEntities();
+        Consumer.startConsumer();
     }
 
     /**
@@ -242,7 +243,7 @@ public class PluginInitializationService {
             }));
             metrics = instance;
         }
-        catch (Exception e) {
+        catch (Exception | LinkageError e) {
             // Failed to connect to bStats server or something else went wrong
         }
     }

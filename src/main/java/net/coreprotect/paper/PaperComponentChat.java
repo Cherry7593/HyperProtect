@@ -139,7 +139,11 @@ public final class PaperComponentChat {
             }
         });
 
-        return root.build();
+        // Use asComponent() instead of build() for Adventure 4.x (Paper/Leaves/Purpur 1.21.x)
+        // and Adventure 5.x (Paper/Folia 26.x) binary compatibility: Adventure 5 changed
+        // ComponentBuilder.build() erasure from BuildableComponent to Component, whereas
+        // asComponent() keeps descriptor ()Lnet/kyori/adventure/text/Component; in both.
+        return root.asComponent();
     }
 
     static boolean sendMessage(CommandSender sender, String message) {
@@ -160,7 +164,7 @@ public final class PaperComponentChat {
             }
         });
 
-        ((Audience) sender).sendMessage(root.build());
+        ((Audience) sender).sendMessage(root.asComponent());
         return true;
     }
 
@@ -215,7 +219,7 @@ public final class PaperComponentChat {
             });
         }
 
-        ((Audience) sender).sendMessage(root.build());
+        ((Audience) sender).sendMessage(root.asComponent());
         return true;
     }
 
@@ -232,8 +236,11 @@ public final class PaperComponentChat {
                 builder.append(applyStyle(Component.text(displayText), style));
             }
         });
-        TextComponent built = builder.build();
-        return (built.content().isEmpty() && built.children().size() == 1) ? built.children().get(0) : built;
+        Component built = builder.asComponent();
+        if (built instanceof TextComponent textComponent && textComponent.content().isEmpty() && textComponent.children().size() == 1) {
+            return textComponent.children().get(0);
+        }
+        return built;
     }
 
     private static Component applyStyle(Component component, LegacyStyle style) {

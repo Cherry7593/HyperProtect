@@ -154,8 +154,7 @@ public class ShutdownService {
             }
             if (currentTime >= nextAlertTime) {
                 if (!ConfigHandler.converterRunning) {
-                    int consumerId = (Consumer.currentConsumer == 1) ? 1 : 0;
-                    int consumerCount = Consumer.getConsumerSize(consumerId) + Process.getCurrentConsumerSize();
+                    long consumerCount = Consumer.getPendingQueueSize() + Process.getCurrentConsumerSize();
                     Chat.console(Phrase.build(Phrase.LOGGING_ITEMS, String.format("%,d", consumerCount)));
                 }
                 nextAlertTime = currentTime + ALERT_INTERVAL_MS;
@@ -187,8 +186,7 @@ public class ShutdownService {
                 return;
             }
             if (currentTime >= nextAlertTime) {
-                int consumerId = (Consumer.currentConsumer == 1) ? 1 : 0;
-                int consumerCount = Consumer.getConsumerSize(consumerId) + Process.getCurrentConsumerSize();
+                long consumerCount = Consumer.getPendingQueueSize() + Process.getCurrentConsumerSize();
                 Chat.console(Phrase.build(Phrase.LOGGING_ITEMS, String.format("%,d", consumerCount)));
                 nextAlertTime = currentTime + ALERT_INTERVAL_MS;
             }
