@@ -212,12 +212,15 @@ public class ChestTransactionLookup {
                 int qz2 = exact ? blockZ : z2;
                 targetKey = "container:" + worldId + ":" + qx1 + ":" + y + ":" + qz1 + ":" + qx2 + ":" + qz2;
             }
+            InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
+                    ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
+                    : null;
             InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
-                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, existingMinTime, true,
-                    (minTime, maxTimeExclusive, capLimit) -> buildContainerCountSql(countBaseTable, countIndex,
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, existingMinTime, true, lastRowCursor,
+                    (minTime, maxTimeExclusive, capLimit, cursor) -> buildContainerCountSql(countBaseTable, countIndex,
                             entitySpawnRowId, minTime > 0L ? Long.valueOf(minTime) : null,
                             maxTimeExclusive > 0L ? Long.valueOf(maxTimeExclusive) : null,
-                            doubleChestUnion, exact, worldId, blockX, x, x2, y, blockZ, z, z2, capLimit, prefix, type));
+                            doubleChestUnion, exact, worldId, blockX, x, x2, y, blockZ, z, z2, capLimit, cursor, prefix, type));
             long count = countResolution.count();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
@@ -366,10 +369,18 @@ public class ChestTransactionLookup {
             Long minTime, Long maxTimeExclusive, boolean doubleChestUnion, boolean exact, int worldId,
             int blockX, int x, int x2, int y, int blockZ, int z, int z2, int capLimit,
             TablePrefix prefix, DatabaseType type) {
+        return buildContainerCountSql(baseTable, index, entitySpawnRowId, minTime, maxTimeExclusive, doubleChestUnion, exact,
+                worldId, blockX, x, x2, y, blockZ, z, z2, capLimit, null, prefix, type);
+    }
+
+    public static LookupRaw.BoundSql buildContainerCountSql(String baseTable, String index, Integer entitySpawnRowId,
+            Long minTime, Long maxTimeExclusive, boolean doubleChestUnion, boolean exact, int worldId,
+            int blockX, int x, int x2, int y, int blockZ, int z, int z2, int capLimit,
+            InspectorLookup.PageCursor cursor, TablePrefix prefix, DatabaseType type) {
         if (doubleChestUnion) {
             LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x, x, y, z, z, true, minTime, maxTimeExclusive, type);
             LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, maxTimeExclusive, type);
-            return InspectorLookup.buildUnionCountSql(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 }, capLimit, prefix, type);
+            return InspectorLookup.buildUnionCountSql(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 }, capLimit, cursor, prefix, type);
         }
         LookupRaw.BoundSql where;
         if (entitySpawnRowId != null) {
@@ -381,7 +392,7 @@ public class ChestTransactionLookup {
         else {
             where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, maxTimeExclusive, type);
         }
-        return InspectorLookup.buildCountSql(baseTable, index, where, capLimit, prefix, type);
+        return InspectorLookup.buildCountSql(baseTable, index, where, capLimit, cursor, prefix, type);
     }
 
     private static InspectorLookup.PreparedPage buildContainerPage(String baseTable, String index, String order,
@@ -416,6 +427,7 @@ public class ChestTransactionLookup {
                     break;
                 }
                 rows.add(new ChestRow(
+                        results.getLong("id"),
                         results.getInt("user"),
                         results.getInt("action"),
                         results.getInt("type"),
@@ -434,6 +446,7 @@ public class ChestTransactionLookup {
     }
 
     private static final class ChestRow {
+        private final long id;
         private final int userId;
         private final int action;
         private final int type;
@@ -447,8 +460,9 @@ public class ChestTransactionLookup {
         private final int z;
         private final byte[] metadata;
 
-        private ChestRow(int userId, int action, int type, int data, long time, int amount, int rolledBack,
+        private ChestRow(long id, int userId, int action, int type, int data, long time, int amount, int rolledBack,
                 int worldId, int x, int y, int z, byte[] metadata) {
+            this.id = id;
             this.userId = userId;
             this.action = action;
             this.type = type;

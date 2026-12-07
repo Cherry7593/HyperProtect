@@ -1429,10 +1429,22 @@ public class LookupRaw extends Queue {
             Integer[] radius, long startTime, long endTime, boolean restrictWorld, boolean lookup, Integer entityContainerId,
             LookupRollbackState rollbackState, int explicitWorldId, int countLimit, int timeoutSeconds,
             EntitySpawnCache entitySpawnCache) throws SQLException {
+        return rawCountResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
+                actionList, entityActionFilter, messageFilters, entityContext, location, radius, startTime, endTime,
+                restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId, countLimit, timeoutSeconds,
+                entitySpawnCache, null);
+    }
+
+    static ResultSet rawCountResultSet(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, long startTime, long endTime, boolean restrictWorld, boolean lookup, Integer entityContainerId,
+            LookupRollbackState rollbackState, int explicitWorldId, int countLimit, int timeoutSeconds,
+            EntitySpawnCache entitySpawnCache, LookupCursor cursor) throws SQLException {
         DatabaseType type = activeDatabaseType();
         TablePrefix prefix = TablePrefix.current();
         QueryOptions options = QueryOptions.rows(QueryMode.COUNT, -1, countLimit, restrictWorld, lookup,
-                entityContainerId, rollbackState, null, explicitWorldId, entitySpawnCache);
+                entityContainerId, rollbackState, cursor, explicitWorldId, entitySpawnCache);
         BoundSql bound = buildLookupSql(statement.getConnection(), user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
                 actionList, entityActionFilter, messageFilters, entityContext, location, radius, startTime, endTime, options, prefix, type);
         if (bound.isEmptyShortCircuit()) {
@@ -1489,6 +1501,8 @@ public class LookupRaw extends Queue {
         int limitOffset = options.limitOffset;
         int limitCount = options.limitCount;
         boolean useKeyset = !summary && !count && cursor != null && limitCount > 0;
+        boolean applyCountCursor = count && !summary && cursor != null;
+        LookupCursor effectiveCursor = (useKeyset || applyCountCursor) ? cursor : null;
 
         Set<UUID> loadedEntityUuids = entityContext.getLoadedEntityUuids();
         Set<UUID> loadedEntityCandidates = entityContext.getLoadedEntityCandidates();
@@ -1714,7 +1728,7 @@ public class LookupRaw extends Queue {
         if (rolledBackBounds == null && connection != null) {
             rolledBackBounds = resolveRolledBackTimeBoundsIfNeeded(
                     connection, prefix, type, actionList, entityContainerId,
-                    lookup, summary, rollbackState, startTime, endTime, useKeyset ? cursor : null);
+                    lookup, summary, rollbackState, startTime, endTime, effectiveCursor);
         }
         if (rolledBackBounds != null && rolledBackBounds.empty()) {
             return BoundSql.emptyShortCircuit(emptySqlForMode(options.mode, type));
@@ -1732,7 +1746,7 @@ public class LookupRaw extends Queue {
                 rolledBackBounds != null ? rolledBackBounds : RolledBackTimeBounds.NONE,
                 entityContainerId, entitySpawnLocation, entityContainerLocation, entityInteractionLocation,
                 currentEntityRadius, crossWorldOnly, loadedCandidatesArr, loadedUuidsArr, resolvedEntitySpawns, messageFilters,
-                useKeyset ? cursor : null, multiArmSplitBlock, blockIndexHint);
+                effectiveCursor, multiArmSplitBlock, blockIndexHint);
 
         boolean pgRollbackState = useRollbackStateTable(type);
         boolean pgPerArmSummary = summary && type.isPostgreSQL();
@@ -2054,7 +2068,10 @@ public class LookupRaw extends Queue {
                     cursorAppliedInArms = true;
                 }
                 else {
-                    appendBlockSelect(assembled, cols, ctx, false);
+                    appendBlockSelect(assembled, cols, ctx, false, false);
+                    if (multiArmSplitBlock && count && effectiveCursor != null) {
+                        cursorAppliedInArms = true;
+                    }
                     if (!count && !multiArmSplitBlock && isDrivenByRollbackState("block", ctx)) {
                         queryOrder = " ORDER BY rs.event_time DESC, rs.event_rowid DESC";
                     }
@@ -2091,6 +2108,18 @@ public class LookupRaw extends Queue {
         }
 
         if (count) {
+            if (!useUnion && effectiveCursor != null && !cursorAppliedInArms) {
+                assembled.append(multiArmSplitBlock ? " WHERE " : " AND ");
+                boolean driven = !multiArmSplitBlock && isDrivenByRollbackState(singleTableName, ctx);
+                String timeCol = driven ? "rs.event_time" : "time";
+                String idCol = driven ? "rs.event_rowid" : (multiArmSplitBlock ? "id" : "rowid");
+                if (lookup || type.isPostgreSQL()) {
+                    appendKeysetPredicate(assembled, timeCol, idCol, null, effectiveCursor, type);
+                }
+                else {
+                    assembled.append(idCol).append(" < ?").addLong(effectiveCursor.getRowId());
+                }
+            }
             SqlBuilder bounded = new SqlBuilder();
             bounded.append("SELECT tbl, COUNT(*) AS count FROM (SELECT tbl FROM (").append(assembled)
                     .append(") AS candidates LIMIT ? ) AS capped GROUP BY tbl").addInt(ctx.countLimit);
@@ -2825,7 +2854,7 @@ public class LookupRaw extends Queue {
         boolean driven = isDrivenByRollbackState(baseTable, ctx);
         target.append('(');
         appendSingleSelectFromAndWhere(target, tblValue, cols, baseTable, indexHint, ctx, false, applyItemActionExclude);
-        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+        if (ctx.cursor != null && !ctx.summary) {
             target.append(" AND ");
             appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
         }
@@ -2885,7 +2914,7 @@ public class LookupRaw extends Queue {
             appendOriginalLocation(target, baseTable, ctx);
             appendExtraTablePredicates(target, baseTable, ctx, true);
             appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
-            if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+            if (ctx.cursor != null && !ctx.summary) {
                 target.append(" AND ");
                 appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
             }
@@ -2924,7 +2953,7 @@ public class LookupRaw extends Queue {
             target.append(')');
             appendExtraTablePredicates(target, baseTable, ctx, true);
             appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
-            if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+            if (ctx.cursor != null && !ctx.summary) {
                 target.append(" AND ");
                 appendUnionArmCursor(target, tblValue, "rs.event_time", "rs.event_rowid", ctx.cursor, ctx.type);
             }
@@ -3005,7 +3034,7 @@ public class LookupRaw extends Queue {
         target.append(')');
         appendExtraTablePredicates(target, baseTable, ctx, true);
         appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
-        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+        if (ctx.cursor != null && !ctx.summary) {
             target.append(" AND ");
             appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
         }
@@ -3040,7 +3069,7 @@ public class LookupRaw extends Queue {
         cte.append(')');
         appendExtraTablePredicates(cte, baseTable, ctx, true);
         appendCommonNonLocationPredicates(cte, baseTable, ctx, false, false);
-        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+        if (ctx.cursor != null && !ctx.summary) {
             cte.append(" AND ");
             appendUnionArmCursor(cte, tblValue, "time", "rowid", ctx.cursor, ctx.type);
         }
@@ -3087,8 +3116,8 @@ public class LookupRaw extends Queue {
         }
         boolean driven = !ctx.multiArmSplitBlock && isDrivenByRollbackState("block", ctx);
         target.append('(');
-        appendBlockSelect(target, cols, ctx, forceBlockPlaceForInventory);
-        if (ctx.cursor != null) {
+        appendBlockSelect(target, cols, ctx, forceBlockPlaceForInventory, true);
+        if (ctx.cursor != null && !(ctx.count && ctx.multiArmSplitBlock)) {
             target.append(ctx.multiArmSplitBlock ? " WHERE " : " AND ");
             appendUnionArmCursor(target, 0, driven ? "rs.event_time" : "time",
                     driven ? "rs.event_rowid" : (ctx.multiArmSplitBlock ? "id" : "rowid"), ctx.cursor, ctx.type);
@@ -3152,7 +3181,7 @@ public class LookupRaw extends Queue {
                 target.append(" FROM ").append(table).append(" WHERE ");
             }
             appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
-            if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+            if (ctx.cursor != null && !ctx.summary) {
                 target.append(" AND ");
                 String timeCol = driven ? "rs.event_time" : "time";
                 String idCol = driven ? "rs.event_rowid" : "rowid";
@@ -3232,7 +3261,7 @@ public class LookupRaw extends Queue {
             target.append(" AND ");
             appendBlockSplitArmWhere(target, ctx, false, forceBlockPlaceForInventory);
         }
-        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+        if (ctx.cursor != null && !ctx.summary) {
             target.append(" AND ");
             if (unionCursorMode) {
                 appendUnionArmCursor(target, 0, "rs.event_time", "rs.event_rowid", ctx.cursor, ctx.type);
@@ -3381,7 +3410,7 @@ public class LookupRaw extends Queue {
     }
 
     private static void appendBlockArm2CursorIfNeeded(SqlBuilder cte, FilterContext ctx, boolean unionCursorMode) {
-        if (ctx.cursor != null && !ctx.count && !ctx.summary) {
+        if (ctx.cursor != null && !ctx.summary) {
             cte.append(" AND ");
             if (unionCursorMode) {
                 appendUnionArmCursor(cte, 0, "time", "rowid", ctx.cursor, ctx.type);
@@ -3414,7 +3443,8 @@ public class LookupRaw extends Queue {
         sb.append(')');
     }
 
-    private static void appendBlockSelect(SqlBuilder target, String cols, FilterContext ctx, boolean forceBlockPlaceForInventory) {
+    private static void appendBlockSelect(SqlBuilder target, String cols, FilterContext ctx,
+            boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
         String table = sourceTable("block", ctx);
         if (!ctx.multiArmSplitBlock) {
             appendSingleSelectFromAndWhere(target, 0, cols, "block", ctx.blockIndexHint, ctx, forceBlockPlaceForInventory, false);
@@ -3425,12 +3455,30 @@ public class LookupRaw extends Queue {
         if (ctx.count) target.append('(');
         target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(ctx.blockIndexHint).append("WHERE ");
         appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
+        if (ctx.count && ctx.cursor != null) {
+            target.append(" AND ");
+            if (unionCursorMode) {
+                appendUnionArmCursor(target, 0, "time", "rowid", ctx.cursor, ctx.type);
+            }
+            else {
+                appendKeysetPredicate(target, "time", "rowid", null, ctx.cursor, ctx.type);
+            }
+        }
         if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
         target.append(" UNION ALL ");
         if (ctx.count) target.append('(');
         String currentIndex = ctx.type.isMySQL() ? "USE INDEX(PRIMARY) " : "";
         target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(currentIndex).append("WHERE ");
         appendBlockSplitArmWhere(target, ctx, false, forceBlockPlaceForInventory);
+        if (ctx.count && ctx.cursor != null) {
+            target.append(" AND ");
+            if (unionCursorMode) {
+                appendUnionArmCursor(target, 0, "time", "rowid", ctx.cursor, ctx.type);
+            }
+            else {
+                appendKeysetPredicate(target, "time", "rowid", null, ctx.cursor, ctx.type);
+            }
+        }
         if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
         target.append(") AS coreprotect_block");
     }

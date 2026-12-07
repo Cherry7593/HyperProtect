@@ -134,10 +134,13 @@ public class InteractionLookup {
             String name = ConfigHandler.sessionIdentity(commandSender);
             TablePrefix prefix = TablePrefix.current();
             String targetKey = "interaction:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset;
+            InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
+                    ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
+                    : null;
             InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
-                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, true,
-                    (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", index,
-                            buildInteractionWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, prefix, type));
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, true, lastRowCursor,
+                    (minTime, maxTimeExclusive, capLimit, cursor) -> InspectorLookup.buildCountSql("block", index,
+                            buildInteractionWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, cursor, prefix, type));
             long count = countResolution.count();
             result = resultBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
@@ -207,6 +210,7 @@ public class InteractionLookup {
                     break;
                 }
                 rows.add(new InteractionRow(
+                        results.getLong("id"),
                         results.getInt("user"),
                         results.getInt("type"),
                         results.getInt("data"),
@@ -218,13 +222,15 @@ public class InteractionLookup {
     }
 
     private static final class InteractionRow {
+        private final long id;
         private final int userId;
         private final int type;
         private final int data;
         private final long time;
         private final int rolledBack;
 
-        private InteractionRow(int userId, int type, int data, long time, int rolledBack) {
+        private InteractionRow(long id, int userId, int type, int data, long time, int rolledBack) {
+            this.id = id;
             this.userId = userId;
             this.type = type;
             this.data = data;

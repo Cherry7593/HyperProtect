@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -20,9 +21,16 @@ import net.coreprotect.command.lookup.StandardLookupThread;
 import net.coreprotect.database.lookup.BlockLookup;
 import net.coreprotect.database.lookup.ChestTransactionLookup;
 import net.coreprotect.database.lookup.InspectorLookup;
+import net.coreprotect.language.Language;
+import net.coreprotect.language.Phrase;
 import net.coreprotect.model.action.EntityActionFilter;
+import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.lookup.EntityLookupContext;
+import net.coreprotect.model.lookup.LookupCursor;
 import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.lookup.LookupSummaryRow;
+import net.coreprotect.utility.Chat;
+import net.coreprotect.utility.ChatUtils;
 
 class UnifiedPaginationCountTest {
 
@@ -303,5 +311,255 @@ class UnifiedPaginationCountTest {
         assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 42L, false, scope, 7, 7));
         assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 43L, true, scope, 7, 7));
         assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 42L, true, scope + "|other", 7, 7));
+    }
+
+    @Test
+    void standardLookupFrontierAutoAdvanceExpandsResolvesExactFallsBackAndRespectsMaxOffset() {
+        String originalLookupPage = Language.getTranslatedPhrase(Phrase.LOOKUP_PAGE);
+        Language.setTranslatedPhrase(Phrase.LOOKUP_PAGE, "第 {0} 页");
+        try {
+            AtomicInteger initialCalls = new AtomicInteger();
+            AtomicInteger frontierCalls = new AtomicInteger();
+            AtomicInteger observedCap = new AtomicInteger();
+
+            // Page 1250 (pageSize=8 -> pageEndRows=10,000, pageFloor=10,001, cachedTotal=10,000, lowerBound=true)
+            // >= 10,001 older rows -> expands to 20,000+ (2500+ pages) with 1250 centered!
+            StandardLookupThread.DetailTotalResolution expanded = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 10_001L, 10_000L, 10_000L, true,
+                    () -> {
+                        initialCalls.incrementAndGet();
+                        return new Lookup.CountResult(0L, false);
+                    },
+                    remainingCap -> {
+                        frontierCalls.incrementAndGet();
+                        observedCap.set(remainingCap);
+                        return new Lookup.CountResult(remainingCap, true);
+                    });
+            assertEquals(0, initialCalls.get());
+            assertEquals(1, frontierCalls.get());
+            assertEquals(LookupRaw.COUNT_CAP, observedCap.get());
+            assertEquals(20_000L, expanded.rows());
+            assertTrue(expanded.lowerBound());
+            int expandedPages = (int) Math.ceil(expanded.rows() / 8.0);
+            assertEquals(2_500, expandedPages);
+            assertEquals(List.of(1, 625, 1250, 1875, 2500), ChatUtils.buildPageNumbers(1250, expandedPages));
+            assertEquals("◀ 第 1250/2500+ 页 ▶ (1 ... 625 ... 1250 ... 1875 ... 2500)",
+                    Chat.toPlainText(ChatUtils.getPageNavigation("co", 1250, expandedPages, expanded.lowerBound())));
+
+            // Clicking 1875 (pageEndRows=15,000 < cached 20,000) reuses cached 20,000+ with ZERO repeat SQL
+            StandardLookupThread.DetailTotalResolution midReuse = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 15_001L, 15_000L, expanded.rows(), expanded.lowerBound(),
+                    () -> {
+                        initialCalls.incrementAndGet();
+                        return new Lookup.CountResult(0L, false);
+                    },
+                    remainingCap -> {
+                        frontierCalls.incrementAndGet();
+                        return new Lookup.CountResult(remainingCap, true);
+                    });
+            assertEquals(20_000L, midReuse.rows());
+            assertTrue(midReuse.lowerBound());
+            assertEquals(1, frontierCalls.get());
+
+            // Page 1250 when only 3,200 older rows remain -> resolves exact 13,200 (1650 pages, no '+')
+            StandardLookupThread.DetailTotalResolution exact = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 10_001L, 10_000L, 10_000L, true,
+                    () -> new Lookup.CountResult(0L, false),
+                    remainingCap -> {
+                        frontierCalls.incrementAndGet();
+                        return new Lookup.CountResult(3_200L, false);
+                    });
+            assertEquals(13_200L, exact.rows());
+            assertFalse(exact.lowerBound());
+            int exactPages = (int) Math.ceil(exact.rows() / 8.0);
+            assertEquals(1_650, exactPages);
+            assertEquals(List.of(1, 625, 1250, 1450, 1650), ChatUtils.buildPageNumbers(1250, exactPages));
+            assertEquals("◀ 第 1250/1650 页 ▶ (1 ... 625 ... 1250 ... 1450 ... 1650)",
+                    Chat.toPlainText(ChatUtils.getPageNavigation("co", 1250, exactPages, exact.lowerBound())));
+
+            // Frontier recount timeout (0 partial rows, lowerBound=true) -> graceful fallback to 10,001+ (1251+ pages)
+            StandardLookupThread.DetailTotalResolution timeoutFallback = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 10_001L, 10_000L, 10_000L, true,
+                    () -> new Lookup.CountResult(0L, false),
+                    remainingCap -> new Lookup.CountResult(0L, true));
+            assertEquals(10_001L, timeoutFallback.rows());
+            assertTrue(timeoutFallback.lowerBound());
+            assertEquals(1_251, (int) Math.ceil(timeoutFallback.rows() / 8.0));
+
+            // Near MAX_OFFSET_ROWS (45,000 of 50,000) clamps remainingCap to 5,000 -> expands to 50,000+
+            AtomicInteger clampedCap = new AtomicInteger();
+            StandardLookupThread.DetailTotalResolution nearCeiling = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 45_001L, 45_000L, 40_000L, true,
+                    () -> new Lookup.CountResult(0L, false),
+                    remainingCap -> {
+                        clampedCap.set(remainingCap);
+                        return new Lookup.CountResult(remainingCap, true);
+                    });
+            assertEquals(5_000, clampedCap.get());
+            assertEquals(LookupRaw.MAX_OFFSET_ROWS, nearCeiling.rows());
+            assertTrue(nearCeiling.lowerBound());
+
+            // At MAX_OFFSET_ROWS (50,000) does NOT run frontier recount
+            AtomicInteger atCeilingCalls = new AtomicInteger();
+            StandardLookupThread.DetailTotalResolution atCeiling = StandardLookupThread.resolveDetailTotalCount(
+                    true, true, false, 50_001L, 50_000L, 50_000L, true,
+                    () -> new Lookup.CountResult(0L, false),
+                    remainingCap -> {
+                        atCeilingCalls.incrementAndGet();
+                        return new Lookup.CountResult(remainingCap, true);
+                    });
+            assertEquals(0, atCeilingCalls.get());
+            assertEquals(50_001L, atCeiling.rows());
+            assertTrue(atCeiling.lowerBound());
+        }
+        finally {
+            if (originalLookupPage != null) {
+                Language.setTranslatedPhrase(Phrase.LOOKUP_PAGE, originalLookupPage);
+            }
+        }
+    }
+
+    @Test
+    void standardLookupFormatCountDoesNotClampAboveCountCap() {
+        assertEquals("20,000+", StandardLookupThread.formatCountLowerBound(20_000L));
+        assertEquals("13,200", StandardLookupThread.formatCount(13_200L));
+        assertEquals("10,000+", StandardLookupThread.formatCountLowerBound(10_000L));
+        assertEquals("50,000", StandardLookupThread.formatCount(50_000L));
+    }
+
+    @Test
+    void lookupRawCursorCountSqlAppliesSingleTableAndUnionArmPredicates() throws SQLException {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        DatabaseType pg = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        LookupCursor cursor = new LookupCursor(1250, 8, 1_750_000_000L, 1, 987_654L, true, 10_000L, 0);
+
+        // Single-table block count with cursor -> time <= ? AND (time, rowid) < (?, ?)
+        LookupRaw.QueryOptions singleOptions = LookupRaw.QueryOptions.rows(
+                LookupRaw.QueryMode.COUNT, -1, 10_001, false, true, null, LookupRollbackState.ANY, cursor, 0);
+        LookupRaw.BoundSql singleSql = LookupRaw.buildLookupSql(
+                null, null, Collections.emptyList(), Collections.emptyList(),
+                Collections.emptyList(), Collections.emptyMap(), Collections.emptyList(),
+                List.of(LookupActions.BLOCK_BREAK), EntityActionFilter.DEFAULT, Collections.emptyList(),
+                EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet()),
+                null, null, 0L, 1_750_000_000L, singleOptions, prefix, pg);
+        assertTrue(singleSql.sql().contains("time <= ? AND (time, rowid) < (?, ?)"),
+                "Expected keyset cursor predicate in single-table COUNT SQL: " + singleSql.sql());
+        assertTrue(singleSql.sql().contains("LIMIT ? ) AS capped"), singleSql.sql());
+        assertEquals(10_001, singleSql.parameters().get(singleSql.parameters().size() - 1));
+
+        // Multi-arm UNION count (default lookup across block=0, container=1, entity_container=3, item=2)
+        // cursor.source == 1 -> arm 0 uses time <= ?, arm 1 uses (time, rowid) < (?, ?), arms 2/3 use time < ?
+        LookupRaw.QueryOptions unionOptions = LookupRaw.QueryOptions.rows(
+                LookupRaw.QueryMode.COUNT, -1, 5_001, false, true, null, LookupRollbackState.ANY, cursor, 0);
+        LookupRaw.BoundSql unionSql = LookupRaw.buildLookupSql(
+                null, null, Collections.emptyList(), Collections.emptyList(),
+                Collections.emptyList(), Collections.emptyMap(), Collections.emptyList(),
+                Collections.emptyList(), EntityActionFilter.DEFAULT, Collections.emptyList(),
+                EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet()),
+                null, null, 0L, 1_750_000_000L, unionOptions, prefix, pg);
+        assertTrue(unionSql.sql().contains("UNION ALL"), unionSql.sql());
+        assertTrue(unionSql.sql().contains("time <= ? AND (time, rowid) < (?, ?)"), unionSql.sql());
+        assertTrue(unionSql.sql().contains("time < ?"), unionSql.sql());
+        assertEquals(5_001, unionSql.parameters().get(unionSql.parameters().size() - 1));
+    }
+
+    @Test
+    void inspectorFrontierAutoAdvanceExpandsResolvesExactFallsBackAndUpdatesCache() throws SQLException {
+        TablePrefix prefix = TablePrefix.of("hp_");
+        DatabaseType pg = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        long anchor = 1_750_000_000L;
+        long cursorTime = 1_749_900_000L;
+        long cursorRowId = 444_555L;
+        InspectorLookup.PageCursor page1250Cursor = new InspectorLookup.PageCursor(cursorTime, cursorRowId);
+
+        // Verify cursor count SQL for single-table block and 2-arm double-chest UNION
+        LookupRaw.BoundSql blockWhere = BlockLookup.buildBlockWhere(1, 10, 64, 20, 0L, 0L, new int[0], pg);
+        LookupRaw.BoundSql blockCursorCount = InspectorLookup.buildCountSql("block", "", blockWhere, 10_001, page1250Cursor, prefix, pg);
+        assertTrue(blockCursorCount.sql().contains("AND time <= ? AND (time, rowid) < (?, ?) LIMIT ?) AS capped"), blockCursorCount.sql());
+
+        LookupRaw.BoundSql doubleChestCursorCount = ChestTransactionLookup.buildContainerCountSql(
+                "container", "", null, cursorTime - 86_400L, null, true, false,
+                1, 10, 10, 11, 64, 20, 20, 20, 10_001, page1250Cursor, prefix, pg);
+        assertTrue(doubleChestCursorCount.sql().contains("UNION ALL"), doubleChestCursorCount.sql());
+        assertTrue(doubleChestCursorCount.sql().contains("AND time <= ? AND (time, rowid) < (?, ?) LIMIT ?)"), doubleChestCursorCount.sql());
+
+        // Step 1: Page 1 (limit=8) caches 10,000+ lowerBound
+        InspectorLookup.PreparedPage page1 = InspectorLookup.buildPage("block", "", blockWhere,
+                "rowid as id,time,\"user\",action,type,data,rolled_back", InspectorLookup.PG_DESCENDING_EVENT_ORDER,
+                true, false, 1, 8, prefix, pg);
+        InspectorLookup.CountResolution res1 = InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1, 8, true, "insp-player", "block:1:10:64:20:0", anchor, 0L, true, 2_000L,
+                new InspectorLookup.PageCursor(anchor - 10L, 999_999L),
+                (slice, cursor, remainingCap, timeoutSeconds) -> remainingCap);
+        assertEquals(10_000L, res1.count());
+        assertTrue(res1.lowerBound());
+
+        // Step 2: Landing on Page 1250 (pageEndRows=10,000) triggers frontier auto-advance -> 20,000+
+        InspectorLookup.PreparedPage page1250 = InspectorLookup.buildPage("block", "", blockWhere,
+                "rowid as id,time,\"user\",action,type,data,rolled_back", InspectorLookup.PG_DESCENDING_EVENT_ORDER,
+                true, false, 1250, 8, prefix, pg);
+        AtomicInteger frontierCalls = new AtomicInteger();
+        AtomicReference<InspectorLookup.PageCursor> firstSliceCursor = new AtomicReference<>();
+        InspectorLookup.CountResolution res1250 = InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1250, 8, true, "insp-player", "block:1:10:64:20:0", anchor, 0L, true, 2_000L, page1250Cursor,
+                (slice, cursor, remainingCap, timeoutSeconds) -> {
+                    if (frontierCalls.incrementAndGet() == 1) {
+                        firstSliceCursor.set(cursor);
+                        assertEquals(LookupRaw.COUNT_CAP + 1, remainingCap);
+                    }
+                    return remainingCap;
+                });
+        assertEquals(1, frontierCalls.get());
+        assertEquals(page1250Cursor, firstSliceCursor.get());
+        assertEquals(20_000L, res1250.count());
+        assertTrue(res1250.lowerBound());
+
+        // Step 3: Subsequent flip to Page 1875 reuses expanded cached 20,000+ with ZERO SQL
+        InspectorLookup.PreparedPage page1875 = InspectorLookup.buildPage("block", "", blockWhere,
+                "rowid as id,time,\"user\",action,type,data,rolled_back", InspectorLookup.PG_DESCENDING_EVENT_ORDER,
+                true, false, 1875, 8, prefix, pg);
+        InspectorLookup.CountResolution res1875 = InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1875, 8, true, "insp-player", "block:1:10:64:20:0", anchor, 0L, true, 2_000L,
+                new InspectorLookup.PageCursor(cursorTime - 500L, 123_456L),
+                (slice, cursor, remainingCap, timeoutSeconds) -> {
+                    frontierCalls.incrementAndGet();
+                    return 0L;
+                });
+        assertEquals(1, frontierCalls.get());
+        assertEquals(20_000L, res1875.count());
+        assertTrue(res1875.lowerBound());
+
+        // Step 4: Landing on Page 1250 when only 3,200 older rows remain -> resolves exact 13,200 (no '+')
+        InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1, 8, true, "insp-exact", "block:1:20:64:20:0", anchor, 0L, true, 2_000L,
+                new InspectorLookup.PageCursor(anchor - 10L, 999_999L),
+                (slice, cursor, remainingCap, timeoutSeconds) -> remainingCap);
+        AtomicInteger sliceIndex = new AtomicInteger();
+        InspectorLookup.CountResolution exact1250 = InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1250, 8, true, "insp-exact", "block:1:20:64:20:0", anchor, 0L, true, 2_000L, page1250Cursor,
+                (slice, cursor, remainingCap, timeoutSeconds) -> {
+                    int idx = sliceIndex.incrementAndGet();
+                    if (idx == 1) {
+                        assertEquals(page1250Cursor, cursor);
+                        return 2_000L;
+                    }
+                    assertNull(cursor);
+                    return idx == 2 ? 1_200L : 0L;
+                });
+        assertEquals(13_200L, exact1250.count());
+        assertFalse(exact1250.lowerBound());
+
+        // Step 5: Frontier timeout on Page 1250 falls back gracefully to 10,001+ (1251+ pages)
+        InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1, 8, true, "insp-timeout", "block:1:30:64:20:0", anchor, 0L, true, 2_000L,
+                new InspectorLookup.PageCursor(anchor - 10L, 999_999L),
+                (slice, cursor, remainingCap, timeoutSeconds) -> remainingCap);
+        InspectorLookup.CountResolution timeout1250 = InspectorLookup.resolveTotalCountWithCursorExecutor(
+                page1250, 8, true, "insp-timeout", "block:1:30:64:20:0", anchor, 0L, true, 2_000L, page1250Cursor,
+                (slice, cursor, remainingCap, timeoutSeconds) -> {
+                    throw new SQLTimeoutException("statement timeout");
+                });
+        assertEquals(10_001L, timeout1250.count());
+        assertTrue(timeout1250.lowerBound());
     }
 }

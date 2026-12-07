@@ -250,12 +250,15 @@ public class BlockLookup {
             String targetKey = entitySpawnRowId != null
                     ? ("block-entity:" + entitySpawnRowId + ":" + offset)
                     : ("block:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset);
-            InspectorLookup.CountSliceQueryBuilder countSliceBuilder = entitySpawnRowId != null
-                    ? (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", countIndex, entityWhere, capLimit, prefix, type)
-                    : (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", countIndex,
-                            buildBlockWhere(worldId, x, y, z, minTime, maxTimeExclusive, finalPlacedTypes, type), capLimit, prefix, type);
+            InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
+                    ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
+                    : null;
+            InspectorLookup.CursorCountSliceQueryBuilder countSliceBuilder = entitySpawnRowId != null
+                    ? (minTime, maxTimeExclusive, capLimit, cursor) -> InspectorLookup.buildCountSql("block", countIndex, entityWhere, capLimit, cursor, prefix, type)
+                    : (minTime, maxTimeExclusive, capLimit, cursor) -> InspectorLookup.buildCountSql("block", countIndex,
+                            buildBlockWhere(worldId, x, y, z, minTime, maxTimeExclusive, finalPlacedTypes, type), capLimit, cursor, prefix, type);
             InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
-                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, entitySpawnRowId == null, countSliceBuilder);
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, entitySpawnRowId == null, lastRowCursor, countSliceBuilder);
             long count = countResolution.count();
             resultText = resultTextBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
@@ -564,6 +567,7 @@ public class BlockLookup {
                 int originY = includeOrigin ? results.getInt("y") : 0;
                 int originZ = includeOrigin ? results.getInt("z") : 0;
                 rows.add(new BlockRow(
+                        results.getLong("id"),
                         results.getInt("user"),
                         results.getInt("action"),
                         results.getInt("type"),
@@ -595,6 +599,7 @@ public class BlockLookup {
     }
 
     private static final class BlockRow {
+        private final long id;
         private final int userId;
         private final int action;
         private final int type;
@@ -606,8 +611,9 @@ public class BlockLookup {
         private final int originY;
         private final int originZ;
 
-        private BlockRow(int userId, int action, int type, int data, long time, int rolledBack,
+        private BlockRow(long id, int userId, int action, int type, int data, long time, int rolledBack,
                 int originWorldId, int originX, int originY, int originZ) {
+            this.id = id;
             this.userId = userId;
             this.action = action;
             this.type = type;

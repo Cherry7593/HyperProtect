@@ -138,13 +138,16 @@ public final class EntityInteractionLookup {
             String name = ConfigHandler.sessionIdentity(commandSender);
             TablePrefix prefix = TablePrefix.current();
             String targetKey = "entity-interaction:" + entitySpawnRowId;
+            InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
+                    ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
+                    : null;
             InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
-                    statement, pageQuery, rowsRead, hasMore, name, targetKey, currentTime, existingMinTime, true,
-                    (sliceMinTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("entity_interaction", "",
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, currentTime, existingMinTime, true, lastRowCursor,
+                    (sliceMinTime, maxTimeExclusive, capLimit, cursor) -> InspectorLookup.buildCountSql("entity_interaction", "",
                             buildEntityInteractionWhere(entitySpawnRowId.intValue(),
                                     sliceMinTime > 0L ? Long.valueOf(sliceMinTime) : null,
                                     maxTimeExclusive > 0L ? Long.valueOf(maxTimeExclusive) : null),
-                            capLimit, prefix, type));
+                            capLimit, cursor, prefix, type));
             long count = countResolution.count();
             if (found && count > safeLimit) {
                 int totalPages = InspectorLookup.totalPages(count, safeLimit);
@@ -207,6 +210,7 @@ public final class EntityInteractionLookup {
                     break;
                 }
                 rows.add(new InteractionRow(
+                        results.getLong("id"),
                         results.getInt("user"),
                         results.getInt("wid"),
                         results.getInt("x"),
@@ -302,6 +306,7 @@ public final class EntityInteractionLookup {
     }
 
     private static final class InteractionRow {
+        private final long id;
         private final int userId;
         private final int originWorldId;
         private final int originX;
@@ -312,8 +317,9 @@ public final class EntityInteractionLookup {
         private final int rolledBack;
         private final long time;
 
-        private InteractionRow(int userId, int originWorldId, int originX, int originY, int originZ,
+        private InteractionRow(long id, int userId, int originWorldId, int originX, int originY, int originZ,
                 int actionId, int typeId, int rolledBack, long time) {
+            this.id = id;
             this.userId = userId;
             this.originWorldId = originWorldId;
             this.originX = originX;

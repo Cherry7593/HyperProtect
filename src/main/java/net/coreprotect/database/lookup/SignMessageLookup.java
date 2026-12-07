@@ -118,10 +118,13 @@ public class SignMessageLookup {
             String name = ConfigHandler.sessionIdentity(commandSender);
             TablePrefix prefix = TablePrefix.current();
             String targetKey = "sign:" + worldId + ":" + x + ":" + y + ":" + z;
+            InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
+                    ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
+                    : null;
             InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
-                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, 0L, true,
-                    (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("sign", index,
-                            buildSignWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, prefix, type));
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, 0L, true, lastRowCursor,
+                    (minTime, maxTimeExclusive, capLimit, cursor) -> InspectorLookup.buildCountSql("sign", index,
+                            buildSignWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, cursor, prefix, type));
             long count = countResolution.count();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
@@ -194,24 +197,27 @@ public class SignMessageLookup {
                     hasMore = true;
                     break;
                 }
+                long resultId = results.getLong("id");
                 long resultTime = results.getLong("time");
                 int resultUserId = results.getInt("user");
                 boolean isFront = results.getInt("face") == 0;
                 String message = SignLookupText.read(results, isFront);
                 int rolledBack = InspectorLookup.readRolledBack(results, pageQuery);
-                rows.add(new SignRow(resultTime, resultUserId, message, rolledBack));
+                rows.add(new SignRow(resultId, resultTime, resultUserId, message, rolledBack));
             }
         }
         return new FetchResult(rows, hasMore);
     }
 
     private static final class SignRow {
+        private final long id;
         private final long time;
         private final int userId;
         private final String message;
         private final int rolledBack;
 
-        private SignRow(long time, int userId, String message, int rolledBack) {
+        private SignRow(long id, long time, int userId, String message, int rolledBack) {
+            this.id = id;
             this.time = time;
             this.userId = userId;
             this.message = message;

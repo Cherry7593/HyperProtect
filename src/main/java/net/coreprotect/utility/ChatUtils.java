@@ -111,7 +111,7 @@ public class ChatUtils {
         return message.append(Color.WHITE + backArrow + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_PAGE, Color.WHITE + page + "/" + totalPages + (lowerBound ? "+" : "")) + nextArrow + pagination).toString();
     }
 
-    static List<Integer> buildPageNumbers(int page, int totalPages) {
+    public static List<Integer> buildPageNumbers(int page, int totalPages) {
         List<Integer> pages = new ArrayList<>(8);
         if (totalPages <= 7) {
             for (int p = 1; p <= totalPages; p++) {
