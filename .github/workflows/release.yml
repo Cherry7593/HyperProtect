@@ -103,15 +103,27 @@ jobs:
       - name: Generate release changelog
         if: steps.meta.outputs.should_release == 'true'
         run: |
+          TAG_NAME="${{ steps.meta.outputs.tag }}"
+          TAG_TYPE=$(git cat-file -t "refs/tags/${TAG_NAME}" 2>/dev/null || true)
+          TAG_NOTES=""
+          if [[ "${TAG_TYPE}" == "tag" ]]; then
+            TAG_NOTES=$(git for-each-ref "refs/tags/${TAG_NAME}" --format='%(contents)' 2>/dev/null || true)
+          fi
           PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          : > changelog.md
+          if [[ -n "${TAG_NOTES}" ]]; then
+            printf '%s\n\n' "${TAG_NOTES}" >> changelog.md
+          fi
           if [[ -n "${PREV_TAG}" ]]; then
-            echo "## Changes since ${PREV_TAG}" > changelog.md
+            echo "## Changes since ${PREV_TAG}" >> changelog.md
             echo "" >> changelog.md
             git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" >> changelog.md
+            echo "" >> changelog.md
           else
-            echo "## HyperProtect ${{ steps.meta.outputs.version }}" > changelog.md
+            echo "## HyperProtect ${{ steps.meta.outputs.version }}" >> changelog.md
             echo "" >> changelog.md
             git log -n 20 --pretty=format:"- %s (%h)" >> changelog.md
+            echo "" >> changelog.md
           fi
           cat changelog.md
 

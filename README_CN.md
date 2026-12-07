@@ -105,7 +105,7 @@ postgresql-password: "" # 或通过环境变量 HYPERPROTECT_PG_PASSWORD 注入
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
-**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.2：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
+**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.3：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
 
 ## 常用命令与检查器
 
@@ -137,7 +137,7 @@ mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 ```
 
 - **CI**：每次向 `main` 分支提交或发起 PR 都会通过 [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml) 自动编译与测试。
-- **自动发版**：推送版本标签（例如 `v26.12.2`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
+- **自动发版**：推送版本标签（例如 `v26.12.3`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
 
 ## 开源协议
 
