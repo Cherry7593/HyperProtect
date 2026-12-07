@@ -9,6 +9,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
 import org.bukkit.DyeColor;
@@ -51,6 +54,8 @@ public class PaperHandler extends PaperAdapter {
 
     private static final String HEX_DARK_AQUA = "§x§3§1§b§0§e§8";
     private volatile boolean missingSignInteractableSide;
+    private volatile boolean supportsAdventure = true;
+    private final AtomicBoolean loggedAdventureFallback = new AtomicBoolean(false);
 
     public PaperHandler() {
         Color.DARK_AQUA = HEX_DARK_AQUA;
@@ -245,20 +250,51 @@ public class PaperHandler extends PaperAdapter {
         }
     }
 
+    boolean isAdventureSupported() {
+        return supportsAdventure;
+    }
+
+    private void disableAdventure(LinkageError error) {
+        supportsAdventure = false;
+        if (loggedAdventureFallback.compareAndSet(false, true)) {
+            String message = "[HyperProtect] Adventure component API linkage error (" + error.getClass().getSimpleName()
+                    + (error.getMessage() != null ? ": " + error.getMessage() : "")
+                    + "); falling back to plain legacy chat formatting.";
+            if (Bukkit.getServer() != null) {
+                Bukkit.getLogger().log(Level.WARNING, message, error);
+            }
+            else {
+                Logger.getLogger(PaperHandler.class.getName()).log(Level.WARNING, message, error);
+            }
+        }
+    }
+
     @Override
     public boolean sendComponent(CommandSender sender, String string, String bypass) {
-        if (sender == null || string == null) {
+        if (!supportsAdventure || sender == null || string == null) {
             return false;
         }
-        return PaperComponentChat.sendComponent(sender, string, bypass);
+        try {
+            return PaperComponentChat.sendComponent(sender, string, bypass);
+        }
+        catch (LinkageError e) {
+            disableAdventure(e);
+            return false;
+        }
     }
 
     @Override
     public boolean sendMessage(CommandSender sender, String message) {
-        if (sender == null || message == null) {
+        if (!supportsAdventure || sender == null || message == null) {
             return false;
         }
-        return PaperComponentChat.sendMessage(sender, message);
+        try {
+            return PaperComponentChat.sendMessage(sender, message);
+        }
+        catch (LinkageError e) {
+            disableAdventure(e);
+            return false;
+        }
     }
 
     @Override
@@ -373,10 +409,19 @@ public class PaperHandler extends PaperAdapter {
         if (line < 0 || line >= 8) {
             return "";
         }
-        if (line < 4) {
-            return LegacyComponentSerializer.legacySection().serialize(sign.getSide(Side.FRONT).line(line));
+        if (!supportsAdventure) {
+            return super.getLine(sign, line);
         }
-        return LegacyComponentSerializer.legacySection().serialize(sign.getSide(Side.BACK).line(line - 4));
+        try {
+            if (line < 4) {
+                return LegacyComponentSerializer.legacySection().serialize(sign.getSide(Side.FRONT).line(line));
+            }
+            return LegacyComponentSerializer.legacySection().serialize(sign.getSide(Side.BACK).line(line - 4));
+        }
+        catch (LinkageError e) {
+            disableAdventure(e);
+            return super.getLine(sign, line);
+        }
     }
 
     @Override
@@ -448,9 +493,15 @@ public class PaperHandler extends PaperAdapter {
 
     @Override
     public boolean sendLink(CommandSender sender, String label, String display, String suffix, String url) {
-        if (sender == null) {
+        if (!supportsAdventure || sender == null) {
             return false;
         }
-        return PaperComponentChat.sendLink(sender, label, display, suffix, url);
+        try {
+            return PaperComponentChat.sendLink(sender, label, display, suffix, url);
+        }
+        catch (LinkageError e) {
+            disableAdventure(e);
+            return false;
+        }
     }
 }

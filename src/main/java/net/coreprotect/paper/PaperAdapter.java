@@ -56,13 +56,13 @@ public class PaperAdapter implements PaperInterface {
     }
 
     private static final class Registry {
-        private static final AdapterRegistry<PaperInterface> ADAPTERS = AdapterRegistry.<PaperInterface>builder(PaperHandler::new)
-                .register(MinecraftVersion.of(26, 4), Paper_v26_4::new)
-                .register(MinecraftVersion.of(26, 2), Paper_v26_2::new)
-                .register(MinecraftVersion.of(26, 1), Paper_v26_1::new)
-                .register(MinecraftVersion.of(26, 0), Paper_v26_0::new)
-                .register(MinecraftVersion.of(1, 21, 11), Paper_v1_21_11::new)
-                .register(MinecraftVersion.of(1, 21), PaperHandler::new)
+        private static final AdapterRegistry<PaperInterface> ADAPTERS = AdapterRegistry.<PaperInterface>builder(() -> (PaperInterface) new PaperHandler())
+                .register(MinecraftVersion.of(26, 4), () -> (PaperInterface) new Paper_v26_4())
+                .register(MinecraftVersion.of(26, 2), () -> (PaperInterface) new Paper_v26_2())
+                .register(MinecraftVersion.of(26, 1), () -> (PaperInterface) new Paper_v26_1())
+                .register(MinecraftVersion.of(26, 0), () -> (PaperInterface) new Paper_v26_0())
+                .register(MinecraftVersion.of(1, 21, 10), () -> (PaperInterface) new Paper_v1_21_11())
+                .register(MinecraftVersion.of(1, 21), () -> (PaperInterface) new PaperHandler())
                 .build();
     }
 

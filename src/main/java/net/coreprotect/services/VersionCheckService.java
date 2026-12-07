@@ -26,7 +26,17 @@ public class VersionCheckService {
      * @return true if all version checks pass, false otherwise
      */
     public static boolean performVersionChecks() {
+        return performVersionChecks(ConfigHandler.isPaper);
+    }
+
+    static boolean performVersionChecks(boolean isPaper) {
         try {
+            // Check server platform compatibility (Paper/Folia/Purpur/Leaves 1.21+ required)
+            if (!isPaper) {
+                Chat.console(Phrase.build(Phrase.VERSION_REQUIRED, "Paper/Folia/Purpur/Leaves", ConfigHandler.MINECRAFT_VERSION));
+                return false;
+            }
+
             // Check Minecraft version compatibility
             MinecraftVersion version = MinecraftVersion.parse(Bukkit.getServer().getBukkitVersion());
             String currentVersion = version.raw();

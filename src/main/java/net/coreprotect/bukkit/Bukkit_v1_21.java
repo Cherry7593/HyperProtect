@@ -256,7 +256,7 @@ public class Bukkit_v1_21 extends BukkitAdapter {
                 return normalizePaintingArtKey(key.toString());
             }
         }
-        catch (Exception e) {
+        catch (Exception | LinkageError e) {
         }
 
         return normalizePaintingArtKey(super.getPaintingArtKey(painting));
