@@ -167,6 +167,12 @@ public class BlockStatement {
             }
         }
 
+        // The hint comes from entity_spawn.time, not necessarily block.time (e.g. migrated rows).
+        for (Map.Entry<Long, Long> entry : timed) {
+            if (!types.containsKey(entry.getKey())) {
+                untimed.add(entry.getKey());
+            }
+        }
         if (!untimed.isEmpty()) {
             types.putAll(loadTypesByRowIds(connection, untimed));
         }

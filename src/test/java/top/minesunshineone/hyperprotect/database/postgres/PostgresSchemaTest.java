@@ -106,8 +106,8 @@ class PostgresSchemaTest {
         assertTrue(colIdxJoined.contains("ALTER TABLE co_block SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_item SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)')"));
-        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(y)')"));
+        assertTrue(colIdxJoined.contains("ALTER TABLE co_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_sign SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_chat SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(colIdxJoined.contains("ALTER TABLE co_command SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));
@@ -411,8 +411,8 @@ class PostgresSchemaTest {
         assertTrue(joined226.contains("hp_block SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
         assertTrue(joined226.contains("hp_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
         assertTrue(joined226.contains("hp_item SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)')"));
-        assertTrue(joined226.contains("hp_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)')"));
-        assertTrue(joined226.contains("hp_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
+        assertTrue(joined226.contains("hp_entity_container SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(y)')"));
+        assertTrue(joined226.contains("hp_entity_interaction SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(joined226.contains("hp_sign SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(joined226.contains("hp_session SET (timescaledb.sparse_index = 'bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)')"));
         assertTrue(joined226.contains("hp_chat SET (timescaledb.sparse_index = 'bloom(\"user\"), minmax(x), minmax(z), minmax(y)')"));

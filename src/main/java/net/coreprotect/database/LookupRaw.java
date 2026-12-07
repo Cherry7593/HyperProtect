@@ -561,10 +561,8 @@ public class LookupRaw extends Queue {
         boolean gridIndexed = supportsGridPruning(type, baseTable);
         boolean exactPoint = xmin == xmax && zmin == zmax
                 && ymin != null && ymax != null && ymin.intValue() == ymax.intValue();
-        // On PG/TimescaleDB grid-indexed tables (block, container, item, entity_container),
-        // _grid_idx (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z) serves radius/box
-        // lookups via a single sort-free Index-Only Scan; avoid Cartesian x = ANY(21) AND z = ANY(21).
-        // Exact single-block point lookups keep x = ? AND z = ? AND y = ? for _spatial_idx.
+        // Grid bounds narrow the candidate rows without enumerating all x/z pairs. INCLUDE
+        // covers coordinate checks, not every projection; multi-cell scans may still need a sort.
         boolean useDiscreteIn = !gridIndexed
                 && spanX >= 1L && spanX <= SMALL_RADIUS_IN_MAX_SPAN
                 && spanZ >= 1L && spanZ <= SMALL_RADIUS_IN_MAX_SPAN;

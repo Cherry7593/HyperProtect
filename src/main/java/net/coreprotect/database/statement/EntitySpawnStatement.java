@@ -606,15 +606,16 @@ public final class EntitySpawnStatement {
                             maxTime = spawnTime + 60L;
                         }
                     }
-                    PostgresRollbackState.applyByRowIds(
-                            transitionStatement.getConnection(),
-                            tables.raw(),
-                            PostgresRollbackState.TABLE_BLOCK,
-                            rolledBack,
-                            Collections.singletonList(blockRowId),
-                            minTime,
-                            maxTime,
-                            System.currentTimeMillis() / 1000L);
+                    var ids = Collections.singletonList(blockRowId);
+                    var connection = transitionStatement.getConnection();
+                    long now = System.currentTimeMillis() / 1000L;
+                    int updated = PostgresRollbackState.applyByRowIds(connection, tables.raw(), PostgresRollbackState.TABLE_BLOCK,
+                            rolledBack, ids, minTime, maxTime, now);
+                    if (updated == 0 && minTime > 0L) {
+                        // The tracking time is only a hint, especially for delayed or migrated events.
+                        PostgresRollbackState.applyByRowIds(connection, tables.raw(), PostgresRollbackState.TABLE_BLOCK,
+                                rolledBack, ids, now);
+                    }
                 }
                 return;
             }

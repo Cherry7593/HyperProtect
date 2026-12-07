@@ -486,7 +486,7 @@ class PostgresWriteAndPurgeTest {
         assertEquals(1, blockDeletes.size());
         assertTrue(blockDeletes.get(0).startsWith("DELETE FROM co_block WHERE time >= 1600000000 AND time < 1600043200 AND (time, rowid) IN ("),
                 "Outer DELETE must include explicit time bounds for partition/chunk pruning: " + blockDeletes.get(0));
-        assertTrue(executedSql.stream().anyMatch(s -> s.contains("recompress_chunk")),
+        assertTrue(executedSql.stream().anyMatch(s -> s.equals("CALL convert_to_columnstore(?::regclass, recompress => true)")),
                 "Compressed chunk with deleted rows should trigger optional recompress_chunk hygiene");
         verify(dropPs).setLong(2, 1_600_086_400L);
         verify(dropPs).setLong(3, 1_600_043_199L);
@@ -746,15 +746,16 @@ class PostgresWriteAndPurgeTest {
         var batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64);
         SQLException failure = new SQLException("serialization failure", "40001");
 
+        when(conn.getAutoCommit()).thenReturn(true);
         // Outside explicit transaction: zero happy-path savepoints and systemic 40001 fails immediately without bisecting
         assertEquals(failure, assertThrows(SQLException.class, () -> batch.flushWithBisect("block", List.of(1, 2), rows -> { throw failure; })));
         verify(sp, never()).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT "));
 
-        // Inside explicit transaction: rolls back single cycle savepoint and still rethrows systemic 40001 without bisecting
+        // Inside explicit transaction: rolls back this flush and still rethrows systemic 40001 without bisecting
         batch.begin();
         assertEquals(failure, assertThrows(SQLException.class, () -> batch.flushWithBisect("block", List.of(1, 2), rows -> { throw failure; })));
-        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT hp_hv_cycle_"));
-        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_"));
+        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("SAVEPOINT hp_batch_"));
+        verify(sp, times(1)).execute(org.mockito.ArgumentMatchers.startsWith("ROLLBACK TO SAVEPOINT hp_batch_"));
 
         assertThrows(SQLException.class, () -> PostgresCopyWriteBatch.smallint(32768));
         assertEquals(-32768, PostgresCopyWriteBatch.smallint(-32768));
@@ -875,7 +876,7 @@ class PostgresWriteAndPurgeTest {
     }
 
     @Test
-    void addBlockReturningIdDoesNotPrematurelyFlushAndAmortizesCycleSavepoints() throws Exception {
+    void addBlockReturningIdBatchesRowsAndBoundsEachFlushWithItsOwnSavepoint() throws Exception {
         Connection conn = mock(Connection.class);
         Statement txStmt = mock(Statement.class);
         PreparedStatement seqPs = mock(PreparedStatement.class);
@@ -915,53 +916,41 @@ class PostgresWriteAndPurgeTest {
             assertTrue(batch.commit());
         }
 
-        // All 3 flushes happened via UNNEST, but ONLY 1 cycle SAVEPOINT + 1 RELEASE was emitted!
+        // All 3 flushes use UNNEST; none leaves its savepoint open across other writes.
         verify(unnestPs, times(3)).executeUpdate();
         long savepointCount = txSqls.stream().filter(s -> s.startsWith("SAVEPOINT ")).count();
         long releaseCount = txSqls.stream().filter(s -> s.startsWith("RELEASE SAVEPOINT ")).count();
-        assertEquals(1L, savepointCount, "Expected 1 amortized cycle SAVEPOINT across 3 flushes, got: " + txSqls);
-        assertEquals(1L, releaseCount, "Expected 1 RELEASE SAVEPOINT across 3 flushes, got: " + txSqls);
+        assertEquals(3L, savepointCount, "Expected a SAVEPOINT for each flush: " + txSqls);
+        assertEquals(3L, releaseCount, "Expected a RELEASE after each flush: " + txSqls);
     }
 
     @Test
-    void copyWriteBatchInTransactionReplaysPriorGoodChunksAndIsolatesPoisonRow() throws Exception {
+    void copyRecoveryKeepsInterleavedNonCopyWrite() throws Exception {
         Connection conn = mock(Connection.class);
         Statement txStmt = mock(Statement.class);
         when(conn.createStatement()).thenReturn(txStmt);
-
-        List<String> controlSql = new ArrayList<>();
+        List<Integer> persisted = new ArrayList<>();
+        java.util.Map<String, Integer> marks = new java.util.HashMap<>();
         when(txStmt.execute(anyString())).thenAnswer(inv -> {
-            controlSql.add(inv.getArgument(0));
+            String sql = inv.getArgument(0);
+            String name = sql.substring(sql.lastIndexOf(' ') + 1);
+            if (sql.startsWith("SAVEPOINT ")) marks.put(name, persisted.size());
+            if (sql.startsWith("RELEASE SAVEPOINT ")) marks.remove(name);
+            if (sql.startsWith("ROLLBACK TO SAVEPOINT ")) persisted.subList(marks.get(name), persisted.size()).clear();
             return false;
         });
-
-        List<Integer> persisted = new ArrayList<>();
-        try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64)) {
+        try (var batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 1000, 64)) {
             batch.begin();
-            // Chunk 1 succeeds under cycle savepoint
-            batch.flushWithBisect("block", List.of(10, 20), rows -> persisted.addAll(rows));
-            // Simulate rollback of chunk 1 when cycle savepoint rolls back on chunk 2 poison row
-            org.mockito.Mockito.doAnswer(inv -> {
-                String sql = inv.getArgument(0);
-                controlSql.add(sql);
-                if (sql.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_")) {
-                    persisted.clear();
-                }
-                return false;
-            }).when(txStmt).execute(anyString());
-
-            // Chunk 2 contains poison row -999 -> triggers rollback to cycle savepoint, replays chunk 1, bisects chunk 2!
+            batch.flushWithBisect("block", List.of(10, 20), persisted::addAll);
+            persisted.add(25); // Simulate an intervening SQL write not issued by a COPY writer.
             batch.flushWithBisect("block", List.of(30, -999, 40), rows -> {
-                if (rows.contains(-999)) {
-                    throw new SQLException("Simulated bad value", "22003");
-                }
+                if (rows.contains(-999)) throw new SQLException("Simulated bad value", "22003");
                 persisted.addAll(rows);
             });
             assertTrue(batch.commit());
         }
-
-        assertEquals(List.of(10, 20, 30, 40), persisted);
-        assertTrue(controlSql.stream().anyMatch(s -> s.startsWith("ROLLBACK TO SAVEPOINT hp_hv_cycle_")));
+        assertEquals(List.of(10, 20, 25, 30, 40), persisted);
+        assertTrue(marks.isEmpty());
     }
 
     @Test

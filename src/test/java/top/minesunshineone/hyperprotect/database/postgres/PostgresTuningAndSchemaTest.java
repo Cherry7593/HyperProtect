@@ -433,7 +433,7 @@ class PostgresTuningAndSchemaTest {
             assertTrue(msg.contains("timescaledb.enable_chunk_skipping = off"));
             assertTrue(msg.contains("shared_buffers = 128MB"));
             assertTrue(msg.contains("max_locks_per_transaction = 64"));
-            assertTrue(msg.contains("plan_cache_mode='force_custom_plan'"));
+            assertFalse(msg.contains("plan_cache_mode='force_custom_plan'"), "Do not recommend forcing custom plans cluster-wide");
             assertTrue(msg.contains("timescaledb.enable_chunk_skipping=on"));
 
             // 2. Well-tuned PG17 settings log zero warnings

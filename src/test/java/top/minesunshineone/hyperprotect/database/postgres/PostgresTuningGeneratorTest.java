@@ -76,13 +76,14 @@ class PostgresTuningGeneratorTest {
         String tsConf = ts.toPostgresqlConfSnippet();
         assertTrue(tsConf.contains("shared_buffers ="));
         assertTrue(tsConf.contains("effective_cache_size ="));
-        assertTrue(tsConf.contains("jit = off"));
-        assertTrue(tsConf.contains("plan_cache_mode = 'force_custom_plan'"));
+        assertFalse(tsConf.lines().anyMatch(line -> line.startsWith("jit =")));
+        assertFalse(tsConf.lines().anyMatch(line -> line.startsWith("plan_cache_mode =")));
         assertTrue(tsConf.contains("max_wal_size = 3GB"));
         assertTrue(tsConf.contains("autovacuum_vacuum_insert_scale_factor = 0.02"));
         assertTrue(tsConf.contains("autovacuum_vacuum_insert_threshold = 10000"));
-        assertTrue(tsConf.contains("synchronous_commit = off"));
-        assertTrue(tsConf.contains("WAL flush window"));
+        assertFalse(tsConf.lines().anyMatch(line -> line.startsWith("synchronous_commit")));
+        assertTrue(tsConf.contains("postgres-async-commit: false"));
+        assertTrue(tsConf.contains("wal_compression = on"));
         assertTrue(tsConf.contains("timescaledb.enable_chunk_skipping = on"));
         assertTrue(tsConf.contains("timescaledb.max_cached_chunks_per_hypertable = 96"));
         assertTrue(tsConf.contains("default_toast_compression = 'lz4'"));
@@ -90,12 +91,12 @@ class PostgresTuningGeneratorTest {
         TuningRecommendation pg = PostgresTuningGenerator.compute(12L * PostgresTuningGenerator.GIB, 16, DatabaseType.POSTGRESQL);
         String pgConf = pg.toPostgresqlConfSnippet();
         assertTrue(pgConf.contains("shared_buffers ="));
-        assertTrue(pgConf.contains("jit = off"));
-        assertTrue(pgConf.contains("plan_cache_mode = 'force_custom_plan'"));
+        assertFalse(pgConf.lines().anyMatch(line -> line.startsWith("jit =")));
+        assertFalse(pgConf.lines().anyMatch(line -> line.startsWith("plan_cache_mode =")));
         assertTrue(pgConf.contains("max_wal_size = 3GB"));
         assertTrue(pgConf.contains("autovacuum_vacuum_insert_scale_factor = 0.02"));
         assertTrue(pgConf.contains("autovacuum_vacuum_insert_threshold = 10000"));
-        assertTrue(pgConf.contains("synchronous_commit = off"));
+        assertFalse(pgConf.lines().anyMatch(line -> line.startsWith("synchronous_commit")));
         assertFalse(pgConf.contains("timescaledb.enable_chunk_skipping"));
         assertFalse(pgConf.contains("timescaledb.max_cached_chunks_per_hypertable"));
 

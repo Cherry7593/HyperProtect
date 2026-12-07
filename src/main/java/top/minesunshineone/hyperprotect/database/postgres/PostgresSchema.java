@@ -968,9 +968,9 @@ public final class PostgresSchema {
      * <ul>
      *   <li>{@code block}, {@code container}, {@code item}: {@code bloom("user"), bloom(type), bloom(action), minmax(y)}
      *       (plus {@code bloom("user", type), bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code entity_container}: {@code bloom("user"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)}
+     *   <li>{@code entity_container}: {@code bloom("user"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(y)}
      *       (plus {@code bloom("user", type), bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code entity_interaction}: {@code bloom("user"), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)}
+     *   <li>{@code entity_interaction}: {@code bloom("user"), bloom(action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)}
      *       (plus {@code bloom("user", action)} on &ge; 2.26.0).</li>
      *   <li>{@code sign}, {@code session}: {@code bloom("user"), bloom(action), minmax(x), minmax(z), minmax(y)}
      *       (plus {@code bloom("user", action)} on &ge; 2.26.0).</li>
@@ -1007,11 +1007,11 @@ public final class PostgresSchema {
                     ? "bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)"
                     : "bloom(\"user\"), bloom(type), bloom(action), minmax(y)";
             case "entity_container" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)"
-                    : "bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(y)";
+                    ? "bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(y)"
+                    : "bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(y)";
             case "entity_interaction" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)"
-                    : "bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)";
+                    ? "bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)"
+                    : "bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)";
             case "sign", "session" -> compositeBloom
                     ? "bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)"
                     : "bloom(\"user\"), bloom(action), minmax(x), minmax(z), minmax(y)";

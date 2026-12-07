@@ -214,7 +214,7 @@ public class Config {
         HEADERS.put("table-prefix", new String[] { "# 数据表前缀" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）" });
         HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）" });
-        HEADERS.put("postgres-async-commit", new String[] { "# PostgreSQL 异步提交（synchronous_commit=off）：约 600ms WAL 刷盘窗口，零数据库损坏风险，显著提升写入吞吐" });
+        HEADERS.put("postgres-async-commit", new String[] { "# PostgreSQL 写入连接默认异步提交；数据库或系统崩溃可能丢失最近已确认的记录（最多约 3 × wal_writer_delay）。设为 false 沿用数据库配置。" });
         HEADERS.put("language", new String[] { "# 语言：zh-cn | zh-tw | en" });
         HEADERS.put("auto-purge", new String[] { "# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）" });
         HEADERS.put("check-updates", new String[] { "# 启动检查更新" });

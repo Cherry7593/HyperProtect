@@ -229,11 +229,9 @@ public final class PostgresPurgeExecutor {
                 totalRemoved += deleteBatchedByRowId(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
             }
             else {
-                long tableDeleted = deleteBatched(connection, p + table, condition, filter.startTime(), filter.endTime(), DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
-                totalRemoved += tableDeleted;
-                if (resolvedType.isTimescaleDB() && tableDeleted > 0L) {
-                    recompressCompressedChunksInRangeQuietly(connection, p + table, filter.startTime(), filter.endTime(), cancellationCheck);
-                }
+                // The parent DELETE doesn't identify which chunks changed. Let the compression
+                // policy handle them rather than locking every cold chunk in the time window.
+                totalRemoved += deleteBatched(connection, p + table, condition, filter.startTime(), filter.endTime(), DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
             }
             if (PostgresRollbackState.isRollbackTrackedTable(table)) {
                 checkCancelled(cancellationCheck);
@@ -577,9 +575,8 @@ public final class PostgresPurgeExecutor {
         }
         String qualifiedChunk = chunk.chunkSchema() + "." + chunk.chunkName();
         String[] candidates = {
-                "SELECT recompress_chunk(?::regclass)",
                 "CALL convert_to_columnstore(?::regclass, recompress => true)",
-                "SELECT compress_chunk(?::regclass, if_not_compressed => true)"
+                "CALL recompress_chunk(?::regclass, true)"
         };
         for (String sql : candidates) {
             if (tryExecuteOptionalChunkSql(connection, sql, qualifiedChunk)) {
@@ -635,34 +632,6 @@ public final class PostgresPurgeExecutor {
                 catch (SQLException ignored) {
                 }
             }
-        }
-    }
-
-    private static void recompressCompressedChunksInRangeQuietly(
-            Connection connection,
-            String fullTable,
-            long startInclusive,
-            long endExclusive,
-            CancellationCheck cancellationCheck) throws InterruptedException {
-        if (endExclusive <= 0L) {
-            return;
-        }
-        List<TimescaleChunk> chunks;
-        try {
-            chunks = findTimescaleChunksBefore(connection, fullTable, endExclusive);
-        }
-        catch (SQLException ignored) {
-            return;
-        }
-        for (TimescaleChunk chunk : chunks) {
-            checkCancelled(cancellationCheck);
-            if (!chunk.compressed()) {
-                continue;
-            }
-            if (startInclusive > 0L && chunk.toExclusive() <= startInclusive) {
-                continue;
-            }
-            recompressTimescaleChunkQuietly(connection, chunk);
         }
     }
 

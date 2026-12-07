@@ -213,7 +213,7 @@ public final class PostgresMaintenance {
 
         List<String> hints = new ArrayList<>(4);
         if (jit != null && "on".equalsIgnoreCase(jit.trim())) {
-            hints.add("jit = on (set jit = off to avoid JIT compilation latency on short partitioned/hypertable lookups)");
+            hints.add("jit = on for this session (HyperProtect lookup connections already set jit = off)");
         }
         if (resolvedMode.isTimescaleDB() && chunkSkipping != null && "off".equalsIgnoreCase(chunkSkipping.trim())) {
             hints.add("timescaledb.enable_chunk_skipping = off (set timescaledb.enable_chunk_skipping = on for compressed chunk pruning)");

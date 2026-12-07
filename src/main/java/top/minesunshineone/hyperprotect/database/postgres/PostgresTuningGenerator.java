@@ -61,7 +61,6 @@ public final class PostgresTuningGenerator {
                     .append(backendMode.getDisplayName()).append("): ")
                     .append("shared_buffers=").append(formatPostgresSize(sharedBuffersBytes))
                     .append(", max_locks_per_transaction=").append(recommendedMaxLocksPerTransaction())
-                    .append(", jit=off, plan_cache_mode='force_custom_plan'")
                     .append(", max_wal_size=").append(formatPostgresSize(recommendedMaxWalSizeBytes()))
                     .append(", autovacuum_vacuum_insert_scale_factor=0.02");
             if (backendMode.isTimescaleDB()) {
@@ -83,19 +82,17 @@ public final class PostgresTuningGenerator {
             conf.append("max_connections = ").append(maxConnections).append('\n');
             conf.append("max_locks_per_transaction = ").append(recommendedMaxLocksPerTransaction()).append('\n');
             conf.append("max_parallel_workers_per_gather = ").append(maxParallelWorkersPerGather).append('\n');
-            conf.append("jit = off\n");
-            conf.append("plan_cache_mode = 'force_custom_plan'\n");
+            conf.append("# HyperProtect sets jit = off and plan_cache_mode = 'force_custom_plan' on lookup connections.\n");
             conf.append("max_wal_size = ").append(formatPostgresSize(recommendedMaxWalSizeBytes())).append('\n');
             conf.append("autovacuum_vacuum_insert_scale_factor = 0.02\n");
             conf.append("autovacuum_vacuum_insert_threshold = 10000\n");
-            conf.append("default_toast_compression = 'lz4'\n");
-            conf.append("wal_compression = 'lz4'\n");
+            conf.append("# default_toast_compression = 'lz4'  # only for LZ4-enabled server builds\n");
+            conf.append("wal_compression = on  # portable pglz; lz4 requires an LZ4-enabled server build\n");
             conf.append("random_page_cost = 1.1\n");
             conf.append("effective_io_concurrency = 200\n");
             conf.append("checkpoint_completion_target = 0.9\n");
-            conf.append("# Optional async commit: ~600ms WAL flush window on OS crash, zero DB corruption risk,\n");
-            conf.append("# major write-throughput boost for high-volume append-only audit logs.\n");
-            conf.append("synchronous_commit = off\n");
+            conf.append("# HyperProtect write connections already use asynchronous commit by default.\n");
+            conf.append("# Set postgres-async-commit: false in HyperProtect to inherit the server commit policy.\n");
             if (backendMode.isTimescaleDB()) {
                 conf.append("shared_preload_libraries = 'timescaledb'\n");
                 conf.append("timescaledb.enable_chunk_skipping = on\n");

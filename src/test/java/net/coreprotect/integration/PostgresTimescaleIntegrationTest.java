@@ -322,6 +322,17 @@ class PostgresTimescaleIntegrationTest {
                 conn.commit();
                 conn.setAutoCommit(true);
 
+                var version = PostgresSchema.detectTimescaleVersion(conn);
+                if (version != null && version.isAtLeast(2, 26, 0)) {
+                    try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(
+                            "SELECT count(*) FROM timescaledb_information.hypertable_columnstore_settings "
+                            + "WHERE hypertable IN ('co_entity_container'::regclass, 'co_entity_interaction'::regclass) "
+                            + "AND index::text LIKE '%entity_spawn_rowid%'")) {
+                        assertTrue(rs.next());
+                        assertEquals(2, rs.getInt(1), "Both entity tables must actually have their sparse index after boot");
+                    }
+                }
+
                 long nowSec = System.currentTimeMillis() / 1000L;
                 long cold9dSec = nowSec - (9L * 86_400L);
                 long cold8dSec = nowSec - (8L * 86_400L);

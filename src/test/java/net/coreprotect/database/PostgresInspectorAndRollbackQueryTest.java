@@ -630,13 +630,14 @@ class PostgresInspectorAndRollbackQueryTest {
         timedIds.put(1002L, 1_700_000_500L);
         BlockStatement.loadTypesByRowIds(conn, timedIds);
 
-        assertEquals(1, capturedSql.size());
+        assertEquals(2, capturedSql.size());
+        assertTrue(capturedSql.get(1).contains("WHERE rowid = ANY(?::bigint[])"), capturedSql.get(1));
         String sql = capturedSql.get(0);
         assertTrue(sql.contains("unnest(?::bigint[], ?::bigint[], ?::bigint[]) AS req(target_id, min_time, max_time)"), sql);
         assertTrue(sql.contains("CROSS JOIN LATERAL"), sql);
         assertTrue(sql.contains("WHERE b.time BETWEEN ? AND ? AND b.time BETWEEN req.min_time AND req.max_time AND b.rowid = req.target_id LIMIT 1"), sql);
-        assertEquals(List.of("int8", "int8", "int8"), createdArrayTypes);
-        assertEquals(3, freedArrays.get(), "All 3 JDBC arrays must be freed");
+        assertEquals(List.of("int8", "int8", "int8", "int8"), createdArrayTypes);
+        assertEquals(4, freedArrays.get(), "Both the bounded probe and fallback must free their arrays");
     }
 
     @Test
