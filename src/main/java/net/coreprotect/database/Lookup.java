@@ -226,7 +226,7 @@ public class Lookup extends Queue {
 
         LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
                 ? sharedEntitySpawnCache
-                : new LookupRaw.EntitySpawnCache(startTime, effectiveEndTime);
+                : new LookupRaw.EntitySpawnCache();
         long[] perTable = rowData != null ? new long[rowData.length] : null;
         int effectiveCap = Math.max(1, Math.min(cap, LookupRaw.COUNT_CAP));
 
@@ -663,7 +663,7 @@ public class Lookup extends Queue {
         int[] source = {0};
         LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
                 ? sharedEntitySpawnCache
-                : new LookupRaw.EntitySpawnCache(startTime, endTime);
+                : new LookupRaw.EntitySpawnCache();
         java.util.function.LongFunction<List<Object[]>> fetch = lowerBound -> LookupRaw.performLookupRawInternal(statement,
                 user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actions, entityActionFilter,
                 messageFilters, entityContext, location, radius, rowData, lowerBound, endTime, offset, size + 1, restrictWorld,

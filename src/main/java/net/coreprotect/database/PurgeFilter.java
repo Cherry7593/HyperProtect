@@ -157,15 +157,9 @@ public final class PurgeFilter {
 
     public String unreferencedSpawnNotExists(String prefix, String spawnAlias) {
         String safePrefix = safePrefix(prefix);
-        long minTimeBound = timeStart > 0L ? Math.max(0L, timeStart - 60L) : -1L;
-        String ecMinBound = minTimeBound >= 0L ? " AND ec.time >= " + minTimeBound : "";
-        String eiMinBound = minTimeBound >= 0L ? " AND ei.time >= " + minTimeBound : "";
-        return "NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_container ec WHERE ec.entity_spawn_rowid=" + spawnAlias + ".rowid"
-                + ecMinBound
-                + " AND ec.time >= " + spawnAlias + ".time - 60)"
-                + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_interaction ei WHERE ei.entity_spawn_rowid=" + spawnAlias + ".rowid"
-                + eiMinBound
-                + " AND ei.time >= " + spawnAlias + ".time - 60)";
+        // Older, migrated or delayed events can outlive this purge window.
+        return "NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_container ec WHERE ec.entity_spawn_rowid=" + spawnAlias + ".rowid)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_interaction ei WHERE ei.entity_spawn_rowid=" + spawnAlias + ".rowid)";
     }
 
     /**

@@ -180,6 +180,11 @@ public final class EntitySpawnStatement {
             return EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet());
         }
 
+        // PostgreSQL matches the requested window on the linked event, not on entity_spawn.time.
+        if (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
+            startTime = 0L;
+            endTime = 0L;
+        }
         Map<UUID, EntityLookupContext.Row> rows = new LinkedHashMap<>();
         Set<UUID> databaseCandidates = new HashSet<>();
         boolean[] overflowed = { false };

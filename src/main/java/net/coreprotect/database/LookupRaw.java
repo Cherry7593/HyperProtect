@@ -1777,27 +1777,22 @@ public class LookupRaw extends Queue {
         if (type.isPostgreSQL()
                 && (entitySpawnLocation || entityContainerLocation || entityInteractionLocation)) {
             EntitySpawnCache spawnCache = options.entitySpawnCache;
-            if (spawnCache != null && spawnCache.isPopulated()) {
-                resolvedEntitySpawns = spawnCache.resolveForWindow(startTime, endTime);
+            if (spawnCache != null && spawnCache.result != null) {
+                resolvedEntitySpawns = spawnCache.result;
             }
             else if (entityContext != null && entityContext.isOverflowed() && radius != null) {
-                if (spawnCache != null) {
-                    spawnCache.populateUnresolved();
-                }
                 resolvedEntitySpawns = ResolvedEntitySpawns.UNRESOLVED;
             }
             else if (entityContext != null && entityContext.isReusable() && radius != null) {
                 resolvedEntitySpawns = resolveEntitySpawnsFromContext(entityContext, locationWorldId, radius,
-                        lookup, currentEntityRadius, loadedEntityUuids, loadedEntityCandidates,
-                        startTime, endTime, spawnCache);
+                        currentEntityRadius, loadedEntityUuids, loadedEntityCandidates);
             }
             else if (connection != null) {
-                long queryStart = spawnCache != null ? spawnCache.resolveStartTime : startTime;
-                long queryEnd = spawnCache != null ? spawnCache.resolveEndTime : endTime;
                 resolvedEntitySpawns = resolveEntitySpawns(connection, prefix, type, locationWorldId, radius,
-                        lookup, currentEntityRadius, crossWorldOnly, loadedCandidatesArr, loadedUuidsArr,
-                        entityContainerLocation || entityInteractionLocation, queryStart, queryEnd,
-                        startTime, endTime, spawnCache);
+                        currentEntityRadius, crossWorldOnly, loadedCandidatesArr, loadedUuidsArr);
+            }
+            if (spawnCache != null) {
+                spawnCache.result = resolvedEntitySpawns;
             }
         }
 
@@ -2502,7 +2497,6 @@ public class LookupRaw extends Queue {
                 appendRollbackStateDriverFromWithJoin(target, baseTable,
                         "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
                 appendRollbackStateDriverWhere(target, baseTable, ctx);
-                target.append(" AND e.time >= (SELECT min(nc_time) - 1 FROM hp_near_candidates)");
                 appendExtraTablePredicates(target, baseTable, ctx, true);
                 appendCommonNonLocationPredicates(target, baseTable, ctx, forceBlockPlaceForInventory, applyItemActionExclude);
             }
@@ -2525,7 +2519,7 @@ public class LookupRaw extends Queue {
         SqlBuilder with = new SqlBuilder();
         boolean first = true;
         if (ctx.needsCandidateCte) {
-            with.append("WITH hp_near_candidates AS MATERIALIZED (SELECT rowid AS nc_rowid,block_rowid AS nc_block_rowid,time AS nc_time,wid AS nc_wid,origin_x AS nc_origin_x,origin_y AS nc_origin_y,origin_z AS nc_origin_z FROM ")
+            with.append("WITH hp_near_candidates AS MATERIALIZED (SELECT rowid AS nc_rowid,block_rowid AS nc_block_rowid FROM ")
                     .append(ctx.prefix.table("entity_spawn")).append(" WHERE (");
             appendEntitySpawnDatabaseLocation(with, ctx);
             with.append("))");
@@ -3069,7 +3063,7 @@ public class LookupRaw extends Queue {
             appendRollbackStateDriverFromWithJoin(target, baseTable,
                     "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
             appendRollbackStateDriverWhere(target, baseTable, ctx);
-            target.append(" AND e.time >= (SELECT min(nc_time) - 1 FROM hp_near_candidates) AND NOT (");
+            target.append(" AND NOT (");
             appendOriginalLocation(target, baseTable, ctx);
             target.append(')');
             appendExtraTablePredicates(target, baseTable, ctx, true);
@@ -3112,9 +3106,6 @@ public class LookupRaw extends Queue {
                         "INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id", ctx);
                 target.addIntArray(spawnIds);
                 appendRollbackStateDriverWhere(target, baseTable, ctx);
-                if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
-                    target.append(" AND e.time >= ?").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
-                }
             }
             else {
                 appendRollbackStateDriverFrom(target, baseTable, ctx);
@@ -3153,15 +3144,12 @@ public class LookupRaw extends Queue {
         if (preResolvedSpawnIds != null) {
             cte.append(" e INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id WHERE ")
                     .addIntArray(preResolvedSpawnIds);
-            if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
-                cte.append("e.time >= ? AND ").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
-            }
             cte.append("NOT (");
         }
         else {
             ctx.needsCandidateCte = true;
             cte.append(" e INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid")
-                    .append(" WHERE e.time >= (SELECT min(nc_time) - 1 FROM hp_near_candidates) AND NOT (");
+                    .append(" WHERE NOT (");
         }
         appendOriginalLocation(cte, baseTable, ctx);
         cte.append(')');
@@ -3315,49 +3303,25 @@ public class LookupRaw extends Queue {
         }
 
         target.append(" UNION ALL (SELECT 0 as tbl,").append(cols);
-        if (!ctx.resolvedEntitySpawns.isResolved()) {
-            ctx.needsCandidateCte = true;
-            appendRollbackStateDriverFromWithJoin(target, "block",
-                    "INNER JOIN hp_near_candidates c ON e.wid = c.nc_wid AND e.grid_x = (floor(c.nc_origin_x)::int >> 7) AND e.grid_z = (floor(c.nc_origin_z)::int >> 7) AND e.rowid = c.nc_block_rowid AND e.time >= c.nc_time - 1 AND e.time <= c.nc_time + 1",
-                    ctx);
-            appendRollbackStateDriverWhere(target, "block", ctx);
-            target.append(" AND c.nc_block_rowid IS NOT NULL");
-            if (ctx.lookup) {
-                target.append(" AND NOT (");
-                appendOriginInsideBox(target, "c", ctx);
-                target.append(')');
-            }
-            target.append(" AND e.action = ?").addInt(LookupActions.ENTITY_SPAWN);
-            if (ctx.lookup) {
-                target.append(" AND NOT (");
-                appendOriginalLocation(target, "block", ctx);
-                target.append(')');
-            }
-            appendCommonNonLocationPredicates(target, "block", ctx, forceBlockPlaceForInventory, false);
-        }
-        else if (ctx.resolvedEntitySpawns.hasOnlyTimedGridBlocks()) {
-            appendRollbackStateDriverFromWithJoin(target, "block",
-                    "INNER JOIN unnest(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::int[]) AS p(t, rid, p_wid, gx, gz) ON e.wid = p.p_wid AND e.grid_x = p.gx AND e.grid_z = p.gz AND e.rowid = p.rid AND e.time BETWEEN p.t - 1 AND p.t + 1",
-                    ctx);
-            target.addLongArray(ctx.resolvedEntitySpawns.timedGridTimes)
-                    .addLongArray(ctx.resolvedEntitySpawns.timedGridRowIds)
-                    .addIntArray(ctx.resolvedEntitySpawns.timedGridWids)
-                    .addIntArray(ctx.resolvedEntitySpawns.timedGridGxs)
-                    .addIntArray(ctx.resolvedEntitySpawns.timedGridGzs);
-            appendRollbackStateDriverWhere(target, "block", ctx);
-            target.append(" AND e.action = ?").addInt(LookupActions.ENTITY_SPAWN);
-            if (ctx.lookup) {
-                target.append(" AND NOT (");
-                appendOriginalLocation(target, "block", ctx);
-                target.append(')');
-            }
-            appendCommonNonLocationPredicates(target, "block", ctx, forceBlockPlaceForInventory, false);
-        }
-        else {
+        // The rollback-state driver already has the authoritative (event_time, event_rowid).
+        if (ctx.resolvedEntitySpawns.isResolved()) {
             appendRollbackStateDriverFrom(target, "block", ctx);
             appendRollbackStateDriverWhere(target, "block", ctx);
             target.append(" AND ");
             appendBlockSplitArmWhere(target, ctx, false, forceBlockPlaceForInventory);
+        }
+        else {
+            ctx.needsCandidateCte = true;
+            appendRollbackStateDriverFromWithJoin(target, "block",
+                    "INNER JOIN (SELECT DISTINCT nc_block_rowid FROM hp_near_candidates WHERE nc_block_rowid IS NOT NULL) c ON e.rowid=c.nc_block_rowid", ctx);
+            appendRollbackStateDriverWhere(target, "block", ctx);
+            target.append(" AND e.action = ?").addInt(LookupActions.ENTITY_SPAWN);
+            if (ctx.lookup) {
+                target.append(" AND NOT (");
+                appendOriginalLocation(target, "block", ctx);
+                target.append(')');
+            }
+            appendCommonNonLocationPredicates(target, "block", ctx, forceBlockPlaceForInventory, false);
         }
         if (ctx.cursor != null && !ctx.summary) {
             target.append(" AND ");
@@ -3379,131 +3343,34 @@ public class LookupRaw extends Queue {
 
     private static void appendBlockArm2MaterializedCte(FilterContext ctx, String cols,
             boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
-        SqlBuilder cte = new SqlBuilder();
-        if (!ctx.resolvedEntitySpawns.isResolved()) {
+        String table = sourceTable("block", ctx);
+        SqlBuilder cte = new SqlBuilder().append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(" b ");
+        if (ctx.resolvedEntitySpawns.isResolved()) {
+            // A tracking identity can be created before its block log, or imported afterwards.
+            // COALESCE runs the rowid-index probe only if the cheap (time,rowid) probe missed.
+            SqlBuilder keys = new SqlBuilder().append("SELECT h.link_id, COALESCE("
+                    + "(SELECT f.time FROM ").append(table).append(" f WHERE f.rowid=h.link_id "
+                    + "AND f.time BETWEEN NULLIF(h.hint_time,0)-1 AND h.hint_time+1 LIMIT 1), "
+                    + "(SELECT f.time FROM ").append(table).append(" f WHERE f.rowid=h.link_id LIMIT 1)) AS link_time "
+                    + "FROM unnest(?::bigint[], ?::bigint[]) AS h(link_id,hint_time)")
+                    .addLongArray(ctx.resolvedEntitySpawns.spawnBlockRowIds).addLongArray(ctx.resolvedEntitySpawns.blockTimeHints);
+            ctx.addMaterializedCte("hp_linked_block_keys", keys.build());
+            cte.append("INNER JOIN hp_linked_block_keys k ON b.rowid=k.link_id AND b.time=k.link_time");
+        }
+        else {
+            // Large or overflowed candidate sets use a set join, not one probe per identity.
             ctx.needsCandidateCte = true;
-            cte.append("SELECT 0 as tbl,").append(cols)
-                    .append(" FROM hp_near_candidates c INNER JOIN ").append(sourceTable("block", ctx))
-                    .append(" b ON b.wid = c.nc_wid AND b.grid_x = (floor(c.nc_origin_x)::int >> 7) AND b.grid_z = (floor(c.nc_origin_z)::int >> 7) AND b.rowid = c.nc_block_rowid AND b.time >= c.nc_time - 1 AND b.time <= c.nc_time + 1")
-                    .append(" WHERE c.nc_block_rowid IS NOT NULL");
-            if (ctx.lookup) {
-                cte.append(" AND NOT (");
-                appendOriginInsideBox(cte, "c", ctx);
-                cte.append(')');
-            }
-            if (ctx.startTime > 0L) {
-                cte.append(" AND c.nc_time >= ?").addLong(ctx.startTime);
-            }
-            if (ctx.endTime > 0L) {
-                cte.append(" AND c.nc_time <= ?").addLong(ctx.endTime + 1L);
-            }
-            cte.append(" AND b.action = ?").addInt(LookupActions.ENTITY_SPAWN);
-            if (ctx.lookup) {
-                cte.append(" AND NOT (");
-                appendOriginalLocation(cte, "block", ctx);
-                cte.append(')');
-            }
-            appendCommonNonLocationPredicates(cte, "block", ctx, forceBlockPlaceForInventory, false);
-            appendBlockArm2CursorIfNeeded(cte, ctx, unionCursorMode);
-            ctx.addMaterializedCte("hp_block_arm2_hits", cte.build());
-            return;
+            cte.append("INNER JOIN (SELECT DISTINCT nc_block_rowid FROM hp_near_candidates WHERE nc_block_rowid IS NOT NULL) c "
+                    + "ON b.rowid=c.nc_block_rowid");
         }
-
-        ResolvedEntitySpawns spawns = ctx.resolvedEntitySpawns;
-        boolean hasTimedGrid = spawns.timedGridRowIds.length > 0;
-        boolean hasTimedNoGrid = spawns.timedNoGridRowIds.length > 0;
-        boolean hasUntimed = spawns.untimedRowIds.length > 0;
-        int bucketCount = (hasTimedGrid ? 1 : 0) + (hasTimedNoGrid ? 1 : 0) + (hasUntimed ? 1 : 0);
-        if (bucketCount == 0) {
-            cte.append("SELECT 0 as tbl,").append(cols)
-                    .append(" FROM ").append(sourceTable("block", ctx))
-                    .append(" WHERE 1=0");
-            ctx.addMaterializedCte("hp_block_arm2_hits", cte.build());
-            return;
+        cte.append(" WHERE b.action = ?").addInt(LookupActions.ENTITY_SPAWN);
+        if (ctx.lookup) {
+            cte.append(" AND NOT (");
+            appendOriginalLocation(cte, "block", ctx);
+            cte.append(')');
         }
-
-        boolean multiBucket = bucketCount > 1;
-        boolean firstBucket = true;
-        if (hasTimedGrid) {
-            if (multiBucket) {
-                cte.append('(');
-            }
-            cte.append("SELECT 0 as tbl,").append(cols)
-                    .append(" FROM unnest(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::int[]) AS p(t, rid, p_wid, gx, gz) INNER JOIN ")
-                    .append(sourceTable("block", ctx))
-                    .append(" b ON b.wid = p.p_wid AND b.grid_x = p.gx AND b.grid_z = p.gz AND b.rowid = p.rid AND b.time BETWEEN p.t - 1 AND p.t + 1")
-                    .addLongArray(spawns.timedGridTimes)
-                    .addLongArray(spawns.timedGridRowIds)
-                    .addIntArray(spawns.timedGridWids)
-                    .addIntArray(spawns.timedGridGxs)
-                    .addIntArray(spawns.timedGridGzs)
-                    .append(" WHERE b.action = ? AND b.time BETWEEN ? AND ?")
-                    .addInt(LookupActions.ENTITY_SPAWN)
-                    .addLong(Math.max(0L, spawns.timedGridMinTime - 1L))
-                    .addLong(spawns.timedGridMaxTime + 1L);
-            if (ctx.lookup) {
-                cte.append(" AND NOT (");
-                appendOriginalLocation(cte, "block", ctx);
-                cte.append(')');
-            }
-            appendCommonNonLocationPredicates(cte, "block", ctx, forceBlockPlaceForInventory, false);
-            appendBlockArm2CursorIfNeeded(cte, ctx, unionCursorMode);
-            if (multiBucket) {
-                cte.append(')');
-            }
-            firstBucket = false;
-        }
-        if (hasTimedNoGrid) {
-            if (!firstBucket) {
-                cte.append(" UNION ALL ");
-            }
-            if (multiBucket) {
-                cte.append('(');
-            }
-            cte.append("SELECT 0 as tbl,").append(cols)
-                    .append(" FROM unnest(?::bigint[], ?::bigint[]) AS p(t, rid) INNER JOIN ")
-                    .append(sourceTable("block", ctx))
-                    .append(" b ON b.rowid = p.rid AND b.time BETWEEN p.t - 1 AND p.t + 1")
-                    .addLongArray(spawns.timedNoGridTimes)
-                    .addLongArray(spawns.timedNoGridRowIds)
-                    .append(" WHERE b.action = ? AND b.time BETWEEN ? AND ?")
-                    .addInt(LookupActions.ENTITY_SPAWN)
-                    .addLong(Math.max(0L, spawns.timedNoGridMinTime - 1L))
-                    .addLong(spawns.timedNoGridMaxTime + 1L);
-            if (ctx.lookup) {
-                cte.append(" AND NOT (");
-                appendOriginalLocation(cte, "block", ctx);
-                cte.append(')');
-            }
-            appendCommonNonLocationPredicates(cte, "block", ctx, forceBlockPlaceForInventory, false);
-            appendBlockArm2CursorIfNeeded(cte, ctx, unionCursorMode);
-            if (multiBucket) {
-                cte.append(')');
-            }
-            firstBucket = false;
-        }
-        if (hasUntimed) {
-            if (!firstBucket) {
-                cte.append(" UNION ALL ");
-            }
-            if (multiBucket) {
-                cte.append('(');
-            }
-            cte.append("SELECT 0 as tbl,").append(cols)
-                    .append(" FROM ").append(sourceTable("block", ctx))
-                    .append(" b WHERE b.action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-            cte.appendLongList("b.rowid", spawns.untimedRowIds, false, ctx.type);
-            if (ctx.lookup) {
-                cte.append(" AND NOT (");
-                appendOriginalLocation(cte, "block", ctx);
-                cte.append(')');
-            }
-            appendCommonNonLocationPredicates(cte, "block", ctx, forceBlockPlaceForInventory, false);
-            appendBlockArm2CursorIfNeeded(cte, ctx, unionCursorMode);
-            if (multiBucket) {
-                cte.append(')');
-            }
-        }
+        appendCommonNonLocationPredicates(cte, "block", ctx, forceBlockPlaceForInventory, false);
+        appendBlockArm2CursorIfNeeded(cte, ctx, unionCursorMode);
         ctx.addMaterializedCte("hp_block_arm2_hits", cte.build());
     }
 
@@ -3517,28 +3384,6 @@ public class LookupRaw extends Queue {
                 appendKeysetPredicate(cte, "time", "rowid", null, ctx.cursor, ctx.type);
             }
         }
-    }
-
-    private static void appendOriginInsideBox(SqlBuilder sb, String alias, FilterContext ctx) {
-        String p = (alias == null || alias.isEmpty()) ? "" : alias + ".";
-        sb.append('(');
-        if (ctx.restrictWorld) {
-            sb.append(p).append("nc_wid = ?").addInt(ctx.locationWorldId);
-        }
-        else {
-            sb.append("1=1");
-        }
-        if (ctx.radius != null) {
-            sb.append(" AND ").append(p).append("nc_origin_x >= ? AND ").append(p).append("nc_origin_x < ?")
-                    .append(" AND ").append(p).append("nc_origin_z >= ? AND ").append(p).append("nc_origin_z < ?")
-                    .addLong(ctx.radius[1]).addLong((long) ctx.radius[2] + 1L)
-                    .addLong(ctx.radius[5]).addLong((long) ctx.radius[6] + 1L);
-            if (ctx.radius[3] != null && ctx.radius[4] != null) {
-                sb.append(" AND ").append(p).append("nc_origin_y >= ? AND ").append(p).append("nc_origin_y < ?")
-                        .addInt(ctx.radius[3]).addLong((long) ctx.radius[4] + 1L);
-            }
-        }
-        sb.append(')');
     }
 
     private static void appendBlockSelect(SqlBuilder target, String cols, FilterContext ctx,
@@ -3900,11 +3745,6 @@ public class LookupRaw extends Queue {
                     return;
                 }
                 sb.appendLongList("rowid", ctx.resolvedEntitySpawns.spawnBlockRowIds, false, ctx.type);
-                if (ctx.resolvedEntitySpawns.hasBlockTimeBounds) {
-                    sb.append(" AND time BETWEEN ? AND ?")
-                            .addLong(Math.max(0L, ctx.resolvedEntitySpawns.minBlockTime - 1L))
-                            .addLong(ctx.resolvedEntitySpawns.maxBlockTime + 1L);
-                }
                 return;
             }
             appendNearCandidatePredicate(sb, ctx, true);
@@ -3917,9 +3757,6 @@ public class LookupRaw extends Queue {
         if (ctx.type.isPostgreSQL()) {
             if (ctx.resolvedEntitySpawns.isResolved()) {
                 sb.appendIntList("entity_spawn_rowid", ctx.resolvedEntitySpawns.entitySpawnRowIds, false, ctx.type);
-                if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
-                    sb.append(" AND time >= ?").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
-                }
                 return;
             }
             appendNearCandidatePredicate(sb, ctx, false);
@@ -3933,33 +3770,15 @@ public class LookupRaw extends Queue {
      * {@link #ENTITY_SPAWN_PRERESOLVE_LIMIT} entities match): materializes {@code hp_entity_spawn}
      * once in {@code hp_near_candidates}, adds an {@code EXISTS} executor gate, uses
      * {@code = ANY(ARRAY(...))} to prevent PostgreSQL O(N*M) Nested Loop Semi Joins over
-     * {@code ORDER BY time DESC LIMIT k}, and binds runtime chunk-exclusion {@code time} bounds.
+     * {@code ORDER BY time DESC LIMIT k}. Time bounds apply to the actual event, not the identity.
      */
     private static void appendNearCandidatePredicate(SqlBuilder sb, FilterContext ctx, boolean block) {
         ctx.needsCandidateCte = true;
         String key = block ? "rowid" : "entity_spawn_rowid";
         String column = block ? "nc_block_rowid" : "nc_rowid";
         SqlBuilder eligible = new SqlBuilder().append(" FROM hp_near_candidates WHERE ").append(column).append(" IS NOT NULL");
-        if (block && ctx.lookup) {
-            eligible.append(" AND NOT (");
-            appendOriginInsideBox(eligible, "", ctx);
-            eligible.append(')');
-        }
-        if (block && ctx.startTime > 0L) {
-            eligible.append(" AND nc_time > ?").addLong(ctx.startTime);
-        }
-        if (block && ctx.endTime > 0L) {
-            eligible.append(" AND nc_time <= ?").addLong(ctx.endTime);
-        }
         sb.append("(EXISTS (SELECT 1").append(eligible).append(") AND ")
                 .append(key).append(" = ANY(ARRAY(SELECT ").append(column).append(eligible).append("))");
-        if (block) {
-            sb.append(" AND time >= (SELECT min(nc_time) - 1").append(eligible).append(")")
-                    .append(" AND time <= (SELECT max(nc_time) + 1").append(eligible).append(")");
-        }
-        else {
-            sb.append(" AND time >= (SELECT min(nc_time) - 1").append(eligible).append(")");
-        }
         sb.append(')');
     }
 
@@ -4027,29 +3846,10 @@ public class LookupRaw extends Queue {
     }
 
     private static ResolvedEntitySpawns resolveEntitySpawnsFromContext(EntityLookupContext entityContext,
-            int locationWorldId, Integer[] radius, boolean lookup, boolean currentEntityRadius,
-            Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates,
-            long filterStartTime, long filterEndTime, EntitySpawnCache cache) {
-        List<EntityLookupContext.Row> contextRows = entityContext.getRows();
-        if (contextRows.isEmpty()) {
-            if (cache != null) {
-                cache.populateEmpty();
-            }
-            return ResolvedEntitySpawns.EMPTY;
-        }
-
-        List<Integer> entityIds = new ArrayList<>();
-        List<Long> rawBlockIds = new ArrayList<>();
-        List<Long> rawBlockTimes = new ArrayList<>();
-        List<Boolean> rawBlockTimeNulls = new ArrayList<>();
-        List<Integer> rawBlockWids = new ArrayList<>();
-        List<Integer> rawBlockGxs = new ArrayList<>();
-        List<Integer> rawBlockGzs = new ArrayList<>();
-        List<Boolean> rawBlockHasGrid = new ArrayList<>();
-        long minEntityTime = Long.MAX_VALUE;
-        boolean allEntityTimesValid = true;
-
-        for (EntityLookupContext.Row row : contextRows) {
+            int locationWorldId, Integer[] radius, boolean currentEntityRadius,
+            Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates) {
+        SpawnCandidates candidates = new SpawnCandidates();
+        for (EntityLookupContext.Row row : entityContext.getRows()) {
             boolean match;
             if (loadedEntityUuids.contains(row.getUuid())) {
                 match = true;
@@ -4063,67 +3863,9 @@ public class LookupRaw extends Queue {
             if (!match) {
                 continue;
             }
-            if (entityIds.size() >= ENTITY_SPAWN_PRERESOLVE_LIMIT) {
-                if (cache != null) {
-                    cache.populateUnresolved();
-                }
-                return ResolvedEntitySpawns.UNRESOLVED;
-            }
-            entityIds.add(row.getRowId());
-            Long blockRowId = row.getBlockRowId();
-            Long spawnTime = row.getTime();
-            boolean timeNull = (spawnTime == null);
-            if (timeNull) {
-                allEntityTimesValid = false;
-            }
-            else if (spawnTime.longValue() < minEntityTime) {
-                minEntityTime = spawnTime.longValue();
-            }
-            if (blockRowId != null && blockRowId.longValue() > 0L) {
-                Integer originWid = row.getOriginWorldId();
-                Double originX = row.getOriginX();
-                Double originY = row.getOriginY();
-                Double originZ = row.getOriginZ();
-                if (lookup && isOriginInsideBox(originWid, originX, originY, originZ, locationWorldId, radius)) {
-                    continue;
-                }
-                boolean hasGrid = originWid != null && originX != null && originZ != null;
-                rawBlockIds.add(blockRowId);
-                rawBlockTimes.add(timeNull ? 0L : spawnTime.longValue());
-                rawBlockTimeNulls.add(timeNull);
-                rawBlockWids.add(hasGrid ? originWid.intValue() : 0);
-                rawBlockGxs.add(hasGrid ? (((int) Math.floor(originX.doubleValue())) >> 7) : 0);
-                rawBlockGzs.add(hasGrid ? (((int) Math.floor(originZ.doubleValue())) >> 7) : 0);
-                rawBlockHasGrid.add(hasGrid);
-            }
+            if (!candidates.add(row.getRowId(), row.getBlockRowId(), row.getTime())) return ResolvedEntitySpawns.UNRESOLVED;
         }
-
-        if (entityIds.isEmpty()) {
-            if (cache != null) {
-                cache.populateEmpty();
-            }
-            return ResolvedEntitySpawns.EMPTY;
-        }
-        int[] entityIdArr = toIntArray(entityIds);
-        long[] rawBlockIdArr = toLongArray(rawBlockIds);
-        long[] rawBlockTimeArr = toLongArray(rawBlockTimes);
-        boolean[] rawBlockTimeNullArr = toBooleanArray(rawBlockTimeNulls);
-        int[] rawBlockWidArr = toIntArray(rawBlockWids);
-        int[] rawBlockGxArr = toIntArray(rawBlockGxs);
-        int[] rawBlockGzArr = toIntArray(rawBlockGzs);
-        boolean[] rawBlockHasGridArr = toBooleanArray(rawBlockHasGrid);
-        boolean hasEntityTimeBound = allEntityTimesValid && minEntityTime < Long.MAX_VALUE;
-        long safeMinEntityTime = hasEntityTimeBound ? minEntityTime : 0L;
-        if (cache != null) {
-            cache.populate(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
-                    rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr,
-                    rawBlockWidArr, rawBlockGxArr, rawBlockGzArr, rawBlockHasGridArr);
-            return cache.resolveForWindow(filterStartTime, filterEndTime);
-        }
-        return buildResolvedEntitySpawns(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
-                rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr,
-                rawBlockWidArr, rawBlockGxArr, rawBlockGzArr, rawBlockHasGridArr,
-                filterStartTime, filterEndTime);
+        return candidates.build();
     }
 
     private static boolean matchesEntitySpawnSpatial(EntityLookupContext.Row row, int locationWorldId,
@@ -4168,52 +3910,13 @@ public class LookupRaw extends Queue {
         return true;
     }
 
-    private static boolean isOriginInsideBox(Integer originWorldId, Double originX, Double originY, Double originZ,
-            int locationWorldId, Integer[] radius) {
-        if (originWorldId == null || originWorldId.intValue() != locationWorldId) {
-            return false;
-        }
-        if (radius == null) {
-            return true;
-        }
-        if (originX == null || originZ == null) {
-            return false;
-        }
-        double ox = originX.doubleValue();
-        double oz = originZ.doubleValue();
-        if (ox < radius[1].intValue() || ox >= (long) radius[2].intValue() + 1L
-                || oz < radius[5].intValue() || oz >= (long) radius[6].intValue() + 1L) {
-            return false;
-        }
-        if (radius[3] != null && radius[4] != null) {
-            if (originY == null) {
-                return false;
-            }
-            double oy = originY.doubleValue();
-            if (oy < radius[3].intValue() || oy >= (long) radius[4].intValue() + 1L) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static ResolvedEntitySpawns resolveEntitySpawns(Connection connection, TablePrefix prefix, DatabaseType type,
-            int locationWorldId, Integer[] radius, boolean lookup, boolean currentEntityRadius, boolean crossWorldOnly,
-            UUID[] loadedCandidates, UUID[] loadedUuids,
-            boolean needsContainerOrInteractionSpawns, long queryStartTime, long queryEndTime,
-            long filterStartTime, long filterEndTime, EntitySpawnCache cache) throws SQLException {
+            int locationWorldId, Integer[] radius, boolean currentEntityRadius, boolean crossWorldOnly,
+            UUID[] loadedCandidates, UUID[] loadedUuids) throws SQLException {
         SqlBuilder sb = new SqlBuilder();
-        sb.append("SELECT rowid, block_rowid, time, wid, origin_x, origin_y, origin_z FROM ").append(prefix.table("entity_spawn")).append(" WHERE (");
+        sb.append("SELECT rowid, block_rowid, time FROM ").append(prefix.table("entity_spawn")).append(" WHERE (");
         appendEntitySpawnDatabaseLocation(sb, locationWorldId, radius, currentEntityRadius, crossWorldOnly, loadedCandidates, loadedUuids, type);
         sb.append(')');
-        if (!needsContainerOrInteractionSpawns) {
-            if (queryStartTime > 0L) {
-                sb.append(" AND time > ?").addLong(queryStartTime);
-            }
-            if (queryEndTime > 0L) {
-                sb.append(" AND time <= ?").addLong(queryEndTime);
-            }
-        }
         sb.append(" LIMIT ?").addInt(ENTITY_SPAWN_PRERESOLVE_LIMIT + 1);
         BoundSql query = sb.build();
         PreparedStatement ps = connection.prepareStatement(query.sql());
@@ -4227,182 +3930,38 @@ public class LookupRaw extends Queue {
                 if (rs == null) {
                     return ResolvedEntitySpawns.UNRESOLVED;
                 }
-                List<Integer> entityIds = new ArrayList<>();
-                List<Long> rawBlockIds = new ArrayList<>();
-                List<Long> rawBlockTimes = new ArrayList<>();
-                List<Boolean> rawBlockTimeNulls = new ArrayList<>();
-                List<Integer> rawBlockWids = new ArrayList<>();
-                List<Integer> rawBlockGxs = new ArrayList<>();
-                List<Integer> rawBlockGzs = new ArrayList<>();
-                List<Boolean> rawBlockHasGrid = new ArrayList<>();
-                long minEntityTime = Long.MAX_VALUE;
-                boolean allEntityTimesValid = true;
+                SpawnCandidates candidates = new SpawnCandidates();
                 while (rs.next()) {
-                    if (entityIds.size() >= ENTITY_SPAWN_PRERESOLVE_LIMIT) {
-                        if (cache != null) {
-                            cache.populateUnresolved();
-                        }
-                        return ResolvedEntitySpawns.UNRESOLVED;
-                    }
-                    entityIds.add(rs.getInt("rowid"));
-
-                    long blockRowId = rs.getLong("block_rowid");
-                    boolean blockRowNull = rs.wasNull();
-                    long spawnTime = rs.getLong("time");
-                    boolean timeNull = rs.wasNull();
-                    if (timeNull) {
-                        allEntityTimesValid = false;
-                    }
-                    else if (spawnTime < minEntityTime) {
-                        minEntityTime = spawnTime;
-                    }
-
-                    if (!blockRowNull && blockRowId > 0L) {
-                        int ow = rs.getInt("wid");
-                        Integer originWid = rs.wasNull() ? null : Integer.valueOf(ow);
-                        double ox = rs.getDouble("origin_x");
-                        Double originX = rs.wasNull() ? null : Double.valueOf(ox);
-                        double oy = rs.getDouble("origin_y");
-                        Double originY = rs.wasNull() ? null : Double.valueOf(oy);
-                        double oz = rs.getDouble("origin_z");
-                        Double originZ = rs.wasNull() ? null : Double.valueOf(oz);
-                        if (lookup && isOriginInsideBox(originWid, originX, originY, originZ, locationWorldId, radius)) {
-                            continue;
-                        }
-                        boolean hasGrid = originWid != null && originX != null && originZ != null;
-                        rawBlockIds.add(blockRowId);
-                        rawBlockTimes.add(timeNull ? 0L : spawnTime);
-                        rawBlockTimeNulls.add(timeNull);
-                        rawBlockWids.add(hasGrid ? originWid.intValue() : 0);
-                        rawBlockGxs.add(hasGrid ? (((int) Math.floor(originX.doubleValue())) >> 7) : 0);
-                        rawBlockGzs.add(hasGrid ? (((int) Math.floor(originZ.doubleValue())) >> 7) : 0);
-                        rawBlockHasGrid.add(hasGrid);
-                    }
+                    long id = rs.getLong("block_rowid");
+                    Long blockId = rs.wasNull() ? null : id;
+                    long time = rs.getLong("time");
+                    Long hint = rs.wasNull() ? null : time;
+                    if (!candidates.add(rs.getInt("rowid"), blockId, hint)) return ResolvedEntitySpawns.UNRESOLVED;
                 }
-                if (entityIds.isEmpty()) {
-                    if (cache != null) {
-                        cache.populateEmpty();
-                    }
-                    return ResolvedEntitySpawns.EMPTY;
-                }
-                int[] entityIdArr = toIntArray(entityIds);
-                long[] rawBlockIdArr = toLongArray(rawBlockIds);
-                long[] rawBlockTimeArr = toLongArray(rawBlockTimes);
-                boolean[] rawBlockTimeNullArr = toBooleanArray(rawBlockTimeNulls);
-                int[] rawBlockWidArr = toIntArray(rawBlockWids);
-                int[] rawBlockGxArr = toIntArray(rawBlockGxs);
-                int[] rawBlockGzArr = toIntArray(rawBlockGzs);
-                boolean[] rawBlockHasGridArr = toBooleanArray(rawBlockHasGrid);
-                boolean hasEntityTimeBound = allEntityTimesValid && minEntityTime < Long.MAX_VALUE;
-                long safeMinEntityTime = hasEntityTimeBound ? minEntityTime : 0L;
-                if (cache != null) {
-                    cache.populate(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
-                            rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr,
-                            rawBlockWidArr, rawBlockGxArr, rawBlockGzArr, rawBlockHasGridArr);
-                    return cache.resolveForWindow(filterStartTime, filterEndTime);
-                }
-                return buildResolvedEntitySpawns(entityIdArr, hasEntityTimeBound, safeMinEntityTime,
-                        rawBlockIdArr, rawBlockTimeArr, rawBlockTimeNullArr,
-                        rawBlockWidArr, rawBlockGxArr, rawBlockGzArr, rawBlockHasGridArr,
-                        filterStartTime, filterEndTime);
+                return candidates.build();
             }
         }
     }
 
-    private static ResolvedEntitySpawns buildResolvedEntitySpawns(int[] entityIdArr, boolean hasEntityTimeBound,
-            long minEntityTime, long[] rawBlockIds, long[] rawBlockTimes, boolean[] rawBlockTimeNulls,
-            int[] rawBlockWids, int[] rawBlockGxs, int[] rawBlockGzs, boolean[] rawBlockHasGrid,
-            long startTime, long endTime) {
-        if (entityIdArr.length == 0) {
-            return ResolvedEntitySpawns.EMPTY;
+    private static final class SpawnCandidates {
+        final List<Integer> identities = new ArrayList<>();
+        final Map<Long, Long> links = new LinkedHashMap<>();
+
+        boolean add(int identity, Long blockId, Long time) {
+            if (identities.size() >= ENTITY_SPAWN_PRERESOLVE_LIMIT) {
+                return false;
+            }
+            identities.add(identity);
+            if (blockId != null && blockId > 0) {
+                links.putIfAbsent(blockId, time == null ? 0L : time);
+            }
+            return true;
         }
-        Set<Long> seenBlockIds = new LinkedHashSet<>();
-        List<Long> timedGridTimes = new ArrayList<>();
-        List<Long> timedGridIds = new ArrayList<>();
-        List<Integer> timedGridWids = new ArrayList<>();
-        List<Integer> timedGridGxs = new ArrayList<>();
-        List<Integer> timedGridGzs = new ArrayList<>();
-        long timedGridMinTime = Long.MAX_VALUE;
-        long timedGridMaxTime = Long.MIN_VALUE;
 
-        List<Long> timedNoGridTimes = new ArrayList<>();
-        List<Long> timedNoGridIds = new ArrayList<>();
-        long timedNoGridMinTime = Long.MAX_VALUE;
-        long timedNoGridMaxTime = Long.MIN_VALUE;
-
-        List<Long> untimedIds = new ArrayList<>();
-
-        long minBlockTime = Long.MAX_VALUE;
-        long maxBlockTime = Long.MIN_VALUE;
-        boolean allBlockTimesValid = true;
-        for (int i = 0; i < rawBlockIds.length; i++) {
-            boolean timeNull = rawBlockTimeNulls[i];
-            long spawnTime = rawBlockTimes[i];
-            boolean withinTime = timeNull
-                    ? (startTime <= 0L && endTime <= 0L)
-                    : ((startTime <= 0L || spawnTime > startTime) && (endTime <= 0L || spawnTime <= endTime));
-            if (!withinTime) {
-                continue;
-            }
-            if (!seenBlockIds.add(rawBlockIds[i])) {
-                continue;
-            }
-            boolean hasGrid = rawBlockHasGrid != null && i < rawBlockHasGrid.length && rawBlockHasGrid[i];
-            if (timeNull || spawnTime <= 0L) {
-                allBlockTimesValid = false;
-                untimedIds.add(rawBlockIds[i]);
-            }
-            else {
-                if (spawnTime < minBlockTime) {
-                    minBlockTime = spawnTime;
-                }
-                if (spawnTime > maxBlockTime) {
-                    maxBlockTime = spawnTime;
-                }
-                if (hasGrid) {
-                    timedGridTimes.add(spawnTime);
-                    timedGridIds.add(rawBlockIds[i]);
-                    timedGridWids.add(rawBlockWids[i]);
-                    timedGridGxs.add(rawBlockGxs[i]);
-                    timedGridGzs.add(rawBlockGzs[i]);
-                    if (spawnTime < timedGridMinTime) {
-                        timedGridMinTime = spawnTime;
-                    }
-                    if (spawnTime > timedGridMaxTime) {
-                        timedGridMaxTime = spawnTime;
-                    }
-                }
-                else {
-                    timedNoGridTimes.add(spawnTime);
-                    timedNoGridIds.add(rawBlockIds[i]);
-                    if (spawnTime < timedNoGridMinTime) {
-                        timedNoGridMinTime = spawnTime;
-                    }
-                    if (spawnTime > timedNoGridMaxTime) {
-                        timedNoGridMaxTime = spawnTime;
-                    }
-                }
-            }
+        ResolvedEntitySpawns build() {
+            return new ResolvedEntitySpawns(true, toIntArray(identities), toLongArray(links.keySet()),
+                    toLongArray(links.values()));
         }
-        long[] blockIdArr = toLongArray(seenBlockIds);
-        boolean hasTimeBounds = blockIdArr.length > 0 && allBlockTimesValid && minBlockTime <= maxBlockTime;
-        return new ResolvedEntitySpawns(true, entityIdArr, blockIdArr,
-                hasEntityTimeBound, minEntityTime,
-                hasTimeBounds, hasTimeBounds ? minBlockTime : 0L, hasTimeBounds ? maxBlockTime : 0L,
-                toLongArray(timedGridTimes), toLongArray(timedGridIds),
-                toIntArray(timedGridWids), toIntArray(timedGridGxs), toIntArray(timedGridGzs),
-                timedGridIds.isEmpty() ? 0L : timedGridMinTime, timedGridIds.isEmpty() ? 0L : timedGridMaxTime,
-                toLongArray(timedNoGridTimes), toLongArray(timedNoGridIds),
-                timedNoGridIds.isEmpty() ? 0L : timedNoGridMinTime, timedNoGridIds.isEmpty() ? 0L : timedNoGridMaxTime,
-                toLongArray(untimedIds));
-    }
-
-    private static boolean[] toBooleanArray(List<Boolean> list) {
-        boolean[] arr = new boolean[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            arr[i] = list.get(i).booleanValue();
-        }
-        return arr;
     }
 
     private static int[] resolveSummaryBlockActions(FilterContext ctx) {
@@ -4696,14 +4255,11 @@ public class LookupRaw extends Queue {
             if (ctx.resolvedEntitySpawns.isResolved()) {
                 cte.append(" e INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id WHERE ")
                         .addIntArray(distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds));
-                if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
-                    cte.append("e.time >= ? AND ").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
-                }
             }
             else {
                 ctx.needsCandidateCte = true;
                 cte.append(" e INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid")
-                        .append(" WHERE e.time >= (SELECT min(nc_time) - 1 FROM hp_near_candidates) AND ");
+                        .append(" WHERE ");
             }
             cte.append("NOT (");
             appendOriginalLocation(cte, "entity_container", ctx);
@@ -4724,7 +4280,6 @@ public class LookupRaw extends Queue {
                 appendRollbackStateDriverFromWithJoin(target, "entity_container",
                         "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
                 appendRollbackStateDriverWhere(target, "entity_container", ctx);
-                target.append(" AND e.time >= (SELECT min(nc_time) - 1 FROM hp_near_candidates)");
             }
             else {
                 int[] spawnIds = distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds);
@@ -4733,9 +4288,6 @@ public class LookupRaw extends Queue {
                             "INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id", ctx);
                     target.addIntArray(spawnIds);
                     appendRollbackStateDriverWhere(target, "entity_container", ctx);
-                    if (ctx.resolvedEntitySpawns.hasEntityTimeBound) {
-                        target.append(" AND e.time >= ?").addLong(Math.max(0L, ctx.resolvedEntitySpawns.minEntityTime - 1L));
-                    }
                 }
                 else {
                     appendRollbackStateDriverFrom(target, "entity_container", ctx);
@@ -5213,8 +4765,9 @@ public class LookupRaw extends Queue {
         return result;
     }
 
+    /** Candidate identities are reusable across event-time windows; the arguments are retained for compatibility. */
     public static EntitySpawnCache newEntitySpawnCache(long resolveStartTime, long resolveEndTime) {
-        return new EntitySpawnCache(resolveStartTime, resolveEndTime);
+        return new EntitySpawnCache();
     }
 
     enum QueryMode {
@@ -5266,67 +4819,7 @@ public class LookupRaw extends Queue {
     }
 
     public static final class EntitySpawnCache {
-        final long resolveStartTime;
-        final long resolveEndTime;
-        private boolean populated;
-        private boolean unresolved;
-        private int[] entitySpawnRowIds = new int[0];
-        private boolean hasEntityTimeBound;
-        private long minEntityTime;
-        private long[] rawBlockRowIds = new long[0];
-        private long[] rawBlockTimes = new long[0];
-        private boolean[] rawBlockTimeNulls = new boolean[0];
-        private int[] rawBlockWids = new int[0];
-        private int[] rawBlockGxs = new int[0];
-        private int[] rawBlockGzs = new int[0];
-        private boolean[] rawBlockHasGrid = new boolean[0];
-
-        EntitySpawnCache(long resolveStartTime, long resolveEndTime) {
-            this.resolveStartTime = resolveStartTime;
-            this.resolveEndTime = resolveEndTime;
-        }
-
-        boolean isPopulated() {
-            return populated;
-        }
-
-        void populateUnresolved() {
-            this.populated = true;
-            this.unresolved = true;
-        }
-
-        void populateEmpty() {
-            this.populated = true;
-            this.unresolved = false;
-            this.entitySpawnRowIds = new int[0];
-        }
-
-        void populate(int[] entitySpawnRowIds, boolean hasEntityTimeBound, long minEntityTime,
-                long[] rawBlockRowIds, long[] rawBlockTimes, boolean[] rawBlockTimeNulls,
-                int[] rawBlockWids, int[] rawBlockGxs, int[] rawBlockGzs, boolean[] rawBlockHasGrid) {
-            this.populated = true;
-            this.unresolved = false;
-            this.entitySpawnRowIds = entitySpawnRowIds;
-            this.hasEntityTimeBound = hasEntityTimeBound;
-            this.minEntityTime = minEntityTime;
-            this.rawBlockRowIds = rawBlockRowIds;
-            this.rawBlockTimes = rawBlockTimes;
-            this.rawBlockTimeNulls = rawBlockTimeNulls;
-            this.rawBlockWids = rawBlockWids;
-            this.rawBlockGxs = rawBlockGxs;
-            this.rawBlockGzs = rawBlockGzs;
-            this.rawBlockHasGrid = rawBlockHasGrid;
-        }
-
-        ResolvedEntitySpawns resolveForWindow(long startTime, long endTime) {
-            if (unresolved) {
-                return ResolvedEntitySpawns.UNRESOLVED;
-            }
-            return buildResolvedEntitySpawns(entitySpawnRowIds, hasEntityTimeBound, minEntityTime,
-                    rawBlockRowIds, rawBlockTimes, rawBlockTimeNulls,
-                    rawBlockWids, rawBlockGxs, rawBlockGzs, rawBlockHasGrid,
-                    startTime, endTime);
-        }
+        private ResolvedEntitySpawns result;
     }
 
     static final class QueryOptions {
@@ -5384,77 +4877,11 @@ public class LookupRaw extends Queue {
         }
     }
 
-    private static final class ResolvedEntitySpawns {
-        static final ResolvedEntitySpawns UNRESOLVED = new ResolvedEntitySpawns(false, new int[0], new long[0], false, 0L, false, 0L, 0L,
-                new long[0], new long[0], new int[0], new int[0], new int[0], 0L, 0L, new long[0], new long[0], 0L, 0L, new long[0]);
-        static final ResolvedEntitySpawns EMPTY = new ResolvedEntitySpawns(true, new int[0], new long[0], false, 0L, false, 0L, 0L,
-                new long[0], new long[0], new int[0], new int[0], new int[0], 0L, 0L, new long[0], new long[0], 0L, 0L, new long[0]);
-
-        final boolean resolved;
-        final int[] entitySpawnRowIds;
-        final long[] spawnBlockRowIds;
-        final boolean hasEntityTimeBound;
-        final long minEntityTime;
-        final boolean hasBlockTimeBounds;
-        final long minBlockTime;
-        final long maxBlockTime;
-        final long[] timedGridTimes;
-        final long[] timedGridRowIds;
-        final int[] timedGridWids;
-        final int[] timedGridGxs;
-        final int[] timedGridGzs;
-        final long timedGridMinTime;
-        final long timedGridMaxTime;
-        final long[] timedNoGridTimes;
-        final long[] timedNoGridRowIds;
-        final long timedNoGridMinTime;
-        final long timedNoGridMaxTime;
-        final long[] untimedRowIds;
-
-        ResolvedEntitySpawns(boolean resolved, int[] entitySpawnRowIds, long[] spawnBlockRowIds,
-                boolean hasEntityTimeBound, long minEntityTime,
-                boolean hasBlockTimeBounds, long minBlockTime, long maxBlockTime,
-                long[] timedGridTimes, long[] timedGridRowIds, int[] timedGridWids, int[] timedGridGxs, int[] timedGridGzs,
-                long timedGridMinTime, long timedGridMaxTime,
-                long[] timedNoGridTimes, long[] timedNoGridRowIds, long timedNoGridMinTime, long timedNoGridMaxTime,
-                long[] untimedRowIds) {
-            this.resolved = resolved;
-            this.entitySpawnRowIds = entitySpawnRowIds;
-            this.spawnBlockRowIds = spawnBlockRowIds;
-            this.hasEntityTimeBound = hasEntityTimeBound;
-            this.minEntityTime = minEntityTime;
-            this.hasBlockTimeBounds = hasBlockTimeBounds;
-            this.minBlockTime = minBlockTime;
-            this.maxBlockTime = maxBlockTime;
-            this.timedGridTimes = timedGridTimes;
-            this.timedGridRowIds = timedGridRowIds;
-            this.timedGridWids = timedGridWids;
-            this.timedGridGxs = timedGridGxs;
-            this.timedGridGzs = timedGridGzs;
-            this.timedGridMinTime = timedGridMinTime;
-            this.timedGridMaxTime = timedGridMaxTime;
-            this.timedNoGridTimes = timedNoGridTimes;
-            this.timedNoGridRowIds = timedNoGridRowIds;
-            this.timedNoGridMinTime = timedNoGridMinTime;
-            this.timedNoGridMaxTime = timedNoGridMaxTime;
-            this.untimedRowIds = untimedRowIds;
-        }
-
-        boolean isResolved() {
-            return resolved;
-        }
-
-        boolean hasEntitySpawns() {
-            return entitySpawnRowIds.length > 0;
-        }
-
-        boolean hasSpawnBlocks() {
-            return spawnBlockRowIds.length > 0;
-        }
-
-        boolean hasOnlyTimedGridBlocks() {
-            return timedGridRowIds.length > 0 && timedNoGridRowIds.length == 0 && untimedRowIds.length == 0;
-        }
+    private record ResolvedEntitySpawns(boolean isResolved, int[] entitySpawnRowIds, long[] spawnBlockRowIds,
+            long[] blockTimeHints) {
+        static final ResolvedEntitySpawns UNRESOLVED = new ResolvedEntitySpawns(false, new int[0], new long[0], new long[0]);
+        boolean hasEntitySpawns() { return entitySpawnRowIds.length > 0; }
+        boolean hasSpawnBlocks() { return spawnBlockRowIds.length > 0; }
     }
 
     private record NamedCte(String name, BoundSql query) {

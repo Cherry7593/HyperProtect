@@ -896,7 +896,7 @@ public class PurgeCommand {
                 + "WHERE " + candWhere + " ORDER BY es.rowid ASC LIMIT " + batchSize
                 + "), upd AS ("
                 + "UPDATE " + retainedPrefix + "entity_spawn target SET kill_rowid = NULL "
-                + "FROM cand c WHERE target.rowid = c.rowid "
+                + "FROM cand c WHERE target.rowid = c.rowid AND target.kill_rowid = c.kill_rowid "
                 + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity e WHERE e.rowid = c.kill_rowid) "
                 + "RETURNING target.rowid"
                 + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM upd) FROM cand";
@@ -914,31 +914,29 @@ public class PurgeCommand {
             candWhere.append(" AND es.wid = ").append(worldId);
         }
         candWhere.append(" AND es.block_rowid IS NOT NULL");
-        String constantTimeBound = startTime > 0L ? " AND e.time >= " + Math.max(0L, startTime - 60L) : "";
-        // Tracking can predate the spawn log (so e.time >= es.time); allow 60s slack while enabling chunk exclusion.
+        // Scope candidates by tracking time, but verify the referenced event by its ID.
         return "WITH cand AS MATERIALIZED ("
-                + "SELECT es.rowid, es.block_rowid, es.time FROM " + retainedPrefix + "entity_spawn es "
+                + "SELECT es.rowid, es.block_rowid FROM " + retainedPrefix + "entity_spawn es "
                 + "WHERE " + candWhere + " ORDER BY es.rowid ASC LIMIT " + batchSize
                 + "), upd AS ("
                 + "UPDATE " + retainedPrefix + "entity_spawn target SET block_rowid = NULL "
-                + "FROM cand c WHERE target.rowid = c.rowid "
+                + "FROM cand c WHERE target.rowid = c.rowid AND target.block_rowid = c.block_rowid "
                 + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e "
                 + "WHERE e.rowid = c.block_rowid AND e.action = " + LookupActions.ENTITY_SPAWN
-                + constantTimeBound
-                + " AND e.time >= c.time - 60) "
+                + ") "
                 + "RETURNING target.rowid"
                 + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM upd) FROM cand";
     }
 
     static String buildPostgresUnreferencedSpawnDeleteSql(String retainedPrefix, PurgeFilter filter, int batchSize) {
         return "WITH cand AS MATERIALIZED ("
-                + "SELECT es.rowid, es.time FROM " + retainedPrefix + "entity_spawn es "
+                + "SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
                 + "WHERE es.rowid > ? AND " + filter.unreferencedSpawnBaseCondition("es.")
                 + " ORDER BY es.rowid ASC LIMIT " + batchSize
                 + "), del AS ("
                 + "DELETE FROM " + retainedPrefix + "entity_spawn target USING cand c "
-                + "WHERE target.rowid = c.rowid "
-                + "AND " + filter.unreferencedSpawnNotExists(retainedPrefix, "c")
+                + "WHERE target.rowid = c.rowid AND " + filter.unreferencedSpawnBaseCondition("target.")
+                + " AND " + filter.unreferencedSpawnNotExists(retainedPrefix, "c")
                 + " RETURNING target.rowid"
                 + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM del) FROM cand";
     }

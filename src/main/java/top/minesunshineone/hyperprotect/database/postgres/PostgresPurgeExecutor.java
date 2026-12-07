@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +27,7 @@ import net.coreprotect.model.action.LookupActions;
  *   <li><b>TimescaleDB mode</b>: Executes {@code SELECT drop_chunks(table, older_than => cutoff)} online without
  *       pausing Consumer writes, and removes expired {@code co_rollback_state} rows in lockstep.</li>
  *   <li><b>Native PG 17 mode</b>: Discovers expired range partitions and executes
- *       {@code ALTER TABLE parent DETACH PARTITION child CONCURRENTLY} followed by {@code DROP TABLE child}.</li>
+ *       {@code DETACH PARTITION} followed by {@code DROP TABLE}. Protected slices use transactional detach.</li>
  *   <li><b>Active live-entity protection</b>: Before dropping a {@code block}, {@code entity_container}, or
  *       {@code entity_interaction} chunk/partition, checks for active {@code co_entity_spawn (removed = 0)}
  *       references in that time slice. If any live reference exists, preserves it safely using targeted batched
@@ -87,7 +88,7 @@ public final class PostgresPurgeExecutor {
     }
 
     /**
-     * Executes an online purge on PostgreSQL 17 or TimescaleDB without pausing Consumer writes.
+     * Executes an online purge without pausing the Consumer. Tracking writers can wait during a protected slice or batch.
      */
     public static PurgeSummary executeOnlinePurge(
             Connection connection,
@@ -110,7 +111,6 @@ public final class PostgresPurgeExecutor {
         long droppedSlices = 0L;
         long deletedRows = 0L;
         long protectedSlices = 0L;
-        ActiveEntitySpawnPresence activePresence = probeActiveEntitySpawnPresence(connection, p);
 
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
@@ -122,13 +122,15 @@ public final class PostgresPurgeExecutor {
                 for (TimescaleChunk chunk : chunks) {
                     checkCancelled(cancellationCheck);
                     if (chunk.toExclusive() <= cutoff) {
-                        if (requiresActiveEntitySpawnCheck(table)
-                                && hasActiveEntityReferencesInRange(connection, p, table, chunk.fromInclusive(), chunk.toExclusive(), activePresence)) {
+                        long dropped = dropIfUnreferenced(connection, p, table,
+                                quoteIdentifier(chunk.chunkSchema()) + "." + quoteIdentifier(chunk.chunkName()),
+                                chunk.fromInclusive(), chunk.toExclusive(), () -> dropTimescaleChunk(connection, fullTable, chunk));
+                        if (dropped < 0) {
                             protectedSlices++;
                             targetedDeleteChunks.add(chunk);
                         }
                         else {
-                            droppedSlices += dropTimescaleChunk(connection, fullTable, chunk);
+                            droppedSlices += dropped;
                         }
                     }
                     else if (chunk.fromInclusive() < cutoff) {
@@ -146,7 +148,8 @@ public final class PostgresPurgeExecutor {
                     if (chunk.compressed() && !hasMatchingRows(connection, fullTable, sliceCondition)) {
                         continue;
                     }
-                    long chunkDeleted = deleteBatched(connection, fullTable, sliceCondition, sliceFrom, sliceTo, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                    long chunkDeleted = deleteBatched(connection, fullTable, sliceCondition, sliceFrom, sliceTo, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck,
+                            requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null);
                     deletedRows += chunkDeleted;
                     if (chunk.compressed() && chunkDeleted > 0L) {
                         recompressTimescaleChunkQuietly(connection, chunk);
@@ -157,19 +160,23 @@ public final class PostgresPurgeExecutor {
                 List<PartitionRange> expired = findExpiredNativePartitions(connection, fullTable, cutoff);
                 for (PartitionRange part : expired) {
                     checkCancelled(cancellationCheck);
-                    if (requiresActiveEntitySpawnCheck(table)
-                            && hasActiveEntityReferencesInRange(connection, p, table, part.fromInclusive(), part.toExclusive(), activePresence)) {
+                    long dropped = dropIfUnreferenced(connection, p, table, quoteIdentifier(part.partitionName()),
+                            part.fromInclusive(), part.toExclusive(), () -> {
+                                detachAndDropPartition(connection, fullTable, part.partitionName());
+                                return 1L;
+                            });
+                    if (dropped < 0) {
                         protectedSlices++;
                     }
                     else {
-                        detachAndDropPartition(connection, fullTable, part.partitionName());
-                        droppedSlices++;
+                        droppedSlices += dropped;
                     }
                 }
                 // Drop only whole slices; finish the cutoff slice, default partition and retained
                 // partitions through the parent. Correlated retention predicates name the parent.
                 if (condition != null) {
-                    deletedRows += deleteBatched(connection, fullTable, condition, filter.startTime(), cutoff, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                    deletedRows += deleteBatched(connection, fullTable, condition, filter.startTime(), cutoff, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck,
+                            requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null);
                 }
             }
         }
@@ -272,6 +279,11 @@ public final class PostgresPurgeExecutor {
             long timeEndExclusive,
             int batchSize,
             CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        return deleteBatched(connection, fullTable, whereClause, timeStartInclusive, timeEndExclusive, batchSize, cancellationCheck, null);
+    }
+
+    private static long deleteBatched(Connection connection, String fullTable, String whereClause, long timeStartInclusive,
+            long timeEndExclusive, int batchSize, CancellationCheck cancellationCheck, String trackingTable) throws SQLException, InterruptedException {
         int limit = Math.max(1, batchSize);
         String outerTimeBound = buildOuterTimeBounds(timeStartInclusive, timeEndExclusive);
         String sql = "DELETE FROM " + fullTable + " WHERE "
@@ -282,7 +294,8 @@ public final class PostgresPurgeExecutor {
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             for (;;) {
                 checkCancelled(cancellationCheck);
-                int affected = ps.executeUpdate();
+                int affected = trackingTable == null ? ps.executeUpdate()
+                        : withReferenceLock(connection, trackingTable, null, ps::executeUpdate);
                 total += affected;
                 if (affected < limit) {
                     break;
@@ -724,6 +737,75 @@ public final class PostgresPurgeExecutor {
 
     static boolean requiresActiveEntitySpawnCheck(String table) {
         return "block".equals(table) || "entity_container".equals(table) || "entity_interaction".equals(table);
+    }
+
+    @FunctionalInterface
+    interface SqlOperation<T> {
+        T run() throws SQLException;
+    }
+
+    private static String quoteIdentifier(String identifier) {
+        return "\"" + identifier.replace("\"", "\"\"") + "\"";
+    }
+
+    /** Negative means the slice has a live reference and must use a filtered DELETE instead. */
+    static long dropIfUnreferenced(Connection connection, String p, String table, String quotedSlice,
+            long from, long to, SqlOperation<Long> drop) throws SQLException {
+        if (!requiresActiveEntitySpawnCheck(table)) {
+            return drop.run();
+        }
+        return withReferenceLock(connection, p + "entity_spawn", quotedSlice, () -> {
+            ActiveEntitySpawnPresence presence = probeActiveEntitySpawnPresence(connection, p);
+            return hasActiveEntityReferencesInRange(connection, p, table, from, to, presence) ? -1L : drop.run();
+        });
+    }
+
+    // A restore updates entity_spawn; an insert can also add a new reference in the slice.
+    // Both must serialize with the final check + DROP. For filtered DELETEs, the statement
+    // already selects the exact event keys, so just stabilize the tracking rows for one batch.
+    private static <T> T withReferenceLock(Connection c, String trackingTable, String quotedSlice, SqlOperation<T> op) throws SQLException {
+        boolean own = c.getAutoCommit();
+        if (!own && c.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new SQLException("Online reference checks require READ COMMITTED to see writers that committed while waiting for locks");
+        }
+        Savepoint mark = null;
+        if (own) c.setAutoCommit(false);
+        else mark = c.setSavepoint();
+        boolean ended = false;
+        try {
+            try (Statement lock = c.createStatement()) {
+                if (own) {
+                    lock.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                }
+                lock.execute("LOCK TABLE " + trackingTable + " IN SHARE MODE");
+                if (quotedSlice != null) {
+                    lock.execute("LOCK TABLE " + quotedSlice + " IN SHARE ROW EXCLUSIVE MODE");
+                }
+            }
+            T result = op.run();
+            if (own) c.commit();
+            else c.releaseSavepoint(mark);
+            ended = true;
+            return result;
+        }
+        catch (SQLException | RuntimeException | Error e) {
+            try {
+                if (own) c.rollback();
+                else {
+                    c.rollback(mark);
+                    c.releaseSavepoint(mark);
+                }
+                ended = true;
+            }
+            catch (SQLException rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+            }
+            throw e;
+        }
+        finally {
+            // Never implicitly commit an unrolled-back transaction on failure.
+            if (own && ended) c.setAutoCommit(true);
+        }
     }
 
     static ActiveEntitySpawnPresence probeActiveEntitySpawnPresence(Connection connection, String prefix) throws SQLException {
