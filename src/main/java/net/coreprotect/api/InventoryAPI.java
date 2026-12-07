@@ -409,7 +409,7 @@ public class InventoryAPI {
         if (isPg) {
             cols.append(q).append("meta_id,").append(q).append(metaColumn).append(" AS raw_metadata,")
                     .append(q).append("action,").append(useRs ? "0 AS rolled_back," : q + "rolled_back,")
-                    .append(rollbackTableId).append(" AS rs_table_id");
+                    .append(rollbackTableId).append("::smallint AS rs_table_id");
         }
         else {
             String metaSelect = "metadata".equals(metaColumn) ? q + "metadata" : q + metaColumn + " AS metadata";
@@ -426,7 +426,7 @@ public class InventoryAPI {
         if (isPg) {
             cols.append("entity_rows.meta_id,entity_rows.metadata AS raw_metadata,entity_rows.action,")
                     .append(useRs ? "0 AS rolled_back," : "entity_rows.rolled_back,")
-                    .append(LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER).append(" AS rs_table_id");
+                    .append(LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER).append("::smallint AS rs_table_id");
         }
         else {
             cols.append("entity_rows.metadata,entity_rows.action,entity_rows.rolled_back");
@@ -443,7 +443,7 @@ public class InventoryAPI {
         if (isPg) {
             cols.append(q).append("meta_id,").append(q).append("data AS raw_metadata,")
                     .append(q).append("action,").append(useRs ? "0 AS rolled_back," : q + "rolled_back,")
-                    .append(LookupRaw.ROLLBACK_TABLE_ITEM).append(" AS rs_table_id");
+                    .append(LookupRaw.ROLLBACK_TABLE_ITEM).append("::smallint AS rs_table_id");
         }
         else {
             cols.append(q).append("data AS metadata,").append(q).append("action,").append(q).append("rolled_back");

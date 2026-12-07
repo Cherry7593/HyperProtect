@@ -335,10 +335,10 @@ public class BlockAPI {
         String entityOrder = "entity_rows.time DESC, entity_rows.rowid DESC";
 
         String containerMetaCols = isPg
-                ? "container_rows.meta_id AS meta_id,container_rows.metadata AS raw_metadata," + (useRs ? "0" : "container_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_CONTAINER + " AS rs_table_id"
+                ? "container_rows.meta_id AS meta_id,container_rows.metadata AS raw_metadata," + (useRs ? "0" : "container_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_CONTAINER + "::smallint AS rs_table_id"
                 : "container_rows.metadata AS metadata,container_rows.rolled_back AS rolled_back";
         String entityMetaCols = isPg
-                ? "entity_rows.meta_id AS meta_id,entity_rows.metadata AS raw_metadata," + (useRs ? "0" : "entity_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER + " AS rs_table_id"
+                ? "entity_rows.meta_id AS meta_id,entity_rows.metadata AS raw_metadata," + (useRs ? "0" : "entity_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER + "::smallint AS rs_table_id"
                 : "entity_rows.metadata AS metadata,entity_rows.rolled_back AS rolled_back";
 
         String containerSelectCols = InventorySources.CONTAINER

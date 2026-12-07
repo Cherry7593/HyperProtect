@@ -10,7 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -27,6 +29,8 @@ import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.lookup.LookupCursor;
 import net.coreprotect.model.lookup.LookupRollbackState;
+import net.coreprotect.model.lookup.LookupSession;
+import net.coreprotect.model.lookup.StandardLookupRequest;
 
 class PostgresLateralAndArm2LookupTest {
 
@@ -46,6 +50,7 @@ class PostgresLateralAndArm2LookupTest {
 
     @AfterEach
     void tearDown() {
+        StandardLookupThread.clearCursorHistoryForTesting();
         StandardLookupThread.clearEntityContextCacheForTesting();
         StandardLookupThread.clearSummaryCacheForTesting();
         ConfigHandler.playerIdCache.remove("alice");
@@ -57,102 +62,158 @@ class PostgresLateralAndArm2LookupTest {
     }
 
     @Test
-    void multiCellUnfilteredNearUsesUnifiedE2LateralIndexOnlyAndSegmentbySafeHydration() throws SQLException {
+    void multiCellUnfilteredNearUsesTwoStepE2WinnersAndLiteralTimeHydration() throws SQLException {
         EntityLookupContext emptyCtx = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
 
-        // Page 1000 (OFFSET 7992, LIMIT 9) with 24h lower time bound
-        LookupRaw.BoundSql page1000 = buildSql(PG, List.of(), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 7992, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+        // Page 1000 (OFFSET 7992, LIMIT 9) with 24h lower time bound -> Step 1 selects ONLY winners (no hydration tables!)
+        LookupRaw.LookupPlan page1000Plan = buildPlan(PG, List.of(), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 7992, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertTrue(page1000Plan.isTwoStepHydration());
+        assertEquals(5, page1000Plan.twoStepHydrationTables.size());
+        LookupRaw.BoundSql page1000 = page1000Plan.primarySql;
         String sql = page1000.sql();
         assertPlaceholderCountMatches(page1000);
 
-        assertTrue(sql.contains("hp_winners AS MATERIALIZED (SELECT tbl AS w_tbl,time AS w_time,id AS w_id,wid AS w_wid,grid_x AS w_grid_x,grid_z AS w_grid_z FROM ("));
+        assertTrue(sql.startsWith("SELECT tbl AS w_tbl,time AS w_time,id AS w_id,wid AS w_wid,grid_x AS w_grid_x,grid_z AS w_grid_z FROM ("), sql);
+        assertFalse(sql.contains("hp_winners AS MATERIALIZED"), "Step 1 must not embed hydration CTEs");
+        assertFalse(sql.contains("hp_item_meta_map"), "Step 1 must not join item_meta_map");
+        assertFalse(sql.contains("hp_rollback_state"), "Step 1 must not join rollback_state");
         assertTrue(sql.contains("CROSS JOIN LATERAL (SELECT time,rowid as id,wid,grid_x,grid_z FROM hp_block WHERE wid = ? AND grid_x = gx.v AND grid_z = gz.v"));
         assertTrue(sql.contains("CROSS JOIN LATERAL (SELECT time,rowid as id,wid,grid_x,grid_z FROM hp_container WHERE wid = ? AND grid_x = gx.v AND grid_z = gz.v"));
         assertTrue(sql.contains("CROSS JOIN LATERAL (SELECT time,rowid as id,wid,grid_x,grid_z FROM hp_entity_container WHERE wid = ? AND grid_x = gx.v AND grid_z = gz.v"));
         assertTrue(sql.contains("CROSS JOIN LATERAL (SELECT time,rowid as id,wid,grid_x,grid_z FROM hp_item WHERE wid = ? AND grid_x = gx.v AND grid_z = gz.v"));
         assertFalse(sql.contains("action IS NOT NULL"));
-        assertTrue(sql.contains("ON e.wid = w.w_wid AND e.grid_x = w.w_grid_x AND e.grid_z = w.w_grid_z AND e.time = w.w_time AND e.rowid = w.w_id WHERE w.w_tbl = ? AND e.time > ?"));
         assertTrue(sql.contains("ORDER BY time DESC, tbl DESC, id DESC LIMIT ? OFFSET ?"));
 
-        // Keyset Page 1000 -> 1001 binds cursor upper time bound on hydration for chunk exclusion
+        // Step 2 single-table hydration uses literal [minTime, maxTime], segmentby unnest, meta join, and smallint rollback_state PK join
+        LookupRaw.HydrationTableSpec blockSpec = page1000Plan.twoStepHydrationTables.get(0);
+        List<LookupRaw.WinnerKey> blockWinners = List.of(
+                new LookupRaw.WinnerKey(0, 1_750_000_200L, 1002L, 1, -7, 0),
+                new LookupRaw.WinnerKey(0, 1_750_000_100L, 1001L, 1, -7, 0));
+        LookupRaw.BoundSql hydrateBlock = LookupRaw.buildSingleTableHydrationSql(
+                blockSpec, blockWinners, page1000Plan.joinRollbackOuter, page1000Plan.resolvedMetaColumn, PREFIX, PG);
+        assertPlaceholderCountMatches(hydrateBlock);
+        assertTrue(hydrateBlock.sql().contains("unnest(?::int[], ?::int[], ?::int[], ?::bigint[], ?::bigint[]) AS w(w_wid, w_grid_x, w_grid_z, w_time, w_id) INNER JOIN hp_block e ON e.wid = w.w_wid AND e.grid_x = w.w_grid_x AND e.grid_z = w.w_grid_z AND e.time = w.w_time AND e.rowid = w.w_id WHERE e.time >= ? AND e.time <= ?"), hydrateBlock.sql());
+        assertTrue(hydrateBlock.sql().contains("LEFT JOIN hp_item_meta_map m ON m.id = q.meta_id"), hydrateBlock.sql());
+        assertTrue(hydrateBlock.sql().contains("LEFT JOIN hp_rollback_state rs ON rs.table_id = ? AND rs.event_rowid = q.id"), hydrateBlock.sql());
+        assertTrue(hydrateBlock.parameters().contains(1_750_000_100L));
+        assertTrue(hydrateBlock.parameters().contains(1_750_000_200L));
+        assertEquals(Short.valueOf(LookupRaw.ROLLBACK_TABLE_BLOCK), hydrateBlock.parameters().get(hydrateBlock.parameters().size() - 1));
+
+        // Step 2 non-grid table (entity_interaction) omits grid_x/grid_z and uses ROLLBACK_TABLE_ENTITY_INTERACTION smallint
+        LookupRaw.HydrationTableSpec eiSpec = page1000Plan.twoStepHydrationTables.get(4);
+        LookupRaw.BoundSql hydrateEi = LookupRaw.buildSingleTableHydrationSql(
+                eiSpec, List.of(new LookupRaw.WinnerKey(4, 1_750_000_150L, 5001L, 1, 0, 0)),
+                page1000Plan.joinRollbackOuter, page1000Plan.resolvedMetaColumn, PREFIX, PG);
+        assertPlaceholderCountMatches(hydrateEi);
+        assertTrue(hydrateEi.sql().contains("unnest(?::int[], ?::bigint[], ?::bigint[]) AS w(w_wid, w_time, w_id) INNER JOIN hp_entity_interaction e ON e.wid = w.w_wid AND e.time = w.w_time AND e.rowid = w.w_id WHERE e.time >= ? AND e.time <= ?"), hydrateEi.sql());
+        assertEquals(Short.valueOf(LookupRaw.ROLLBACK_TABLE_ENTITY_INTERACTION), hydrateEi.parameters().get(hydrateEi.parameters().size() - 1));
+
+        // Reassembly preserves exact Step 1 winner order across mixed tables + captures pageTailSource + preserves hasMore
+        List<LookupRaw.WinnerKey> mixedWinners = List.of(
+                new LookupRaw.WinnerKey(0, 1_750_000_300L, 10L, 1, 0, 0),
+                new LookupRaw.WinnerKey(1, 1_750_000_200L, 20L, 1, 0, 0),
+                new LookupRaw.WinnerKey(0, 1_750_000_100L, 30L, 1, 0, 0));
+        Map<LookupRaw.WinnerRowKey, Object[]> hydrated = new HashMap<>();
+        hydrated.put(new LookupRaw.WinnerRowKey(0, 1_750_000_100L, 30L), new Object[] { 30L, 1_750_000_100L });
+        hydrated.put(new LookupRaw.WinnerRowKey(0, 1_750_000_300L, 10L), new Object[] { 10L, 1_750_000_300L });
+        hydrated.put(new LookupRaw.WinnerRowKey(1, 1_750_000_200L, 20L), new Object[] { 20L, 1_750_000_200L });
+        AtomicInteger tailSource = new AtomicInteger(-1);
+        List<Object[]> assembled = LookupRaw.assembleHydratedWinners(mixedWinners, hydrated, 3, tailSource::set);
+        assertEquals(3, assembled.size());
+        assertEquals(10L, assembled.get(0)[0]);
+        assertEquals(20L, assembled.get(1)[0]);
+        assertEquals(30L, assembled.get(2)[0]);
+        assertEquals(1, tailSource.get(), "pageTailSource must capture the (limitCount - 1)th row's tbl (container=1)");
+
+        // Keyset Page 1000 -> 1001 applies cursor predicate in Step 1 with LIMIT ? (no OFFSET)
         LookupCursor cursor = new LookupCursor(1000, 8, 1_750_050_000L, 0, 999_999L, true);
         LookupRaw.BoundSql keyset = buildSql(PG, List.of(), MULTI_CELL_RADIUS, emptyCtx,
                 1_750_000_000L, 0L, 8000, 9, true, LookupRaw.QueryMode.ROWS, cursor, LookupRollbackState.ANY);
         assertPlaceholderCountMatches(keyset);
-        assertTrue(keyset.sql().contains("WHERE w.w_tbl = ? AND e.time > ? AND e.time <= ?"));
         assertTrue(keyset.sql().contains("(time, rowid) < (?, ?)"));
+        assertTrue(keyset.sql().endsWith("ORDER BY time DESC, tbl DESC, id DESC LIMIT ?"), keyset.sql());
     }
 
     @Test
-    void multiCellWithHeapFilterFallsBackToDirectE1LateralWithoutWinnersCte() throws SQLException {
+    void multiCellWithHeapFilterFallsBackToDirectE1LateralWithoutTwoStepWinners() throws SQLException {
         EntityLookupContext emptyCtx = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
 
-        LookupRaw.BoundSql filtered = buildSql(PG, List.of(LookupActions.BLOCK_PLACE), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+        LookupRaw.LookupPlan filteredPlan = buildPlan(PG, List.of(LookupActions.BLOCK_PLACE), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(filteredPlan.isTwoStepHydration());
+        LookupRaw.BoundSql filtered = filteredPlan.primarySql;
         String sql = filtered.sql();
         assertPlaceholderCountMatches(filtered);
 
-        assertFalse(sql.contains("hp_winners AS MATERIALIZED"));
+        assertFalse(sql.contains("SELECT tbl AS w_tbl"));
         assertTrue(sql.contains("FROM unnest(?::int[]) AS gx(v) CROSS JOIN unnest(?::int[]) AS gz(v) CROSS JOIN LATERAL (SELECT rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back FROM hp_block WHERE wid = ? AND grid_x = gx.v AND grid_z = gz.v"));
         assertTrue(sql.contains("ORDER BY time DESC, rowid DESC LIMIT ?) AS t"));
     }
 
     @Test
-    void singleCellAndInventoryUseUnifiedE2WhileCountRollbackAndMysqlStayUnaffected() throws SQLException {
+    void singleCellAndInventoryUseTwoStepE2WhileCountRollbackAndMysqlStayUnaffected() throws SQLException {
         EntityLookupContext emptyCtx = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
 
-        // 1x1 single-cell grid lookup gets E2-UNIFIED (hp_winners + segmentby hydration) WITHOUT CROSS JOIN LATERAL
-        LookupRaw.BoundSql singleCell = buildSql(PG, List.of(), SINGLE_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+        // 1x1 single-cell grid lookup gets 2-step E2-UNIFIED WITHOUT CROSS JOIN LATERAL
+        LookupRaw.LookupPlan singleCellPlan = buildPlan(PG, List.of(), SINGLE_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertTrue(singleCellPlan.isTwoStepHydration());
+        LookupRaw.BoundSql singleCell = singleCellPlan.primarySql;
         assertPlaceholderCountMatches(singleCell);
         assertFalse(singleCell.sql().contains("CROSS JOIN LATERAL"));
-        assertTrue(singleCell.sql().contains("hp_winners AS MATERIALIZED ("));
+        assertTrue(singleCell.sql().startsWith("SELECT tbl AS w_tbl,time AS w_time,id AS w_id,wid AS w_wid,grid_x AS w_grid_x,grid_z AS w_grid_z FROM ("));
         assertTrue(singleCell.sql().contains("grid_x = ? AND grid_z = ?"));
-        assertTrue(singleCell.sql().contains("ON e.wid = w.w_wid AND e.grid_x = w.w_grid_x AND e.grid_z = w.w_grid_z AND e.time = w.w_time AND e.rowid = w.w_id"));
 
-        // Unbounded E2-UNIFIED hydration adds runtime min/max ChunkAppend pruning when startTime==0 && endTime==0 && cursor==null
-        LookupRaw.BoundSql unboundedSingleCell = buildSql(PG, List.of(), SINGLE_CELL_RADIUS, emptyCtx,
-                0L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(unboundedSingleCell);
-        assertTrue(unboundedSingleCell.sql().contains("AND e.time >= (SELECT min(w_time) FROM hp_winners) AND e.time <= (SELECT max(w_time) FROM hp_winners)"));
-
-        // a:inv (validAction == false) gets E2-UNIFIED on both multi-cell and 1x1!
-        LookupRaw.BoundSql invMulti = buildSql(PG, List.of(LookupActions.CONTAINER, LookupActions.ITEM), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+        // a:inv (validAction == false) gets 2-step E2-UNIFIED on both multi-cell and 1x1!
+        LookupRaw.LookupPlan invMultiPlan = buildPlan(PG, List.of(LookupActions.CONTAINER, LookupActions.ITEM), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertTrue(invMultiPlan.isTwoStepHydration());
+        LookupRaw.BoundSql invMulti = invMultiPlan.primarySql;
         assertPlaceholderCountMatches(invMulti);
-        assertTrue(invMulti.sql().contains("hp_winners AS MATERIALIZED ("));
+        assertTrue(invMulti.sql().startsWith("SELECT tbl AS w_tbl,"));
         assertTrue(invMulti.sql().contains("CROSS JOIN LATERAL (SELECT time,rowid as id,wid,grid_x,grid_z FROM hp_container"));
 
-        // a:+inv (validAction == true) does NOT use E2-UNIFIED because action filter requires heap
-        LookupRaw.BoundSql invAdd = buildSql(PG, List.of(LookupActions.CONTAINER, LookupActions.ITEM, LookupActions.BLOCK_PLACE), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+        // a:+inv (validAction == true) does NOT use 2-step E2-UNIFIED because action filter requires heap;
+        // AND every multi-table union arm casts rs_table_id as ::smallint for hp_rollback_state_pkey Index Scan!
+        LookupRaw.LookupPlan invAddPlan = buildPlan(PG, List.of(LookupActions.CONTAINER, LookupActions.ITEM, LookupActions.BLOCK_PLACE), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(invAddPlan.isTwoStepHydration());
+        LookupRaw.BoundSql invAdd = invAddPlan.primarySql;
         assertPlaceholderCountMatches(invAdd);
-        assertFalse(invAdd.sql().contains("hp_winners AS MATERIALIZED"));
+        assertFalse(invAdd.sql().contains("SELECT tbl AS w_tbl"));
+        assertTrue(invAdd.sql().contains(LookupRaw.ROLLBACK_TABLE_BLOCK + "::smallint as rs_table_id"), invAdd.sql());
+        assertTrue(invAdd.sql().contains(LookupRaw.ROLLBACK_TABLE_CONTAINER + "::smallint as rs_table_id"), invAdd.sql());
+        assertTrue(invAdd.sql().contains(LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER + "::smallint as rs_table_id"), invAdd.sql());
+        assertTrue(invAdd.sql().contains(LookupRaw.ROLLBACK_TABLE_ITEM + "::smallint as rs_table_id"), invAdd.sql());
+        assertFalse(invAdd.sql().matches("(?s).*,\\d+ as rs_table_id.*"), "No untyped int4 rs_table_id allowed: " + invAdd.sql());
 
-        LookupRaw.BoundSql countSql = buildSql(PG, List.of(), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, -1, -1, true, LookupRaw.QueryMode.COUNT, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(countSql);
-        assertFalse(countSql.sql().contains("CROSS JOIN LATERAL"));
-        assertFalse(countSql.sql().contains("hp_winners"));
+        LookupRaw.LookupPlan countPlan = buildPlan(PG, List.of(), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, -1, -1, true, LookupRaw.QueryMode.COUNT, null, 0, LookupRollbackState.ANY);
+        assertFalse(countPlan.isTwoStepHydration());
+        assertPlaceholderCountMatches(countPlan.primarySql);
+        assertFalse(countPlan.primarySql.sql().contains("CROSS JOIN LATERAL"));
+        assertFalse(countPlan.primarySql.sql().contains("w_tbl"));
 
-        LookupRaw.BoundSql rollbackSql = buildSql(PG, List.of(LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN),
+        LookupRaw.LookupPlan rollbackPlan = buildPlan(PG, List.of(LookupActions.BLOCK_PLACE, LookupActions.ENTITY_SPAWN),
                 MULTI_CELL_RADIUS, EntityLookupContext.overflowed(Set.of(), Set.of()),
-                1_750_000_000L, 0L, -1, -1, false, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
+                1_750_000_000L, 0L, -1, -1, false, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(rollbackPlan.isTwoStepHydration());
+        LookupRaw.BoundSql rollbackSql = rollbackPlan.primarySql;
         assertPlaceholderCountMatches(rollbackSql);
         assertFalse(rollbackSql.sql().contains("CROSS JOIN LATERAL"));
-        assertFalse(rollbackSql.sql().contains("hp_winners"));
         String rollbackArm2Cte = extractCteBody(rollbackSql.sql(), "hp_block_arm2_hits");
         assertTrue(rollbackArm2Cte.contains("b.wid = c.nc_wid AND b.grid_x = (floor(c.nc_origin_x)::int >> 7) AND b.grid_z = (floor(c.nc_origin_z)::int >> 7)"),
                 "Rollback Arm 2 overflow must include segmentby join");
         assertFalse(rollbackArm2Cte.contains("nc_origin_y"),
                 "Rollback Arm 2 must NOT exclude entities spawned inside the search box");
 
-        LookupRaw.BoundSql mysqlSql = buildSql(DatabaseType.MYSQL, List.of(), MULTI_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(mysqlSql);
-        assertFalse(mysqlSql.sql().contains("CROSS JOIN LATERAL"));
-        assertFalse(mysqlSql.sql().contains("AS MATERIALIZED"));
+        LookupRaw.LookupPlan mysqlPlan = buildPlan(DatabaseType.MYSQL, List.of(), MULTI_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(mysqlPlan.isTwoStepHydration());
+        assertPlaceholderCountMatches(mysqlPlan.primarySql);
+        assertFalse(mysqlPlan.primarySql.sql().contains("CROSS JOIN LATERAL"));
+        assertFalse(mysqlPlan.primarySql.sql().contains("AS MATERIALIZED"));
     }
 
     @Test
@@ -162,12 +223,12 @@ class PostgresLateralAndArm2LookupTest {
         EntityLookupContext emptyCtx = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
 
         // Regression guard #77: u:Alice r:100 must NOT emit E1 LATERAL
-        LookupRaw.BoundSql userRadius = buildSqlWithFilters(PG, List.of("Alice"), List.of(), List.of(),
+        LookupRaw.LookupPlan userRadiusPlan = buildPlanWithFilters(PG, List.of("Alice"), List.of(), List.of(),
                 EntityActionFilter.DEFAULT, MULTI_CELL_RADIUS, emptyCtx, 1_750_000_000L, 0L, 0, 9,
-                true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY, null);
-        assertPlaceholderCountMatches(userRadius);
-        assertFalse(userRadius.sql().contains("CROSS JOIN LATERAL"), "u:Alice r:100 must disable E1 LATERAL");
-        assertFalse(userRadius.sql().contains("hp_winners"));
+                true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY, null);
+        assertFalse(userRadiusPlan.isTwoStepHydration());
+        assertPlaceholderCountMatches(userRadiusPlan.primarySql);
+        assertFalse(userRadiusPlan.primarySql.sql().contains("CROSS JOIN LATERAL"), "u:Alice r:100 must disable E1 LATERAL");
 
         // Regression guard #77: b:diamond_ore r:100 must NOT emit E1 LATERAL
         LookupRaw.BoundSql materialRadius = buildSqlWithFilters(PG, List.of(), List.of("minecraft:diamond_ore"), List.of(),
@@ -185,22 +246,23 @@ class PostgresLateralAndArm2LookupTest {
         }
 
         // Cell cap: 5x5 = 25 cells ON, 6x5 = 30 cells OFF, 16x16 = 256 cells OFF
-        LookupRaw.BoundSql cap25 = buildSql(PG, List.of(), EXACT_25_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(cap25);
-        assertTrue(cap25.sql().contains("CROSS JOIN LATERAL"), "25 cells should be eligible for LATERAL");
-        assertTrue(cap25.sql().contains("hp_winners AS MATERIALIZED"));
+        LookupRaw.LookupPlan cap25Plan = buildPlan(PG, List.of(), EXACT_25_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertTrue(cap25Plan.isTwoStepHydration());
+        assertPlaceholderCountMatches(cap25Plan.primarySql);
+        assertTrue(cap25Plan.primarySql.sql().contains("CROSS JOIN LATERAL"), "25 cells should be eligible for LATERAL");
 
-        LookupRaw.BoundSql cap30 = buildSql(PG, List.of(), OVER_CAP_30_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(cap30);
-        assertFalse(cap30.sql().contains("CROSS JOIN LATERAL"), "30 cells (>25) must disable LATERAL");
-        assertFalse(cap30.sql().contains("hp_winners"));
+        LookupRaw.LookupPlan cap30Plan = buildPlan(PG, List.of(), OVER_CAP_30_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(cap30Plan.isTwoStepHydration());
+        assertPlaceholderCountMatches(cap30Plan.primarySql);
+        assertFalse(cap30Plan.primarySql.sql().contains("CROSS JOIN LATERAL"), "30 cells (>25) must disable LATERAL");
 
-        LookupRaw.BoundSql cap256 = buildSql(PG, List.of(), HUGE_256_CELL_RADIUS, emptyCtx,
-                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
-        assertPlaceholderCountMatches(cap256);
-        assertFalse(cap256.sql().contains("CROSS JOIN LATERAL"), "r:1000 (256 cells) must disable LATERAL");
+        LookupRaw.LookupPlan cap256Plan = buildPlan(PG, List.of(), HUGE_256_CELL_RADIUS, emptyCtx,
+                1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, 0, LookupRollbackState.ANY);
+        assertFalse(cap256Plan.isTwoStepHydration());
+        assertPlaceholderCountMatches(cap256Plan.primarySql);
+        assertFalse(cap256Plan.primarySql.sql().contains("CROSS JOIN LATERAL"), "r:1000 (256 cells) must disable LATERAL");
     }
 
     @Test
@@ -262,8 +324,8 @@ class PostgresLateralAndArm2LookupTest {
     }
 
     @Test
-    void preResolvedArm2UsesLateralFor2To16HashJoinForOver16AndPairedSegmentbyForBlock() throws SQLException {
-        // 1. 4 pre-resolved entities (2..16) -> LATERAL on *_spawn_idx + paired segmentby unnest on hp_block Arm 2
+    void preResolvedArm2UsesSinglePassAnyFor2To16HashJoinForOver16AndPairedSegmentbyForBlock() throws SQLException {
+        // 1. 4 pre-resolved entities (2..16) -> single-pass entity_spawn_rowid = ANY(?::int[]) (NO CROSS JOIN LATERAL!)
         List<EntityLookupContext.Row> fourRows = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
             fourRows.add(new EntityLookupContext.Row(
@@ -275,8 +337,9 @@ class PostgresLateralAndArm2LookupTest {
         LookupRaw.BoundSql fourSql = buildSql(PG, List.of(), MULTI_CELL_RADIUS, fourCtx,
                 1_750_000_000L, 0L, 0, 9, true, LookupRaw.QueryMode.ROWS, null, LookupRollbackState.ANY);
         assertPlaceholderCountMatches(fourSql);
-        assertTrue(fourSql.sql().contains("FROM unnest(?::int[]) AS s(id) CROSS JOIN LATERAL (SELECT "));
-        assertTrue(fourSql.sql().contains("WHERE entity_spawn_rowid = s.id"));
+        assertFalse(fourSql.sql().contains("FROM unnest(?::int[]) AS s(id) CROSS JOIN LATERAL"),
+                "2..16 entity spawn IDs must not use CROSS JOIN LATERAL (causes N full Hypercore decompressions)");
+        assertTrue(fourSql.sql().contains("entity_spawn_rowid = ANY(?::int[])"), fourSql.sql());
         String fourBlockCte = extractCteBody(fourSql.sql(), "hp_block_arm2_hits");
         assertTrue(fourBlockCte.contains("FROM unnest(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::int[]) AS p(t, rid, p_wid, gx, gz) INNER JOIN hp_block b ON b.wid = p.p_wid AND b.grid_x = p.gx AND b.grid_z = p.gz AND b.rowid = p.rid AND b.time BETWEEN p.t - 1 AND p.t + 1"),
                 fourBlockCte);
@@ -498,11 +561,118 @@ class PostgresLateralAndArm2LookupTest {
         assertEquals(4, loads.get());
     }
 
+    @Test
+    void nearestPriorCursorAnchoringAndResidualOffsetSqlWorkAcrossJumps() throws SQLException {
+        long gen = 77L;
+        int pageSize = 8;
+        int branch = 0;
+        long t1 = 1_795_000_000L;
+        long t1250 = 1_791_000_000L;
+        long t1257 = 1_790_919_726L;
+
+        LookupCursor c1 = new LookupCursor(1, pageSize, t1, 0, 100L, true, 10_000L, branch);
+        LookupCursor c1250 = new LookupCursor(1250, pageSize, t1250, 0, 50L, true, 20_000L, branch);
+        LookupCursor c1257 = new LookupCursor(1257, pageSize, t1257, 0, 42L, true, 20_000L, branch);
+
+        LookupSession s1 = new LookupSession((StandardLookupRequest) null, new Long[] { 0L, 0L, 0L, 1L, 10_000L }, c1);
+        LookupSession s1250 = new LookupSession((StandardLookupRequest) null, new Long[] { 0L, 0L, 0L, 1L, 20_000L }, c1250);
+        LookupSession s1257 = new LookupSession((StandardLookupRequest) null, new Long[] { 0L, 0L, 0L, 1L, 20_000L }, c1257);
+
+        List<Lookup.CountMilestone> sparseMilestones = List.of(
+                new Lookup.CountMilestone(t1 - 86_400L, 108L),
+                new Lookup.CountMilestone(t1 - 7L * 86_400L, 573L),
+                new Lookup.CountMilestone(t1 - 30L * 86_400L, 2_881L));
+
+        StandardLookupThread.recordHistoryCursor("player-jump", gen, null, s1, c1, pageSize, branch, sparseMilestones);
+        StandardLookupThread.recordHistoryCursor("player-jump", gen, s1, s1250, c1250, pageSize, branch);
+        StandardLookupThread.recordHistoryCursor("player-jump", gen, s1250, s1257, c1257, pageSize, branch);
+
+        // Exact next page 1257 -> 1258 -> residualOffset = 0
+        StandardLookupThread.CursorAnchor adjacent = StandardLookupThread.resolveNearestPriorCursor(
+                "player-jump", gen, s1257, 1258, pageSize, branch);
+        assertSame(c1257, adjacent.cursor());
+        assertEquals(0, adjacent.residualOffset());
+
+        // Non-adjacent jump 1257 -> 1300 -> anchors at c1257 with residualOffset = (1300 - 1 - 1257) * 8 = 336!
+        StandardLookupThread.CursorAnchor jump1300 = StandardLookupThread.resolveNearestPriorCursor(
+                "player-jump", gen, s1257, 1300, pageSize, branch);
+        assertSame(c1257, jump1300.cursor());
+        assertEquals(336, jump1300.residualOffset());
+
+        // Milestones survive across page flips in the same session
+        List<Lookup.CountMilestone> resolvedMilestones = StandardLookupThread.resolveHistoryMilestones(
+                "player-jump", gen, s1257, pageSize, branch);
+        assertEquals(sparseMilestones, resolvedMilestones);
+
+        // selectCursorAnchor keeps c1257 for 1257 -> 1300, but skips c1 on cold 1 -> 1300 when 30d milestone skips narrow probes
+        long skipAbove = Lookup.resolveSkipProbeAbove(resolvedMilestones, 10_392L + 9L);
+        assertEquals(t1 - 30L * 86_400L, skipAbove);
+        assertSame(jump1300, StandardLookupThread.selectCursorAnchor(jump1300, 10_392L, skipAbove));
+        StandardLookupThread.CursorAnchor coldFromPage1 = new StandardLookupThread.CursorAnchor(c1, 10_384);
+        assertEquals(null, StandardLookupThread.selectCursorAnchor(coldFromPage1, 10_392L, skipAbove));
+
+        // SQL with cursor + cursorOffset=336 + limitCount=9 emits armLimit=345 and outer LIMIT 9 OFFSET 336
+        EntityLookupContext emptyCtx = EntityLookupContext.reusable(Set.of(), Set.of(), List.of());
+        LookupRaw.LookupPlan anchoredPlan = buildPlan(PG, List.of(), SINGLE_CELL_RADIUS, emptyCtx,
+                t1257 - 86_400L, 0L, 10_392, 9, true, LookupRaw.QueryMode.ROWS, c1257, 336, LookupRollbackState.ANY);
+        assertTrue(anchoredPlan.isTwoStepHydration());
+        LookupRaw.BoundSql anchoredSql = anchoredPlan.primarySql;
+        assertPlaceholderCountMatches(anchoredSql);
+        assertTrue(anchoredSql.sql().contains("(time, rowid) < (?, ?)"), anchoredSql.sql());
+        assertTrue(anchoredSql.sql().endsWith("ORDER BY time DESC, tbl DESC, id DESC LIMIT ? OFFSET ?"), anchoredSql.sql());
+        assertEquals(9, anchoredSql.parameters().get(anchoredSql.parameters().size() - 2));
+        assertEquals(336, anchoredSql.parameters().get(anchoredSql.parameters().size() - 1));
+        assertTrue(anchoredSql.parameters().contains(345L), "Union arms must use armLimit = residualOffset + limitCount = 345");
+    }
+
+    @Test
+    void countMilestonesSkipInsufficientNarrowProbesOnSparseBaseWithoutRegressingBusyBase() throws SQLException {
+        long anchor = 1_795_000_000L;
+        List<Lookup.TimeSlice> slices = Lookup.steppedCountSlices(0L, 0L, anchor, false);
+
+        // Sparse base (xianerxiancheng): 24h=108, 7d=+465 (573), 30d=+2308 (2881), 180d hits cap (>10,000)
+        List<Lookup.CountMilestone> sparseMilestones = new ArrayList<>();
+        AtomicInteger sparseIdx = new AtomicInteger();
+        Lookup.CountResult sparseRes = Lookup.executeSteppedCount(slices, LookupRaw.COUNT_CAP, 2_000L,
+                (slice, remainingCap, timeoutSeconds) -> switch (sparseIdx.incrementAndGet()) {
+                    case 1 -> 108L;
+                    case 2 -> 465L;
+                    case 3 -> 2_308L;
+                    default -> remainingCap;
+                }, true, sparseMilestones);
+        assertTrue(sparseRes.lowerBound());
+        assertEquals(3, sparseMilestones.size(), "Cap-hitting 180d slice must NOT be recorded as an exact milestone");
+        assertEquals(new Lookup.CountMilestone(anchor - 86_400L, 108L), sparseMilestones.get(0));
+        assertEquals(new Lookup.CountMilestone(anchor - 7L * 86_400L, 573L), sparseMilestones.get(1));
+        assertEquals(new Lookup.CountMilestone(anchor - 30L * 86_400L, 2_881L), sparseMilestones.get(2));
+
+        // Cold jump to Page 1300 (requiredRows = 10,401) -> skips 24h, 7d, 30d and starts directly at 180d!
+        long skipAbove = Lookup.resolveSkipProbeAbove(sparseMilestones, 10_401L);
+        assertEquals(anchor - 30L * 86_400L, skipAbove);
+        long[] probesFor1300 = Lookup.steppedProbeStarts(anchor, 0L, false, skipAbove);
+        assertArrayEquals(new long[] { anchor - 180L * 86_400L }, probesFor1300);
+
+        // Busy base (CoordC): 24h hits cap immediately -> 0 exact milestones -> still starts at 24h!
+        List<Lookup.CountMilestone> busyMilestones = new ArrayList<>();
+        Lookup.executeSteppedCount(slices, LookupRaw.COUNT_CAP, 2_000L,
+                (slice, remainingCap, timeoutSeconds) -> remainingCap, true, busyMilestones);
+        assertTrue(busyMilestones.isEmpty());
+        assertEquals(0L, Lookup.resolveSkipProbeAbove(busyMilestones, 10_401L));
+        long[] probesForBusy = Lookup.steppedProbeStarts(anchor, 0L, false, 0L);
+        assertEquals(anchor - 86_400L, probesForBusy[0]);
+    }
+
     private static LookupRaw.BoundSql buildSql(DatabaseType type, List<Integer> actions, Integer[] radius,
             EntityLookupContext entityContext, long startTime, long endTime, int offset, int limit,
             boolean lookup, LookupRaw.QueryMode mode, LookupCursor cursor, LookupRollbackState rollbackState) throws SQLException {
-        return buildSqlWithFilters(type, List.of(), List.of(), actions, EntityActionFilter.DEFAULT,
-                radius, entityContext, startTime, endTime, offset, limit, lookup, mode, cursor, rollbackState, null);
+        return buildPlan(type, actions, radius, entityContext, startTime, endTime, offset, limit, lookup, mode, cursor, 0, rollbackState).primarySql;
+    }
+
+    private static LookupRaw.LookupPlan buildPlan(DatabaseType type, List<Integer> actions, Integer[] radius,
+            EntityLookupContext entityContext, long startTime, long endTime, int offset, int limit,
+            boolean lookup, LookupRaw.QueryMode mode, LookupCursor cursor, int cursorOffset, LookupRollbackState rollbackState) throws SQLException {
+        return buildPlanWithFilters(type, List.of(), List.of(), actions, EntityActionFilter.DEFAULT,
+                radius, entityContext, startTime, endTime, offset, limit, lookup, mode, cursor, cursorOffset, rollbackState, null);
     }
 
     private static LookupRaw.BoundSql buildSqlWithFilters(DatabaseType type, List<String> checkUsers,
@@ -510,11 +680,20 @@ class PostgresLateralAndArm2LookupTest {
             EntityLookupContext entityContext, long startTime, long endTime, int offset, int limit,
             boolean lookup, LookupRaw.QueryMode mode, LookupCursor cursor, LookupRollbackState rollbackState,
             LookupRaw.RolledBackTimeBounds rolledBackBounds) throws SQLException {
+        return buildPlanWithFilters(type, checkUsers, restrictList, actions, entityActionFilter, radius,
+                entityContext, startTime, endTime, offset, limit, lookup, mode, cursor, 0, rollbackState, rolledBackBounds).primarySql;
+    }
+
+    private static LookupRaw.LookupPlan buildPlanWithFilters(DatabaseType type, List<String> checkUsers,
+            List<Object> restrictList, List<Integer> actions, EntityActionFilter entityActionFilter, Integer[] radius,
+            EntityLookupContext entityContext, long startTime, long endTime, int offset, int limit,
+            boolean lookup, LookupRaw.QueryMode mode, LookupCursor cursor, int cursorOffset, LookupRollbackState rollbackState,
+            LookupRaw.RolledBackTimeBounds rolledBackBounds) throws SQLException {
         boolean restrictWorld = radius != null;
         int explicitWorldId = restrictWorld ? 1 : 0;
         LookupRaw.QueryOptions options = LookupRaw.QueryOptions.rows(
-                mode, offset, limit, restrictWorld, lookup, null, rollbackState, cursor, explicitWorldId, null, rolledBackBounds);
-        return LookupRaw.buildLookupSql(
+                mode, offset, limit, restrictWorld, lookup, null, rollbackState, cursor, cursorOffset, explicitWorldId, null, rolledBackBounds);
+        return LookupRaw.buildLookupPlan(
                 null, null, List.of(), checkUsers, restrictList, Collections.emptyMap(), List.of(),
                 actions, entityActionFilter, List.of(), entityContext, null, radius,
                 startTime, endTime, options, PREFIX, type);

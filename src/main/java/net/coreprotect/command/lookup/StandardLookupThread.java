@@ -332,20 +332,23 @@ public class StandardLookupThread implements Runnable {
                     boolean checkRows = true;
                     List<LookupSummaryRow> summaryRows = null;
                     int branch = LookupRaw.resolveLookupBranch(actions, entityContainerId, true);
-                    LookupCursor previousCursor = previousSession != null ? previousSession.cursor : null;
                     LookupCursor activeCursor = null;
-                    if (outputMode == LookupOutputMode.DETAIL && page > 1) {
-                        if (previousCursor != null
-                                && page == previousCursor.getNextPage()
-                                && displayResults == previousCursor.getPageSize()
-                                && previousCursor.getLookupBranch() == branch) {
-                            activeCursor = previousCursor;
-                        }
-                        else if (previousSession != null) {
-                            activeCursor = resolveHistoryCursor(identity, sessionGeneration, previousSession, page, displayResults, branch);
+                    int activeCursorOffset = 0;
+                    long skipProbeAtOrAbove = 0L;
+                    if (outputMode == LookupOutputMode.DETAIL && page > 1 && previousSession != null) {
+                        List<Lookup.CountMilestone> cachedMilestones = resolveHistoryMilestones(
+                                identity, sessionGeneration, previousSession, displayResults, branch);
+                        skipProbeAtOrAbove = Lookup.resolveSkipProbeAbove(cachedMilestones, pageStart + displayResults + 1L);
+                        CursorAnchor candidateAnchor = resolveNearestPriorCursor(
+                                identity, sessionGeneration, previousSession, page, displayResults, branch);
+                        CursorAnchor selectedAnchor = selectCursorAnchor(candidateAnchor, pageStart, skipProbeAtOrAbove);
+                        if (selectedAnchor != null) {
+                            activeCursor = selectedAnchor.cursor();
+                            activeCursorOffset = selectedAnchor.residualOffset();
                         }
                     }
                     LookupCursor cursor = activeCursor;
+                    List<Lookup.CountMilestone> capturedMilestones = null;
 
                     if (cursor != null && cursor.getTotalRows() >= 0L) {
                         rowData = previousSession.rowCounts();
@@ -382,7 +385,7 @@ public class StandardLookupThread implements Runnable {
                         lookupPage = Lookup.detailPage(statement, player, uuidList, userList, blockList, excludedBlocks,
                                 excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData,
                                 timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState,
-                                activeCursor, scopedWorldId, page, sharedEntitySpawnCache);
+                                activeCursor, activeCursorOffset, scopedWorldId, page, sharedEntitySpawnCache, skipProbeAtOrAbove);
                         long pageFloor = lookupPage.getTotalRows();
                         long pageEndRows = pageStart + lookupPage.getRows().size();
                         boolean emptyOutOfRange = lookupPage.getRows().isEmpty() && pageStart > 0L;
@@ -396,6 +399,7 @@ public class StandardLookupThread implements Runnable {
                         final Long[] countRowData = rowData;
                         final boolean countRestrictWorld = restrict_world;
                         final int countScopedWorldId = scopedWorldId;
+                        final List<Lookup.CountMilestone> pageMilestones = isPostgres ? new ArrayList<>(6) : null;
                         DetailTotalResolution resolution = resolveDetailTotalCount(
                                 isPostgres,
                                 cursor != null,
@@ -407,13 +411,16 @@ public class StandardLookupThread implements Runnable {
                                 () -> Lookup.countLookupRowsForPagination(statement, player, uuidList, countUsers, blockList, excludedBlocks,
                                         excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext, countLocation, radius,
                                         countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId,
-                                        sharedEntitySpawnCache),
+                                        sharedEntitySpawnCache, pageMilestones),
                                 pageTailCursor != null
                                         ? remainingCap -> Lookup.countLookupRowsAfterCursor(statement, player, uuidList, countUsers, blockList,
                                                 excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext,
                                                 countLocation, radius, timeStart, timeEnd, countRestrictWorld, true, entityContainerId,
                                                 rollbackState, countScopedWorldId, pageTailCursor, remainingCap, sharedEntitySpawnCache)
                                         : null);
+                        if (pageMilestones != null && !pageMilestones.isEmpty()) {
+                            capturedMilestones = pageMilestones;
+                        }
                         rows = resolution.rows();
                         totalRowsLowerBound = resolution.lowerBound();
                         if (isPostgres) {
@@ -544,7 +551,7 @@ public class StandardLookupThread implements Runnable {
                         if (!senderConnection.isConnected()) {
                             return;
                         }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId);
+                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
                         claim.close();
                         String totalBadge = LocalizedNames.isChineseMode()
                                 ? Color.GREY + " (" + (totalRowsLowerBound ? formatCountLowerBound(rows) + " 条" : "共 " + formatCount(rows) + " 条") + ")"
@@ -874,7 +881,7 @@ public class StandardLookupThread implements Runnable {
                         if (!senderConnection.isConnected()) {
                             return;
                         }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId);
+                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
                         claim.close();
                         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
                     }
@@ -882,7 +889,7 @@ public class StandardLookupThread implements Runnable {
                         if (!senderConnection.isConnected()) {
                             return;
                         }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId);
+                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
                         claim.close();
                         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS));
                     }
@@ -951,6 +958,11 @@ public class StandardLookupThread implements Runnable {
     }
 
     private void saveSession(int scopedWorldId, Long[] rowData, LookupCursor cursor, Integer entityContainerId) {
+        saveSession(scopedWorldId, rowData, cursor, entityContainerId, null);
+    }
+
+    private void saveSession(int scopedWorldId, Long[] rowData, LookupCursor cursor, Integer entityContainerId,
+            List<Lookup.CountMilestone> countMilestones) {
         if (!senderConnection.isConnected()) {
             return;
         }
@@ -975,7 +987,8 @@ public class StandardLookupThread implements Runnable {
             ConfigHandler.lookupSessions.put(name, session);
             ConfigHandler.lookupType.put(name, LookupSession.STANDARD_LOOKUP);
             recordHistoryCursor(name, sessionGeneration, previousSession, session, cursor,
-                    request.pageSize, LookupRaw.resolveLookupBranch(request.filters.actions, entityContainerId, true));
+                    request.pageSize, LookupRaw.resolveLookupBranch(request.filters.actions, entityContainerId, true),
+                    countMilestones);
             if (request.filters.actions.contains(LookupActions.INSPECT_CONTAINER)) {
                 if (entityContainerId != null) {
                     ConfigHandler.lookupEntityContainer.put(name, entityContainerId);
@@ -985,6 +998,9 @@ public class StandardLookupThread implements Runnable {
                 }
             }
         });
+    }
+
+    public record CursorAnchor(LookupCursor cursor, int residualOffset) {
     }
 
     public static LookupCursor resolveHistoryCursor(String identity, long generation, LookupSession previousSession,
@@ -1001,8 +1017,91 @@ public class StandardLookupThread implements Runnable {
         }
     }
 
+    public static CursorAnchor resolveNearestPriorCursor(String identity, long generation, LookupSession previousSession,
+            int targetPage, int pageSize, int branch) {
+        if (previousSession == null || targetPage <= 1 || pageSize <= 0) {
+            return null;
+        }
+        LookupCursor best = null;
+        LookupCursor previousCursor = previousSession.cursor;
+        if (isEligiblePriorCursor(previousCursor, targetPage, pageSize, branch)) {
+            if (previousCursor.getNextPage() == targetPage) {
+                return new CursorAnchor(previousCursor, 0);
+            }
+            best = previousCursor;
+        }
+        if (identity != null && !identity.isEmpty()) {
+            synchronized (CURSOR_HISTORY) {
+                PageCursorHistory history = CURSOR_HISTORY.get(identity);
+                if (history != null && history.matches(generation, previousSession, pageSize, branch)) {
+                    LookupCursor exact = history.cursorForTargetPage(targetPage);
+                    if (exact != null) {
+                        return new CursorAnchor(exact, 0);
+                    }
+                    LookupCursor nearest = history.nearestPriorCursor(targetPage);
+                    if (nearest != null && (best == null || nearest.getPage() > best.getPage())) {
+                        best = nearest;
+                    }
+                }
+            }
+        }
+        if (best == null) {
+            return null;
+        }
+        long skipRows = ((long) targetPage - 1L - best.getPage()) * (long) pageSize;
+        if (skipRows < 0L || skipRows > Integer.MAX_VALUE) {
+            return null;
+        }
+        return new CursorAnchor(best, (int) skipRows);
+    }
+
+    public static CursorAnchor selectCursorAnchor(CursorAnchor candidate, long pageStart, long skipProbeAtOrAbove) {
+        if (candidate == null) {
+            return null;
+        }
+        if (candidate.residualOffset() == 0) {
+            return candidate;
+        }
+        if (skipProbeAtOrAbove <= 0L
+                || candidate.cursor().getTime() <= skipProbeAtOrAbove
+                || candidate.residualOffset() <= pageStart / 2L) {
+            return candidate;
+        }
+        return null;
+    }
+
+    public static List<Lookup.CountMilestone> resolveHistoryMilestones(String identity, long generation,
+            LookupSession previousSession, int pageSize, int branch) {
+        if (identity == null || identity.isEmpty() || previousSession == null) {
+            return Collections.emptyList();
+        }
+        long now = System.currentTimeMillis();
+        synchronized (CURSOR_HISTORY) {
+            PageCursorHistory history = CURSOR_HISTORY.get(identity);
+            if (history == null || history.expiresAtMillis <= now
+                    || !history.matches(generation, previousSession, pageSize, branch)) {
+                return Collections.emptyList();
+            }
+            return history.countMilestones;
+        }
+    }
+
+    private static boolean isEligiblePriorCursor(LookupCursor cursor, int targetPage, int pageSize, int branch) {
+        return cursor != null
+                && cursor.getPage() >= 1
+                && cursor.getPage() < targetPage
+                && cursor.getPageSize() == pageSize
+                && cursor.getLookupBranch() == branch;
+    }
+
     public static void recordHistoryCursor(String identity, long generation, LookupSession previousSession,
             LookupSession newSession, LookupCursor nextCursor, int pageSize, int branch) {
+        recordHistoryCursor(identity, generation, previousSession, newSession, nextCursor, pageSize, branch, null);
+    }
+
+    public static void recordHistoryCursor(String identity, long generation, LookupSession previousSession,
+            LookupSession newSession, LookupCursor nextCursor, int pageSize, int branch,
+            List<Lookup.CountMilestone> countMilestones) {
         if (identity == null || newSession == null) {
             return;
         }
@@ -1012,7 +1111,7 @@ public class StandardLookupThread implements Runnable {
                 history = new PageCursorHistory(generation, pageSize, branch);
                 CURSOR_HISTORY.put(identity, history);
             }
-            history.advance(newSession, nextCursor);
+            history.advance(newSession, nextCursor, countMilestones);
         }
     }
 
@@ -1186,6 +1285,8 @@ public class StandardLookupThread implements Runnable {
         private final int pageSize;
         private final int branch;
         private LookupSession currentSession;
+        private long expiresAtMillis;
+        private List<Lookup.CountMilestone> countMilestones = Collections.emptyList();
         private final Map<Integer, LookupCursor> cursorsByTargetPage = new LinkedHashMap<>(16, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Integer, LookupCursor> eldest) {
@@ -1197,6 +1298,7 @@ public class StandardLookupThread implements Runnable {
             this.generation = generation;
             this.pageSize = pageSize;
             this.branch = branch;
+            this.expiresAtMillis = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
         }
 
         private boolean matches(long expectedGeneration, LookupSession expectedSession, int expectedPageSize, int expectedBranch) {
@@ -1206,10 +1308,14 @@ public class StandardLookupThread implements Runnable {
                     && this.branch == expectedBranch;
         }
 
-        private void advance(LookupSession newSession, LookupCursor nextCursor) {
+        private void advance(LookupSession newSession, LookupCursor nextCursor, List<Lookup.CountMilestone> newMilestones) {
             this.currentSession = newSession;
+            this.expiresAtMillis = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
             if (nextCursor != null && nextCursor.getPageSize() == pageSize && nextCursor.getLookupBranch() == branch) {
                 cursorsByTargetPage.put(Integer.valueOf(nextCursor.getNextPage()), nextCursor);
+            }
+            if (newMilestones != null && !newMilestones.isEmpty()) {
+                this.countMilestones = Collections.unmodifiableList(new ArrayList<>(newMilestones));
             }
         }
 
@@ -1221,6 +1327,17 @@ public class StandardLookupThread implements Runnable {
                 return cursor;
             }
             return null;
+        }
+
+        private LookupCursor nearestPriorCursor(int targetPage) {
+            LookupCursor best = null;
+            for (LookupCursor cursor : cursorsByTargetPage.values()) {
+                if (isEligiblePriorCursor(cursor, targetPage, pageSize, branch)
+                        && (best == null || cursor.getPage() > best.getPage())) {
+                    best = cursor;
+                }
+            }
+            return best;
         }
     }
 
