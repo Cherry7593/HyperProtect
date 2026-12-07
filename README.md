@@ -8,7 +8,7 @@
   <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a" alt="Modrinth Downloads" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
-  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.3-orange" alt="Paper & Folia 1.21-26.3" />
+  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ---
 
-**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.3** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
+**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
 
 > **100% Feature Parity with CoreProtect**: HyperProtect retains **every** CoreProtect logging, inspection, lookup, rollback, restore, preview, purge, WorldEdit/FAWE integration, command (`/co`, `/core`, `/coreprotect`, `/hp`), permission (`coreprotect.*` & `hyperprotect.*`), and `CoreProtectAPI` feature — **no gameplay or logging features are removed**. High-noise loggers (such as hopper transfers, chat, commands, sessions, leaf decay, growth, and liquid flow) remain fully built-in and are simply toggled off by default in `config.yml` for cleaner out-of-the-box performance; you can re-enable any of them at any time. *(Only legacy embedded SQLite is retired in favor of production-grade PostgreSQL / TimescaleDB / MySQL.)*
 >
@@ -29,7 +29,7 @@
 - **Complete CoreProtect Drop-in Compatibility**: Keeps `provides: [CoreProtect]`, `net.coreprotect.CoreProtectAPI`, all `/co` & `/hp` commands, and `coreprotect.*` + `hyperprotect.*` permissions so third-party plugins work without modification.
 - **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, instant `drop_chunks` purge), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
 - **High-Throughput, Low-Footprint Pipeline**: Lock-free MPSC queue with bounded disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
-- **Paper & Folia 1.21–26.3 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.3 block/entity coverage.
+- **Paper & Folia 1.21–26.4 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4 block/entity coverage.
 - **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine** custom blocks, furniture, items, and localized names, plus **WorldEdit / FAWE** logging.
 - **Smart Defaults & `x9999` Coalescing**: Optional `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, plus classic `#tnt`/`#creeper`/`#bed` explosion attribution.
 - **Online CoreProtect Migration**: Built-in `/hp migrate` streams legacy CoreProtect MySQL databases directly into PostgreSQL/TimescaleDB with checkpoint resume and optional noise filtering.
@@ -67,7 +67,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 ## Requirements & Quick Start
 
-- **Server**: Paper, Purpur, or Folia **1.21 – 26.3**
+- **Server**: Paper, Purpur, or Folia **1.21 – 26.4**
 - **Java**: **Java 21+** runtime
 - **Database**: **PostgreSQL 17 + TimescaleDB** (recommended), **PostgreSQL 17**, or **MySQL 8+**
 
@@ -92,7 +92,7 @@ postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
-**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.3:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
+**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.4:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
 
 ## Commands & Inspector
 
@@ -124,7 +124,7 @@ mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ```
 
 - **CI**: Every push and pull request to `main` is verified via [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml).
-- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.3`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
+- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.4`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
 
 ## License
 

@@ -8,7 +8,7 @@
   <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a" alt="Modrinth Downloads" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
-  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.3-orange" alt="Paper & Folia 1.21-26.3" />
+  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ---
 
-**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.3** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
+**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
 > **与 CoreProtect 功能 100% 完全一致（只增不减）**：HyperProtect 完整保留了 CoreProtect 的**全部**日志记录、检查器、查询、回滚、还原、预览、清理、WorldEdit/FAWE 联动、命令（`/co`、`/core`、`/coreprotect`、`/hp`）、权限节点（同时兼容 `coreprotect.*` 与 `hyperprotect.*`）以及 `CoreProtectAPI` 接口——**没有任何功能缺失**。为了开箱即用的生产性能，部分高噪声记录项（如漏斗传输、聊天、命令、进退服、树叶腐烂、植物生长、水流等）仅在默认配置中设为关闭，相关功能均完整保留，随时可在 `config.yml` 中一键重新开启。*（仅移除了不适合生产环境的旧版嵌入式 SQLite，统一采用 PostgreSQL / TimescaleDB / MySQL。）*
 >
@@ -29,7 +29,7 @@
 - **100% 无缝替代 CoreProtect**：保留 `provides: [CoreProtect]`、`net.coreprotect.CoreProtectAPI`、所有 `/co` 与 `/hp` 命令及 `coreprotect.*` / `hyperprotect.*` 权限，所有依赖 CoreProtectAPI 的第三方插件可直接无缝联动。
 - **现代高性能存储引擎**：原生支持 **PostgreSQL 17 + TimescaleDB**（Hypercore 列式压缩、128×128 空间网格索引、追加写事件表配合独立 `hp_rollback_state`、`drop_chunks` 秒级清理）、**PostgreSQL 17** 原生分区表，以及 **MySQL 8+** 兼容。
 - **高吞吐低占用写入管线**：无锁 MPSC 队列与有界磁盘溢出缓冲、按堆内存自适应的预算管理（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批量写入、LZ4 二进制编码与 SHA-256 元数据/头颅去重。
-- **Paper 与 Folia 1.21–26.3 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.3 全部方块与实体。
+- **Paper 与 Folia 1.21–26.4 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.4 全部方块与实体。
 - **零 NMS CraftEngine 与 WorldEdit 联动**：软依赖支持 **CraftEngine** 自定义方块、家具、物品及本地化中文名称，完整兼容 **WorldEdit / FAWE** 操作记录。
 - **智能默认配置与 `x9999` 容器合并**：默认开启生产级防刷屏策略，支持红石机器容器高频交互 `x9999` 智能合并（贵重/带 NBT/自定义物品保持精确逐条记录），保留经典 `#tnt` / `#creeper` / `#bed` 爆炸归因。
 - **在线无痛迁移工具**：内置 `/hp migrate`，可将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB，支持断点续传与可选噪声过滤。
@@ -67,7 +67,7 @@
 
 ## 运行要求与快速开始
 
-- **服务端**：Paper、Purpur 或 Folia **1.21 – 26.3**
+- **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4**
 - **Java 运行环境**：**Java 21+**
 - **数据库**：**PostgreSQL 17 + TimescaleDB**（推荐）、**PostgreSQL 17** 或 **MySQL 8+**
 
@@ -92,7 +92,7 @@ postgresql-password: "" # 或通过环境变量 HYPERPROTECT_PG_PASSWORD 注入
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
-**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.3：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
+**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.4：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
 
 ## 常用命令与检查器
 
@@ -124,7 +124,7 @@ mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 ```
 
 - **CI**：每次向 `main` 分支提交或发起 PR 都会通过 [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml) 自动编译与测试。
-- **自动发版**：推送版本标签（例如 `v26.12.3`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
+- **自动发版**：推送版本标签（例如 `v26.12.4`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
 
 ## 开源协议
 
