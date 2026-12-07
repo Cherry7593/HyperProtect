@@ -501,6 +501,133 @@ class PostgresCoreProtectApiQueryTest {
         assertEquals((int) (now - 7L * 86_400L), observedCheckTimes.get(1));
     }
 
+    @Test
+    void blockApiPerformLookupExecutesSingleQueryWithoutSteppedProbing() throws Exception {
+        ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+        ConfigHandler.prefix = "hp_";
+        boolean prevApiEnabled = net.coreprotect.config.Config.getGlobal().API_ENABLED;
+        var prevReadOnlyDs = ConfigHandler.readOnlyHikariDataSource;
+        Integer prevWorldId = ConfigHandler.worlds.put("world", 1);
+        try {
+            net.coreprotect.config.Config.getGlobal().API_ENABLED = true;
+            List<String> executedSqls = new java.util.ArrayList<>();
+            Connection recordingConn = recordingEmptyQueryConnection(executedSqls);
+            com.zaxxer.hikari.HikariDataSource mockDs = org.mockito.Mockito.mock(com.zaxxer.hikari.HikariDataSource.class);
+            org.mockito.Mockito.when(mockDs.isClosed()).thenReturn(false);
+            org.mockito.Mockito.when(mockDs.getConnection()).thenReturn(recordingConn);
+            ConfigHandler.readOnlyHikariDataSource = mockDs;
+
+            World world = (World) Proxy.newProxyInstance(
+                    World.class.getClassLoader(),
+                    new Class<?>[] { World.class },
+                    (proxy, method, args) -> "getName".equals(method.getName()) ? "world" : defaultReturn(method.getReturnType()));
+            org.bukkit.block.Block block = (org.bukkit.block.Block) Proxy.newProxyInstance(
+                    org.bukkit.block.Block.class.getClassLoader(),
+                    new Class<?>[] { org.bukkit.block.Block.class },
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getWorld" -> world;
+                        case "getX" -> 10;
+                        case "getY" -> 64;
+                        case "getZ" -> 20;
+                        default -> defaultReturn(method.getReturnType());
+                    });
+
+            List<String[]> rows = BlockAPI.performLookup(block, 0);
+            assertTrue(rows.isEmpty());
+            assertEquals(1, executedSqls.size(),
+                    "BlockAPI.performLookup(Block, 0) must execute SQL exactly ONCE (no 5x stepped probe): " + executedSqls);
+            assertTrue(executedSqls.get(0).contains("FROM hp_block WHERE"), executedSqls.get(0));
+        }
+        finally {
+            net.coreprotect.config.Config.getGlobal().API_ENABLED = prevApiEnabled;
+            ConfigHandler.readOnlyHikariDataSource = prevReadOnlyDs;
+            if (prevWorldId == null) {
+                ConfigHandler.worlds.remove("world");
+            }
+            else {
+                ConfigHandler.worlds.put("world", prevWorldId);
+            }
+        }
+    }
+
+    @Test
+    void lookupFilterSkipsSteppedProbingForUnboundedOrLargeLimitQueriesAndRetainsItForSmallLimits() throws Exception {
+        Class<?> filterClass = Class.forName("net.coreprotect.api.LookupFilter");
+        Class<?> readerClass = Class.forName("net.coreprotect.api.LookupFilter$TypedReader");
+        java.lang.reflect.Method fromTestOptions = filterClass.getDeclaredMethod(
+                "fromTestOptions", LookupOptions.class, Integer.class, Integer.class, java.util.Map.class);
+        fromTestOptions.setAccessible(true);
+        java.lang.reflect.Method getCheckTime = filterClass.getDeclaredMethod("getCheckTime");
+        getCheckTime.setAccessible(true);
+        java.lang.reflect.Method executeWithSteppedProbe = filterClass.getDeclaredMethod(
+                "executeWithSteppedProbe", Connection.class, filterClass, LookupOptions.class,
+                DatabaseType.class, long.class, readerClass, List.class);
+        executeWithSteppedProbe.setAccessible(true);
+
+        long now = 1_800_000_000L;
+
+        // 1. Default 10,000-cap query without explicit limit -> must execute ONCE directly with checkTime=0
+        LookupOptions noLimitOpts = LookupOptions.builder().location(mockLocation(10, 64, 20)).build();
+        Object noLimitFilter = fromTestOptions.invoke(null, noLimitOpts, null, 1, java.util.Collections.emptyMap());
+        List<Integer> noLimitCheckTimes = new java.util.ArrayList<>();
+        Object emptyReader = Proxy.newProxyInstance(
+                readerClass.getClassLoader(),
+                new Class<?>[] { readerClass },
+                (proxy, method, args) -> {
+                    if ("read".equals(method.getName())) {
+                        noLimitCheckTimes.add((Integer) getCheckTime.invoke(args[1]));
+                    }
+                    return null;
+                });
+        executeWithSteppedProbe.invoke(null, null, noLimitFilter, noLimitOpts,
+                DatabaseType.POSTGRESQL_TIMESCALEDB, now, emptyReader, new java.util.ArrayList<>());
+        assertEquals(List.of(0), noLimitCheckTimes,
+                "Unbounded LookupFilter without explicit small limit must run ONCE directly: " + noLimitCheckTimes);
+
+        // 2. Explicit large limit (> 256) -> must execute ONCE directly with checkTime=0
+        LookupOptions largeLimitOpts = LookupOptions.builder().location(mockLocation(10, 64, 20)).limit(0, 500).build();
+        Object largeLimitFilter = fromTestOptions.invoke(null, largeLimitOpts, null, 1, java.util.Collections.emptyMap());
+        List<Integer> largeCheckTimes = new java.util.ArrayList<>();
+        Object largeReader = Proxy.newProxyInstance(
+                readerClass.getClassLoader(),
+                new Class<?>[] { readerClass },
+                (proxy, method, args) -> {
+                    if ("read".equals(method.getName())) {
+                        largeCheckTimes.add((Integer) getCheckTime.invoke(args[1]));
+                    }
+                    return null;
+                });
+        executeWithSteppedProbe.invoke(null, null, largeLimitFilter, largeLimitOpts,
+                DatabaseType.POSTGRESQL_TIMESCALEDB, now, largeReader, new java.util.ArrayList<>());
+        assertEquals(List.of(0), largeCheckTimes,
+                "Explicit large limit (>256) must run ONCE directly: " + largeCheckTimes);
+
+        // 3. Explicit small limit (<= 256, boundary 256) -> still uses stepped probing
+        LookupOptions smallLimitOpts = LookupOptions.builder().location(mockLocation(10, 64, 20)).limit(0, 256).build();
+        Object smallLimitFilter = fromTestOptions.invoke(null, smallLimitOpts, null, 1, java.util.Collections.emptyMap());
+        List<Integer> smallCheckTimes = new java.util.ArrayList<>();
+        Object smallReader = Proxy.newProxyInstance(
+                readerClass.getClassLoader(),
+                new Class<?>[] { readerClass },
+                (proxy, method, args) -> {
+                    if ("read".equals(method.getName())) {
+                        smallCheckTimes.add((Integer) getCheckTime.invoke(args[1]));
+                        @SuppressWarnings("unchecked")
+                        List<String> out = (List<String>) args[3];
+                        for (int i = 0; i < 256; i++) {
+                            out.add("row-" + i);
+                        }
+                    }
+                    return null;
+                });
+        List<String> smallOut = new java.util.ArrayList<>();
+        executeWithSteppedProbe.invoke(null, null, smallLimitFilter, smallLimitOpts,
+                DatabaseType.POSTGRESQL_TIMESCALEDB, now, smallReader, smallOut);
+        assertEquals(256, smallOut.size());
+        assertEquals(List.of((int) (now - 86_400L)), smallCheckTimes,
+                "Explicit small limit (<=256) must still use stepped probing: " + smallCheckTimes);
+    }
+
     private static Connection recordingEmptyQueryConnection(List<String> preparedSqls) {
         java.sql.ResultSet emptyRs = (java.sql.ResultSet) Proxy.newProxyInstance(
                 java.sql.ResultSet.class.getClassLoader(),

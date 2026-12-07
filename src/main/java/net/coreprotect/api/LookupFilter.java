@@ -164,16 +164,19 @@ final class LookupFilter {
         return result;
     }
 
+    static final int STEPPED_PROBE_MAX_LIMIT = 256;
+
     static <R> void executeWithSteppedProbe(Connection connection, LookupFilter filter, LookupOptions selected,
             DatabaseType type, long nowSeconds, TypedReader<R> reader, List<R> result) throws Exception {
         int targetCount = filter.effectiveLimitCount();
         if (targetCount <= 0) {
             return;
         }
-        // For unbounded time-descending API lookups on PostgreSQL/TimescaleDB (startTime == 0),
-        // probe stepped recent windows (24h -> 7d -> 30d -> 180d -> full). Reaching targetCount rows
-        // within a recent window is mathematically guaranteed to be the exact global top-N.
-        if (type != null && type.isPostgreSQL() && filter.checkTime == 0) {
+        // Only apply stepped probing (24h -> 7d -> 30d -> 180d -> full) to explicit small paginated API queries
+        // (targetCount <= 256). Unbounded or large-limit queries (e.g. default 10,000 cap) execute ONCE directly
+        // so full-history reads never repeat SQL + Java hydration 5x.
+        if (type != null && type.isPostgreSQL() && filter.checkTime == 0
+                && filter.hasExplicitLimit() && targetCount <= STEPPED_PROBE_MAX_LIMIT) {
             long anchor = filter.checkEndTime != null ? filter.checkEndTime.longValue() : nowSeconds;
             for (long probeStart : Lookup.steppedProbeStarts(anchor, 0L, false)) {
                 List<R> probeResult = new ArrayList<>();

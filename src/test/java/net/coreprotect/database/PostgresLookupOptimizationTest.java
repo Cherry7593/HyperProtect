@@ -3,6 +3,7 @@ package net.coreprotect.database;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -1412,6 +1413,60 @@ class PostgresLookupOptimizationTest {
 
     @Test
     void snapshotBatchQueryPushesTimeBetweenForChunkPruningAndFallsBackCleanly() {
+        // 1. Exact paired (time, rowid) multi-row batch uses unnest for O(1) PRIMARY KEY (time, rowid) point lookups
+        LookupRaw.BoundSql paired = LookupRaw.buildSnapshotBatchQuery(
+                "container", 0, "rowid as id,time,\"user\",wid,x,y,z,type,meta_id,metadata as raw_metadata,data,amount,action,0 as rolled_back,0 as entity_spawn_rowid",
+                new long[] { 101L, 102L }, new long[] { 1_700_000_050L, 1_700_000_400L },
+                true, 1_699_000_000L, 1_701_000_000L, true, false,
+                PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(paired.sql().contains(
+                "FROM hp_container WHERE time BETWEEN ? AND ? AND (time, rowid) IN (SELECT * FROM unnest(?::bigint[], ?::bigint[]))"),
+                paired.sql());
+        // Tight batch bounds computed from per-row times, not wide snapshot bounds
+        assertEquals(1_700_000_050L, paired.parameters().get(0));
+        assertEquals(1_700_000_400L, paired.parameters().get(1));
+        LookupRaw.ArrayParam timesParam = assertInstanceOf(LookupRaw.ArrayParam.class, paired.parameters().get(2));
+        LookupRaw.ArrayParam idsParam = assertInstanceOf(LookupRaw.ArrayParam.class, paired.parameters().get(3));
+        assertEquals("int8", timesParam.sqlTypeName());
+        assertEquals("int8", idsParam.sqlTypeName());
+        assertArrayEquals(new Object[] { 1_700_000_050L, 1_700_000_400L }, timesParam.elements());
+        assertArrayEquals(new Object[] { 101L, 102L }, idsParam.elements());
+
+        // 2. Single-row paired (time, rowid) emits direct PK equality
+        LookupRaw.BoundSql singlePaired = LookupRaw.buildSnapshotBatchQuery(
+                "sign", 0, "rowid as id,time,\"user\",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,0 as rolled_back",
+                new long[] { 55L }, new long[] { 1_700_000_123L },
+                true, 1_700_000_100L, 1_700_000_200L, false, true,
+                PREFIX, DatabaseType.POSTGRESQL);
+        assertTrue(singlePaired.sql().contains("FROM hp_sign WHERE time = ? AND rowid = ?"), singlePaired.sql());
+        assertEquals(1_700_000_123L, singlePaired.parameters().get(0));
+        assertEquals(55L, singlePaired.parameters().get(1));
+
+        // 3. RollbackRowSnapshot preserves per-row (time, rowid) pairs sorted by (time, rowid) and separates untimed rows cleanly
+        net.coreprotect.model.rollback.RollbackRowSnapshot.Builder snapBuilder =
+                net.coreprotect.model.rollback.RollbackRowSnapshot.builder();
+        snapBuilder.record(net.coreprotect.model.rollback.RollbackUpdateTargets.BLOCK, 200L, 1_700_000_900L);
+        snapBuilder.record(net.coreprotect.model.rollback.RollbackUpdateTargets.BLOCK, 150L, 1_700_000_100L);
+        snapBuilder.record(net.coreprotect.model.rollback.RollbackUpdateTargets.BLOCK, 300L, -1L);
+        net.coreprotect.model.rollback.RollbackRowSnapshot snap = snapBuilder.build();
+        assertArrayEquals(new long[] { 150L, 200L, 300L }, snap.blockRowIds());
+        assertArrayEquals(new long[] { 150L, 200L }, snap.blockRows().timedRowIds());
+        assertArrayEquals(new long[] { 1_700_000_100L, 1_700_000_900L }, snap.blockRows().timedRowTimes());
+        assertArrayEquals(new long[] { 300L }, snap.blockRows().untimedRowIds());
+
+        List<LookupRaw.BoundSql> mixedQueries = LookupRaw.buildSnapshotQueries(
+                "block", 0, "rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back",
+                snap.blockRows(), snap.hasTimeBounds(), snap.minTime(), snap.maxTime(),
+                false, false, PREFIX, DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertEquals(2, mixedQueries.size(), "Timed and untimed rows must produce separate queries");
+        assertTrue(mixedQueries.get(0).sql().contains(
+                "time BETWEEN ? AND ? AND (time, rowid) IN (SELECT * FROM unnest(?::bigint[], ?::bigint[]))"),
+                mixedQueries.get(0).sql());
+        assertFalse(mixedQueries.get(1).sql().contains("time BETWEEN"),
+                "Untimed fallback query must not filter by timed rows' time bounds: " + mixedQueries.get(1).sql());
+        assertTrue(mixedQueries.get(1).sql().contains("WHERE rowid = ?"), mixedQueries.get(1).sql());
+
+        // 4. Legacy snapshot without per-row times keeps time BETWEEN + rowid = ANY fallback
         LookupRaw.BoundSql bounded = LookupRaw.buildSnapshotBatchQuery(
                 "block", 0, "rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back",
                 new long[] { 101L, 102L }, true, 1_700_000_000L, 1_700_000_500L, false, false,
@@ -1420,14 +1475,7 @@ class PostgresLookupOptimizationTest {
         assertEquals(1_700_000_000L, bounded.parameters().get(0));
         assertEquals(1_700_000_500L, bounded.parameters().get(1));
 
-        // Sign snapshot also includes time BETWEEN
-        LookupRaw.BoundSql boundedSign = LookupRaw.buildSnapshotBatchQuery(
-                "sign", 0, "rowid as id,time,\"user\",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8,0 as rolled_back",
-                new long[] { 55L }, true, 1_700_000_100L, 1_700_000_200L, false, true,
-                PREFIX, DatabaseType.POSTGRESQL);
-        assertTrue(boundedSign.sql().contains("FROM hp_sign WHERE time BETWEEN ? AND ? AND rowid = ?"), boundedSign.sql());
-
-        // Unknown time bounds fallback omits time BETWEEN
+        // 5. Unknown time bounds fallback omits time BETWEEN
         LookupRaw.BoundSql untimed = LookupRaw.buildSnapshotBatchQuery(
                 "block", 0, "rowid as id,time,\"user\",wid,x,y,z,action,type,data,meta_id,meta as raw_metadata,blockdata,0 as rolled_back",
                 new long[] { 101L, 102L }, false, 0L, 0L, false, false,

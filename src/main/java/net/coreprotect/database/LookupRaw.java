@@ -879,9 +879,8 @@ public class LookupRaw extends Queue {
                 List<?> signExcludes = !lookup ? List.copyOf(excludeList.keySet()) : List.of();
                 String columns = "rowid as id,time," + userColumn + ",wid,x,y,z,face,line_1,line_2,line_3,line_4,line_5,line_6,line_7,line_8"
                         + rolledBackExprForSign(rolledBackExpr, lookup);
-                for (long[] batchIds : sliceLongBatches(snapshot.signRowIds(), SNAPSHOT_BATCH_SIZE)) {
-                    BoundSql query = buildSnapshotBatchQuery("sign", 0, columns, batchIds,
-                            hasTimeBounds, minTime, maxTime, false, true, prefix, type);
+                for (BoundSql query : buildSnapshotQueries("sign", 0, columns, snapshot.signRows(),
+                        hasTimeBounds, minTime, maxTime, false, true, prefix, type)) {
                     try (ResultSet results = query.executeClosingStatement(statement, !lookup)) {
                         while (results.next()) {
                             long eventTime = results.getLong("time");
@@ -918,10 +917,10 @@ public class LookupRaw extends Queue {
                 String containerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
                 String entityContainerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",entity_spawn_rowid";
                 String itemCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,data as raw_metadata" : "data as metadata") + ",0 as data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                querySnapshotBatches(statement, "block", InventorySources.BLOCK, blockCols, snapshot.blockRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "container", InventorySources.CONTAINER, containerCols, snapshot.containerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
-                querySnapshotBatches(statement, "item", InventorySources.ITEM, itemCols, snapshot.itemRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "block", InventorySources.BLOCK, blockCols, snapshot.blockRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "container", InventorySources.CONTAINER, containerCols, snapshot.containerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "item", InventorySources.ITEM, itemCols, snapshot.itemRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 sortSnapshotRows(list, true);
                 return list;
             }
@@ -930,11 +929,11 @@ public class LookupRaw extends Queue {
                 boolean includeEntityContainers = entityContainerId != null || actionList.contains(LookupActions.CONTAINER);
                 if (entityContainerId == null) {
                     String containerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                    querySnapshotBatches(statement, "container", 0, containerCols, snapshot.containerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                    querySnapshotBatches(statement, "container", 0, containerCols, snapshot.containerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 }
                 if (includeEntityContainers) {
                     String entityContainerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",entity_spawn_rowid";
-                    querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                    querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 }
                 sortSnapshotRows(list, true);
                 return list;
@@ -942,13 +941,13 @@ public class LookupRaw extends Queue {
 
             if (itemOnlyQuery) {
                 String itemCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,data as raw_metadata" : "data as metadata") + ",0 as data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
-                querySnapshotBatches(statement, "item", 0, itemCols, snapshot.itemRowIds(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
+                querySnapshotBatches(statement, "item", 0, itemCols, snapshot.itemRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 sortSnapshotRows(list, false);
                 return list;
             }
 
             String blockCols = "rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + (deferMeta ? "meta_id,meta as raw_metadata" : "meta") + ",blockdata," + rolledBackExpr;
-            querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRowIds(), hasTimeBounds, minTime, maxTime, false, lookup, invalidRollbackActions, prefix, type, list);
+            querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRows(), hasTimeBounds, minTime, maxTime, false, lookup, invalidRollbackActions, prefix, type, list);
             sortSnapshotRows(list, false);
             return list;
         }
@@ -959,20 +958,99 @@ public class LookupRaw extends Queue {
     }
 
     /**
-     * Builds a single snapshot batch query. On PostgreSQL/TimescaleDB when {@code hasTimeBounds} is true,
-     * emits {@code time BETWEEN ? AND ? AND rowid = ANY(?::bigint[])} so partition/chunk pruning and
-     * {@code PRIMARY KEY (time, rowid)} apply without requiring a standalone {@code _rowid_idx}.
+     * Builds all snapshot batch queries for a single snapshot table. On PostgreSQL/TimescaleDB, timed rows
+     * are sliced in {@code (time, rowid)} order so every batch gets tight partition/chunk bounds and exact
+     * {@code PRIMARY KEY (time, rowid)} point lookups via {@code unnest}; any untimed rows fall back cleanly.
+     */
+    static List<BoundSql> buildSnapshotQueries(String baseTable, int tblValue, String columns,
+            RollbackRowSnapshot.TableRows rows, boolean hasTimeBounds, long minTime, long maxTime,
+            boolean hasTbl, boolean signQuery, TablePrefix prefix, DatabaseType type) {
+        if (rows == null || rows.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<BoundSql> queries = new ArrayList<>();
+        if (type != null && type.isPostgreSQL()) {
+            long[] timedIds = rows.timedRowIds();
+            long[] timedTimes = rows.timedRowTimes();
+            for (int start = 0; start < timedIds.length; start += SNAPSHOT_BATCH_SIZE) {
+                int end = Math.min(start + SNAPSHOT_BATCH_SIZE, timedIds.length);
+                long[] batchIds = Arrays.copyOfRange(timedIds, start, end);
+                long[] batchTimes = Arrays.copyOfRange(timedTimes, start, end);
+                queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, batchTimes,
+                        true, batchTimes[0], batchTimes[batchTimes.length - 1], hasTbl, signQuery, prefix, type));
+            }
+            for (long[] batchIds : sliceLongBatches(rows.untimedRowIds(), SNAPSHOT_BATCH_SIZE)) {
+                queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, null,
+                        false, 0L, 0L, hasTbl, signQuery, prefix, type));
+            }
+            return queries;
+        }
+        for (long[] batchIds : sliceLongBatches(rows.rowIds(), SNAPSHOT_BATCH_SIZE)) {
+            queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, null,
+                    hasTimeBounds, minTime, maxTime, hasTbl, signQuery, prefix, type));
+        }
+        return queries;
+    }
+
+    /**
+     * Builds a single snapshot batch query without per-row timestamps (legacy / untimed fallback).
      */
     static BoundSql buildSnapshotBatchQuery(String baseTable, int tblValue, String columns, long[] batchIds,
             boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl, boolean signQuery,
             TablePrefix prefix, DatabaseType type) {
+        return buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, null,
+                hasTimeBounds, minTime, maxTime, hasTbl, signQuery, prefix, type);
+    }
+
+    /**
+     * Builds a single snapshot batch query. On PostgreSQL/TimescaleDB when per-row {@code batchTimes} are
+     * available, emits {@code time BETWEEN ? AND ? AND (time, rowid) IN (SELECT * FROM unnest(?::bigint[], ?::bigint[]))}
+     * (or {@code time = ? AND rowid = ?} for a single row) so PostgreSQL performs partition/chunk pruning and
+     * O(1) point lookups on {@code PRIMARY KEY (time, rowid)} across all 5 snapshot tables. Falls back cleanly
+     * when a legacy snapshot lacks per-row timestamps.
+     */
+    static BoundSql buildSnapshotBatchQuery(String baseTable, int tblValue, String columns, long[] batchIds,
+            long[] batchTimes, boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl, boolean signQuery,
+            TablePrefix prefix, DatabaseType type) {
         SqlBuilder sb = new SqlBuilder();
         sb.append("SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(columns)
                 .append(" FROM ").append(prefix.table(baseTable)).append(" WHERE ");
-        if (type != null && type.isPostgreSQL() && hasTimeBounds && maxTime >= minTime) {
-            sb.append("time BETWEEN ? AND ? AND ").addLong(minTime).addLong(maxTime);
+        boolean usePairedLookup = false;
+        long pairMinTime = Long.MAX_VALUE;
+        long pairMaxTime = Long.MIN_VALUE;
+        if (type != null && type.isPostgreSQL() && batchTimes != null
+                && batchTimes.length == batchIds.length && batchIds.length > 0) {
+            boolean allValid = true;
+            for (long t : batchTimes) {
+                if (t < 0L) {
+                    allValid = false;
+                    break;
+                }
+                if (t < pairMinTime) {
+                    pairMinTime = t;
+                }
+                if (t > pairMaxTime) {
+                    pairMaxTime = t;
+                }
+            }
+            usePairedLookup = allValid;
         }
-        sb.appendLongList("rowid", batchIds, false, type);
+        if (usePairedLookup) {
+            if (batchIds.length == 1) {
+                sb.append("time = ? AND rowid = ?").addLong(batchTimes[0]).addLong(batchIds[0]);
+            }
+            else {
+                sb.append("time BETWEEN ? AND ? AND (time, rowid) IN (SELECT * FROM unnest(?::bigint[], ?::bigint[]))")
+                        .addLong(pairMinTime).addLong(pairMaxTime)
+                        .addLongArray(batchTimes).addLongArray(batchIds);
+            }
+        }
+        else {
+            if (type != null && type.isPostgreSQL() && hasTimeBounds && maxTime >= minTime) {
+                sb.append("time BETWEEN ? AND ? AND ").addLong(minTime).addLong(maxTime);
+            }
+            sb.appendLongList("rowid", batchIds, false, type);
+        }
         if (signQuery) {
             return useRollbackStateTable(type)
                     ? wrapWithRollbackStateJoin(sb.build(), ROLLBACK_TABLE_SIGN, "", prefix, type)
@@ -986,14 +1064,14 @@ public class LookupRaw extends Queue {
     }
 
     private static void querySnapshotBatches(Statement statement, String baseTable, int tblValue, String columns,
-            long[] rowIds, boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl, boolean lookup,
-            List<Integer> invalidRollbackActions, TablePrefix prefix, DatabaseType type, List<Object[]> out) throws Exception {
-        if (rowIds == null || rowIds.length == 0) {
+            RollbackRowSnapshot.TableRows rows, boolean hasTimeBounds, long minTime, long maxTime, boolean hasTbl,
+            boolean lookup, List<Integer> invalidRollbackActions, TablePrefix prefix, DatabaseType type,
+            List<Object[]> out) throws Exception {
+        if (rows == null || rows.isEmpty()) {
             return;
         }
-        for (long[] batchIds : sliceLongBatches(rowIds, SNAPSHOT_BATCH_SIZE)) {
-            BoundSql query = buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds,
-                    hasTimeBounds, minTime, maxTime, hasTbl, false, prefix, type);
+        for (BoundSql query : buildSnapshotQueries(baseTable, tblValue, columns, rows,
+                hasTimeBounds, minTime, maxTime, hasTbl, false, prefix, type)) {
             try (ResultSet results = query.executeClosingStatement(statement, !lookup)) {
                 while (results.next()) {
                     long eventTime = results.getLong("time");

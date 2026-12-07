@@ -19,7 +19,6 @@ import net.coreprotect.api.result.ContainerResult;
 import net.coreprotect.config.Config;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
-import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
@@ -88,15 +87,6 @@ public class BlockAPI {
             TablePrefix prefix = TablePrefix.current();
 
             try (QueryGuard.Permit ignored = QueryGuard.acquire()) {
-                if (type.isPostgreSQL() && checkTime == 0) {
-                    for (long probeStart : Lookup.steppedProbeStarts(nowSeconds, 0L, false)) {
-                        List<String[]> probed = readBlockCoordinateRows(connection, worldId, x, y, z,
-                                LookupFilter.clampToInt(probeStart), prefix, type);
-                        if (probed.size() >= QueryGuard.DEFAULT_API_MAX_ROWS) {
-                            return probed;
-                        }
-                    }
-                }
                 result.addAll(readBlockCoordinateRows(connection, worldId, x, y, z, checkTime, prefix, type));
             }
         }

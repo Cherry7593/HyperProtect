@@ -61,6 +61,7 @@ public final class PostgresSchema {
 
     public static final String MIGRATION_BLOCK_CHUNK_24H = "pg_opt_v1_block_chunk_24h";
     public static final String MIGRATION_DROP_ROWID_IDX = "pg_opt_v1_drop_rowid_idx";
+    public static final String MIGRATION_RESTORE_BLOCK_ROWID_IDX = "pg_opt_v1_restore_block_rowid_idx";
     public static final String MIGRATION_SKULL_PROFILE_IDX = "pg_opt_v1_skull_profile_idx";
     public static final String MIGRATION_GRID_COVERING_IDX = "pg_opt_v1_grid_covering_idx";
     public static final String MIGRATION_TRGM_MESSAGE_IDX = "pg_opt_v1_trgm_message_idx";
@@ -72,7 +73,7 @@ public final class PostgresSchema {
             "fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02";
 
     public static final List<String> ROWID_INDEX_DROP_TABLES = List.of(
-            "block", "container", "entity_container", "item", "sign", "entity_interaction");
+            "container", "entity_container", "item", "sign", "entity_interaction");
 
     public static final List<String> LARGE_EVENT_TABLES = List.of("block", "container", "item", "entity_container");
     public static final List<String> SMALL_EVENT_TABLES = List.of("chat", "command", "session", "sign", "entity_interaction");
@@ -788,13 +789,15 @@ public final class PostgresSchema {
 
         // co_block: spatial (wid, x, z, y, time DESC, rowid DESC) for point inspector, covering grid
         // (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z) for heap-free sort-free radius scans,
-        // plus user, type, and partial rare-action index (a:click=2, a:kill=3, a:spawn=13).
-        // Redundant (time DESC) and (rowid) indexes omitted because PRIMARY KEY (time, rowid) covers them.
+        // plus user, type, partial rare-action index (a:click=2, a:kill=3, a:spawn=13), and block_rowid_idx
+        // for untimed entity_spawn.block_rowid orphan-purge & fallback lookups.
+        // Redundant (time DESC) and the other 5 event _rowid_idx are omitted because PRIMARY KEY (time, rowid) covers them.
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_spatial_idx ON " + p + "block (wid, x, z, y, time DESC, rowid DESC)");
         idx.add(buildGridCoveringIndexDdl(p, "block"));
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_user_idx ON " + p + "block (\"user\", time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_type_idx ON " + p + "block (type, time DESC, rowid DESC)");
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_rare_action_idx ON " + p + "block (action, time DESC, rowid DESC) WHERE action IN (2, 3, 13)");
+        idx.add(buildBlockRowidIndexDdl(p));
 
         // co_container
         idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_spatial_idx ON " + p + "container (wid, x, z, y, time DESC, rowid DESC)");
@@ -866,6 +869,11 @@ public final class PostgresSchema {
         String p = validatePrefix(prefix);
         return "CREATE INDEX IF NOT EXISTS " + p + table + "_grid_idx ON " + p + table
                 + " (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)";
+    }
+
+    public static String buildBlockRowidIndexDdl(String prefix) {
+        String p = validatePrefix(prefix);
+        return "CREATE INDEX IF NOT EXISTS " + p + "block_rowid_idx ON " + p + "block (rowid)";
     }
 
     public static String buildSkullProfileIndexDdl(String prefix) {
@@ -1450,10 +1458,6 @@ public final class PostgresSchema {
     }
 
     private static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
-        return optionalDdl(connection, statement, ddl, false);
-    }
-
-    private static boolean optionalDdl(Connection connection, Statement statement, String ddl, boolean quietOnPartitionedParent) throws SQLException {
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
             statement.execute(ddl);
@@ -1463,23 +1467,13 @@ public final class PostgresSchema {
                 connection.rollback(savepoint);
                 connection.releaseSavepoint(savepoint);
             }
-            if (!(quietOnPartitionedParent && isPartitionedParentStorageParamError(unsupported))) {
-                LOGGER.warning("Skipped optional PostgreSQL/TimescaleDB DDL: " + unsupported.getMessage());
-            }
+            LOGGER.warning("Skipped optional PostgreSQL/TimescaleDB DDL: " + unsupported.getMessage());
             return false;
         }
         if (savepoint != null) {
             connection.releaseSavepoint(savepoint);
         }
         return true;
-    }
-
-    private static boolean isPartitionedParentStorageParamError(SQLException e) {
-        if ("42809".equals(e.getSQLState())) {
-            return true;
-        }
-        String msg = e.getMessage();
-        return msg != null && msg.toLowerCase(Locale.ROOT).contains("cannot specify storage parameters for a partitioned table");
     }
 
     static boolean applyHypercoreSecondaryIndexes(
@@ -1561,7 +1555,8 @@ public final class PostgresSchema {
             }
         }
 
-        // 2. Drop obsolete per-event _rowid_idx across the 6 event tables (callers now prune via PRIMARY KEY (time, rowid))
+        // 2. Drop obsolete per-event _rowid_idx on the 5 non-block event tables (block_rowid_idx is retained for
+        //    untimed entity_spawn.block_rowid orphan-purge & fallback lookups; snapshots use (time, rowid) pairs)
         if (options.createIndexes() && !applied.contains(MIGRATION_DROP_ROWID_IDX)) {
             boolean allDropped = true;
             for (String table : ROWID_INDEX_DROP_TABLES) {
@@ -1575,6 +1570,43 @@ public final class PostgresSchema {
             }
             if (allDropped && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_DROP_ROWID_IDX)) {
                 executed++;
+            }
+        }
+
+        // 2b. Ensure block_rowid_idx exists (restores it automatically on DBs that ran an earlier build where it was dropped)
+        if (options.createIndexes() && !applied.contains(MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
+            String blockTableLower = safePrefix.toLowerCase(Locale.ROOT) + "block";
+            String blockRowidIdxName = safePrefix + "block_rowid_idx";
+            String restoreDdl = buildBlockRowidIndexDdl(safePrefix);
+            boolean blockCompressed = effectiveMode.isTimescaleDB() && compressedHypertables.contains(blockTableLower);
+            if (blockCompressed) {
+                IndexDefinitionLookup existing = queryIndexDefinition(connection, blockRowidIdxName);
+                if (existing.status() == CatalogLookupStatus.FOUND) {
+                    if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
+                        executed++;
+                    }
+                }
+                else if (existing.status() == CatalogLookupStatus.NOT_FOUND) {
+                    if (timescaleVersion != null && timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
+                        if (optionalDdl(connection, statement, restoreDdl)) {
+                            executed++;
+                            if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
+                                executed++;
+                            }
+                        }
+                    }
+                    else {
+                        LOGGER.warning("Deferred restoring " + blockRowidIdxName + " on compressed hypertable "
+                                + safePrefix + "block; migration remains pending. Upgrade to TimescaleDB >= 2.18 "
+                                + "or run during a maintenance window: " + restoreDdl);
+                    }
+                }
+            }
+            else if (optionalDdl(connection, statement, restoreDdl)) {
+                executed++;
+                if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
+                    executed++;
+                }
             }
         }
 
@@ -1597,9 +1629,12 @@ public final class PostgresSchema {
                 String fullTableLower = lowerPrefix + table;
                 String indexName = safePrefix + table + "_grid_idx";
                 String createDdl = buildGridCoveringIndexDdl(safePrefix, table);
-                String existingDef = queryIndexDefinition(connection, indexName);
-                if (existingDef != null) {
-                    if (!isGridCoveringIndexUpToDate(existingDef)) {
+                IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
+                if (lookup.status() == CatalogLookupStatus.ERROR) {
+                    allGridAligned = false;
+                }
+                else if (lookup.status() == CatalogLookupStatus.FOUND) {
+                    if (!isGridCoveringIndexUpToDate(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
                                 effectiveMode, timescaleVersion, compressedHypertables)) {
                             executed++;
@@ -1629,9 +1664,12 @@ public final class PostgresSchema {
                 String fullTableLower = lowerPrefix + table;
                 String indexName = safePrefix + table + "_msg_trgm_idx";
                 String createDdl = buildTrgmMessageIndexDdl(safePrefix, table);
-                String existingDef = queryIndexDefinition(connection, indexName);
-                if (existingDef != null) {
-                    if (isLegacyLowerTrgmIndex(existingDef)) {
+                IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
+                if (lookup.status() == CatalogLookupStatus.ERROR) {
+                    allTrgmAligned = false;
+                }
+                else if (lookup.status() == CatalogLookupStatus.FOUND) {
+                    if (isLegacyLowerTrgmIndex(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
                                 effectiveMode, timescaleVersion, compressedHypertables)) {
                             executed++;
@@ -1658,20 +1696,32 @@ public final class PostgresSchema {
             for (int i = 0; i < paramStatements.size(); i++) {
                 String ddl = paramStatements.get(i);
                 boolean isEventTableAlter = i < eventTableCount;
-                boolean ok = optionalDdl(connection, statement, ddl,
-                        isEventTableAlter && effectiveMode == DatabaseType.POSTGRESQL);
-                if (ok) {
+                // Native PG17 partitioned parents reject storage parameters (SQLSTATE 42809);
+                // skip parent ALTER TABLE on PG17 and apply directly to existing child partitions below.
+                if (isEventTableAlter && effectiveMode == DatabaseType.POSTGRESQL) {
+                    continue;
+                }
+                if (optionalDdl(connection, statement, ddl)) {
                     executed++;
                 }
-                else if (!isEventTableAlter) {
+                else {
                     coreParamsSucceeded = false;
                 }
             }
             if (effectiveMode == DatabaseType.POSTGRESQL) {
-                for (String childPartition : findExistingNativeChildPartitions(connection, safePrefix)) {
-                    String childAlter = "ALTER TABLE " + childPartition + " SET (" + APPEND_ONLY_STORAGE_PARAMS + ")";
-                    if (optionalDdl(connection, statement, childAlter)) {
-                        executed++;
+                List<String> childPartitions = findExistingNativeChildPartitions(connection, safePrefix);
+                if (childPartitions == null) {
+                    coreParamsSucceeded = false;
+                }
+                else {
+                    for (String childPartition : childPartitions) {
+                        String childAlter = "ALTER TABLE " + childPartition + " SET (" + APPEND_ONLY_STORAGE_PARAMS + ")";
+                        if (optionalDdl(connection, statement, childAlter)) {
+                            executed++;
+                        }
+                        else {
+                            coreParamsSucceeded = false;
+                        }
                     }
                 }
             }
@@ -1831,7 +1881,27 @@ public final class PostgresSchema {
         return optionalDdl(connection, statement, sql);
     }
 
-    private static String queryIndexDefinition(Connection connection, String indexName) {
+    private enum CatalogLookupStatus {
+        FOUND,
+        NOT_FOUND,
+        ERROR
+    }
+
+    private record IndexDefinitionLookup(CatalogLookupStatus status, String definition) {
+        static IndexDefinitionLookup found(String definition) {
+            return new IndexDefinitionLookup(CatalogLookupStatus.FOUND, definition);
+        }
+
+        static IndexDefinitionLookup notFound() {
+            return new IndexDefinitionLookup(CatalogLookupStatus.NOT_FOUND, null);
+        }
+
+        static IndexDefinitionLookup error() {
+            return new IndexDefinitionLookup(CatalogLookupStatus.ERROR, null);
+        }
+    }
+
+    private static IndexDefinitionLookup queryIndexDefinition(Connection connection, String indexName) {
         String safeName = validatePrefix(indexName).toLowerCase(Locale.ROOT);
         String sql = "SELECT pg_get_indexdef(idx.oid) FROM pg_class idx "
                 + "JOIN pg_namespace n ON n.oid = idx.relnamespace "
@@ -1851,9 +1921,9 @@ public final class PostgresSchema {
             if (savepoint != null) {
                 connection.releaseSavepoint(savepoint);
             }
-            return def;
+            return def != null ? IndexDefinitionLookup.found(def) : IndexDefinitionLookup.notFound();
         }
-        catch (SQLException ignored) {
+        catch (SQLException failure) {
             if (savepoint != null) {
                 try {
                     connection.rollback(savepoint);
@@ -1862,10 +1932,17 @@ public final class PostgresSchema {
                 catch (SQLException ignored2) {
                 }
             }
-            return null;
+            LOGGER.warning("Failed to inspect index " + safeName + "; migration will retry on next startup: "
+                    + failure.getMessage());
+            return IndexDefinitionLookup.error();
         }
     }
 
+    /**
+     * Lists existing native PostgreSQL child partitions for all event tables in {@code current_schema()}.
+     * Returns an empty list when truly zero child partitions exist, or {@code null} on {@link SQLException}
+     * so callers can defer recording migration completion until a subsequent startup succeeds.
+     */
     private static List<String> findExistingNativeChildPartitions(Connection connection, String safePrefix) {
         String p = safePrefix.toLowerCase(Locale.ROOT);
         StringBuilder inList = new StringBuilder();
@@ -1900,7 +1977,7 @@ public final class PostgresSchema {
             }
             return children;
         }
-        catch (SQLException ignored) {
+        catch (SQLException failure) {
             if (savepoint != null) {
                 try {
                     connection.rollback(savepoint);
@@ -1909,7 +1986,9 @@ public final class PostgresSchema {
                 catch (SQLException ignored2) {
                 }
             }
-            return List.of();
+            LOGGER.warning("Failed to list native child partitions; storage parameter migration will retry on next startup: "
+                    + failure.getMessage());
+            return null;
         }
     }
 

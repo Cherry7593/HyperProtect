@@ -67,8 +67,14 @@ class PostgresTuningAndSchemaTest {
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_item_grid_idx ON hp_item (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
         assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_entity_container_grid_idx ON hp_entity_container (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)"));
 
-        // Redundant hp_block_time_idx and 6 per-event _rowid_idx removed (PRIMARY KEY (time, rowid) covers them)
+        // Redundant hp_block_time_idx and the 5 non-block _rowid_idx removed (block_rowid_idx retained for untimed entity_spawn lookups)
         assertFalse(joined.contains("hp_block_time_idx"));
+        assertFalse(PostgresSchema.ROWID_INDEX_DROP_TABLES.contains("block"),
+                "block must NOT be in ROWID_INDEX_DROP_TABLES");
+        assertEquals(List.of("container", "entity_container", "item", "sign", "entity_interaction"),
+                PostgresSchema.ROWID_INDEX_DROP_TABLES);
+        assertTrue(joined.contains("CREATE INDEX IF NOT EXISTS hp_block_rowid_idx ON hp_block (rowid)"),
+                "hp_block_rowid_idx must be present in standard DDL");
         for (String table : PostgresSchema.ROWID_INDEX_DROP_TABLES) {
             assertFalse(joined.contains("hp_" + table + "_rowid_idx"), "Obsolete _rowid_idx must be removed for " + table);
         }
