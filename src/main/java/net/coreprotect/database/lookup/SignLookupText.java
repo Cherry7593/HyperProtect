@@ -17,7 +17,7 @@ public final class SignLookupText {
     private static String nonemptyLines(int firstLine) {
         StringJoiner predicate = new StringJoiner(" OR ");
         for (int line = firstLine; line < firstLine + 4; line++) {
-            predicate.add("LENGTH(line_" + line + ") > 0");
+            predicate.add("line_" + line + " <> ''");
         }
         return predicate.toString();
     }

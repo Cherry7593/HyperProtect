@@ -54,6 +54,18 @@ public interface ConsumerWriteBatch extends AutoCloseable {
 
     long addBlockReturningId(int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception;
 
+    default boolean supportsPreallocatedBlockId() {
+        return false;
+    }
+
+    default long allocateBlockRowId() throws Exception {
+        throw new UnsupportedOperationException("Pre-allocated block row IDs are not supported by this write batch");
+    }
+
+    default void addBlockWithAllocatedId(long rowId, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
+        throw new UnsupportedOperationException("Pre-allocated block row IDs are not supported by this write batch");
+    }
+
     int addSkull(int time, String owner, String skin) throws Exception;
 
     void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception;

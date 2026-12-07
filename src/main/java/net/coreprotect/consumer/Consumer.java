@@ -280,14 +280,22 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     public static CompletableFuture<Void> queueRollbackUpdate(int table, List<Long> rowIds, int rolledBack) {
-        return queueRollbackUpdate(table, rolledBack, rowIds, rolledBack);
+        return queueRollbackUpdate(table, rolledBack, rowIds, rolledBack, 0L);
+    }
+
+    public static CompletableFuture<Void> queueRollbackUpdate(int table, List<Long> rowIds, int rolledBack, long eventTime) {
+        return queueRollbackUpdate(table, rolledBack, rowIds, rolledBack, eventTime);
     }
 
     public static CompletableFuture<Void> queueRollbackUpdate(int table, int action, List<Long> rowIds, int rolledBack) {
+        return queueRollbackUpdate(table, action, rowIds, rolledBack, 0L);
+    }
+
+    public static CompletableFuture<Void> queueRollbackUpdate(int table, int action, List<Long> rowIds, int rolledBack, long eventTime) {
         if (rowIds == null || rowIds.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        return queueRollbackUpdate(new RollbackUpdateEntry(table, action, rowIds, rolledBack));
+        return queueRollbackUpdate(new RollbackUpdateEntry(table, action, rowIds, rolledBack, eventTime));
     }
 
     public static CompletableFuture<Void> queueRollbackUpdate(RollbackUpdateEntry entry) {
@@ -1222,8 +1230,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     continue;
                 }
                 try {
-                    int target = resolveRollbackTarget(entry.table());
-                    writeBatch.updateRolledBack(target, entry.rolledBack(), entry.rowIds());
+                    applyRollbackUpdateEntry(writeBatch, entry);
                 }
                 catch (Exception e) {
                     throw new EventPreparationException(entry, e);
@@ -1293,6 +1300,24 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             if (pauseClaimed) {
                 releaseOperationPause();
             }
+        }
+    }
+
+    public static void applyRollbackUpdateEntry(ConsumerWriteBatch writeBatch, RollbackUpdateEntry entry) throws Exception {
+        if (entry == null || entry.rowIds().isEmpty()) {
+            return;
+        }
+        int target = resolveRollbackTarget(entry.table());
+        long eventTime = entry.eventTime();
+        if (eventTime > 0L) {
+            List<Object[]> rows = new ArrayList<>(entry.rowIds().size());
+            for (Long rowId : entry.rowIds()) {
+                rows.add(new Object[] { rowId, eventTime });
+            }
+            writeBatch.updateRolledBackRows(target, entry.rolledBack(), rows);
+        }
+        else {
+            writeBatch.updateRolledBack(target, entry.rolledBack(), entry.rowIds());
         }
     }
 

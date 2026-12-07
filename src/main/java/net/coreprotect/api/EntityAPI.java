@@ -53,13 +53,18 @@ public class EntityAPI {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
             DatabaseType type = LookupFilter.activeType();
             TablePrefix prefix = TablePrefix.current();
+            LookupFilter activeFilter = filter.tightenForRollback(connection,
+                    new short[] { LookupRaw.ROLLBACK_TABLE_BLOCK }, false, prefix, type);
+            if (activeFilter == null) {
+                return;
+            }
             int[] includeEntityIds = type.isPostgreSQL() && !selected.getIncludeEntities().isEmpty()
                     ? resolveEntityTypeIds(connection, selected.getIncludeEntities(), prefix)
                     : null;
             int[] excludeEntityIds = type.isPostgreSQL() && !selected.getExcludeEntities().isEmpty()
                     ? resolveEntityTypeIds(connection, selected.getExcludeEntities(), prefix)
                     : null;
-            LookupRaw.BoundSql bound = buildEntityLookupQuery(filter, selected, includeEntityIds, excludeEntityIds, prefix, type);
+            LookupRaw.BoundSql bound = buildEntityLookupQuery(activeFilter, selected, includeEntityIds, excludeEntityIds, prefix, type);
 
             List<EntityRow> rows = new ArrayList<>();
             Set<Integer> spawnRowIds = new LinkedHashSet<>();
@@ -145,59 +150,156 @@ public class EntityAPI {
     static LookupRaw.BoundSql buildEntityLookupQuery(LookupFilter filter, LookupOptions selected,
             int[] includeEntityIds, int[] excludeEntityIds, TablePrefix prefix, DatabaseType type) {
         DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        boolean isPg = resolvedType.isPostgreSQL();
         String userColumn = resolvedType.getUserColumn();
-        String rolledBackExpr = LookupRaw.useRollbackStateTable(resolvedType) ? "0 AS rolled_back" : "entity_rows.rolled_back AS rolled_back";
+        boolean useRs = LookupRaw.useRollbackStateTable(resolvedType);
         int[] actions = selected.getEntityActions().isEmpty()
                 ? new int[] { LookupActions.ENTITY_KILL, LookupActions.ENTITY_SPAWN }
                 : selected.getEntityActions().stream().mapToInt(EntityAction::id).toArray();
         boolean includesSpawn = containsAction(actions, LookupActions.ENTITY_SPAWN);
         String armOrder = LookupFilter.descendingOrderForAlias("entity_rows", resolvedType);
         String outerOrder = InspectorLookup.descendingEventOrder(resolvedType).replace("rowid", "q.id").replace("time", "q.time");
-        String selectCols = "entity_rows.rowid AS id,entity_rows.time AS time,entity_rows." + userColumn + " AS " + userColumn
-                + ",entity_rows.wid AS wid,entity_rows.x AS x,entity_rows.y AS y,entity_rows.z AS z,"
-                + "entity_rows.type AS type,entity_rows.action AS action," + rolledBackExpr + ",entity_rows.data AS data";
+        String selectCols = entitySelectColumns("entity_rows", userColumn, useRs);
+
+        boolean driven = filter.isDrivenByRollbackState("block", resolvedType);
+        boolean hasIncludeEntities = !selected.getIncludeEntities().isEmpty();
+        boolean includePlayer = selected.getIncludeEntities().contains(EntityType.PLAYER);
+        int[] lateralEntityIds = (isPg && hasIncludeEntities && !includePlayer) ? includeEntityIds : null;
+        boolean rareAction = LookupFilter.isRareActionFilter("block", actions);
+        boolean gridLateral = !driven && filter.isGridLateralEligible("block", resolvedType, hasIncludeEntities, rareAction);
+        LookupFilter.KeyLateralSpec keyLateral = (!driven && !gridLateral)
+                ? filter.resolveKeyLateral("block", resolvedType, false, false, lateralEntityIds, hasIncludeEntities)
+                : null;
 
         if (!filter.hasWorldFilter() || !includesSpawn) {
             LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+            if (driven) {
+                filter.appendRollbackStateDriverOpen(sb, entitySelectColumns("e", userColumn, useRs), "block", "e",
+                        null, false, prefix, resolvedType);
+                LookupFilter.appendActionWhere(sb, "e", actions, resolvedType);
+                appendEntityTypeFilters(sb, "e", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+                sb.append(" ORDER BY rs.event_time DESC, rs.event_rowid DESC");
+                filter.appendLimit(sb);
+            }
+            else if (gridLateral) {
+                filter.appendGridLateralOpen(sb, selectCols, filter.baseTable("block", "entity_rows", prefix), "entity_rows", resolvedType);
+                filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+                LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+                appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+                filter.appendLateralClose(sb, "entity_rows", false);
+            }
+            else if (keyLateral != null) {
+                filter.appendKeyLateralOpen(sb, keyLateral, selectCols, filter.baseTable("block", "entity_rows", prefix), "entity_rows", resolvedType);
+                filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+                LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+                appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, !keyLateral.isUserKey(), prefix, resolvedType);
+                filter.appendLateralClose(sb, "entity_rows", false);
+            }
+            else {
+                sb.append("SELECT ").append(selectCols).append(" FROM ")
+                        .append(filter.baseTable("block", "entity_rows", prefix)).append(' ');
+                filter.appendWhere(sb, "block", "entity_rows", resolvedType);
+                filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+                LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+                appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+                sb.append(" ORDER BY ").append(armOrder);
+                filter.appendLimit(sb);
+            }
+            return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupRaw.ROLLBACK_TABLE_BLOCK, false, null, null, outerOrder, prefix, resolvedType);
+        }
+
+        // Spatial/world lookup with ENTITY_SPAWN enabled: 2 disjoint indexed UNION ALL arms
+        // (Arm 1: original-location events; Arm 2: moved spawns via hp_entity_spawn isolated in MATERIALIZED CTE on PG)
+        long armLimit = filter.armLimit();
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT * FROM ((");
+        if (driven) {
+            filter.appendRollbackStateDriverOpen(sb, entitySelectColumns("e", userColumn, useRs), "block", "e",
+                    null, false, prefix, resolvedType);
+            LookupFilter.appendActionWhere(sb, "e", actions, resolvedType);
+            appendEntityTypeFilters(sb, "e", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+            sb.append(" ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?)").addLong(armLimit);
+        }
+        else if (gridLateral) {
+            filter.appendGridLateralOpen(sb, selectCols, filter.baseTable("block", "entity_rows", prefix), "entity_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+            LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+            appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+            filter.appendLateralClose(sb, "entity_rows", true);
+            sb.append(')');
+        }
+        else if (keyLateral != null) {
+            filter.appendKeyLateralOpen(sb, keyLateral, selectCols, filter.baseTable("block", "entity_rows", prefix), "entity_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+            LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+            appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, !keyLateral.isUserKey(), prefix, resolvedType);
+            filter.appendLateralClose(sb, "entity_rows", true);
+            sb.append(')');
+        }
+        else {
             sb.append("SELECT ").append(selectCols).append(" FROM ")
                     .append(filter.baseTable("block", "entity_rows", prefix)).append(' ');
             filter.appendWhere(sb, "block", "entity_rows", resolvedType);
             filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
             LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
-            appendEntityTypeFilters(sb, selected, includeEntityIds, excludeEntityIds, prefix, resolvedType);
-            sb.append(" ORDER BY ").append(armOrder);
-            filter.appendLimit(sb);
-            return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupRaw.ROLLBACK_TABLE_BLOCK, false, null, null, outerOrder, prefix, resolvedType);
+            appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+            sb.append(" ORDER BY ").append(armOrder).append(" LIMIT ?)").addLong(armLimit);
         }
 
-        // Spatial/world lookup with ENTITY_SPAWN enabled: 2 disjoint indexed UNION ALL arms
-        // (Arm 1: original-location events with time + grid_x/grid_z; Arm 2: moved spawns via hp_entity_spawn)
-        long armLimit = filter.armLimit();
-        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
-        sb.append("SELECT * FROM ((");
-        sb.append("SELECT ").append(selectCols).append(" FROM ")
-                .append(filter.baseTable("block", "entity_rows", prefix)).append(' ');
-        filter.appendWhere(sb, "block", "entity_rows", resolvedType);
-        filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
-        LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
-        appendEntityTypeFilters(sb, selected, includeEntityIds, excludeEntityIds, prefix, resolvedType);
-        sb.append(" ORDER BY ").append(armOrder).append(" LIMIT ?)").addLong(armLimit);
+        LookupRaw.BoundSql arm2Cte = null;
+        if (isPg) {
+            // Arm 2 on PostgreSQL/TimescaleDB: filter NOT (origin inside search box) on sp,
+            // include (wid, grid_x, grid_z) for Hypercore segmentby pruning, and isolate inside
+            // a MATERIALIZED CTE without ORDER BY / LIMIT so PG never hijacks hp_block_rare_action_idx.
+            LookupRaw.SqlBuilder cte = new LookupRaw.SqlBuilder();
+            cte.append("SELECT ").append(entitySelectColumns("b", userColumn, useRs))
+                    .append(" FROM ").append(prefix.table("entity_spawn")).append(" sp INNER JOIN ")
+                    .append(prefix.table("block")).append(" b")
+                    .append(" ON b.rowid = sp.block_rowid AND b.data = sp.rowid AND b.action = ")
+                    .append(String.valueOf(LookupActions.ENTITY_SPAWN))
+                    .append(" AND b.wid = sp.wid AND b.grid_x = (floor(sp.origin_x)::int >> 7) AND b.grid_z = (floor(sp.origin_z)::int >> 7)");
+            if (driven) {
+                filter.appendRollbackStateJoinClause(cte, "block", "b", false, prefix, resolvedType);
+            }
+            cte.append(' ');
+            filter.appendEntityCurrentSpawnWhere(cte, "b", "sp", resolvedType);
+            if (driven) {
+                filter.appendRollbackStateEventTimeBounds(cte);
+            }
+            else {
+                filter.appendRollbackWhere(cte, "block", "b", false, prefix, resolvedType);
+            }
+            appendEntityTypeFilters(cte, "b", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+            arm2Cte = cte.build();
 
-        sb.append(" UNION ALL (SELECT ").append(selectCols).append(" FROM ")
-                .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
-                .append(filter.baseTable("block", "entity_rows", prefix))
-                .append(" ON entity_rows.rowid = spawn_rows.block_rowid AND entity_rows.data = spawn_rows.rowid AND entity_rows.action = ")
-                .append(String.valueOf(LookupActions.ENTITY_SPAWN)).append(' ');
-        filter.appendEntityCurrentSpawnWhere(sb, "entity_rows", "spawn_rows", resolvedType);
-        filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
-        appendEntityTypeFilters(sb, selected, includeEntityIds, excludeEntityIds, prefix, resolvedType);
-        sb.append(" ORDER BY ").append(armOrder).append(" LIMIT ?)").addLong(armLimit);
+            sb.append(" UNION ALL (SELECT * FROM hp_entity_arm2_hits ORDER BY time DESC, id DESC LIMIT ?)").addLong(armLimit);
+        }
+        else {
+            sb.append(" UNION ALL (SELECT ").append(selectCols).append(" FROM ")
+                    .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
+                    .append(filter.baseTable("block", "entity_rows", prefix))
+                    .append(" ON entity_rows.rowid = spawn_rows.block_rowid AND entity_rows.data = spawn_rows.rowid AND entity_rows.action = ")
+                    .append(String.valueOf(LookupActions.ENTITY_SPAWN)).append(' ');
+            filter.appendEntityCurrentSpawnWhere(sb, "entity_rows", "spawn_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "entity_rows", false, prefix, resolvedType);
+            appendEntityTypeFilters(sb, "entity_rows", selected, includeEntityIds, excludeEntityIds, false, prefix, resolvedType);
+            sb.append(" ORDER BY ").append(armOrder).append(" LIMIT ?)").addLong(armLimit);
+        }
 
         sb.append(") AS entity_lookup ORDER BY ")
                 .append(InspectorLookup.descendingEventOrder(resolvedType).replace("rowid", "id"));
         filter.appendLimit(sb);
 
-        return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupRaw.ROLLBACK_TABLE_BLOCK, false, null, null, outerOrder, prefix, resolvedType);
+        LookupRaw.BoundSql wrapped = LookupFilter.wrapDeferredPgJoins(sb.build(), LookupRaw.ROLLBACK_TABLE_BLOCK, false, null, null, outerOrder, prefix, resolvedType);
+        return arm2Cte != null ? LookupFilter.prependMaterializedCte(wrapped, "hp_entity_arm2_hits", arm2Cte) : wrapped;
+    }
+
+    private static String entitySelectColumns(String alias, String userColumn, boolean useRs) {
+        String q = (alias == null || alias.isEmpty()) ? "" : alias + ".";
+        String rolledBackExpr = useRs ? "0 AS rolled_back" : q + "rolled_back AS rolled_back";
+        return q + "rowid AS id," + q + "time AS time," + q + userColumn + " AS " + userColumn
+                + "," + q + "wid AS wid," + q + "x AS x," + q + "y AS y," + q + "z AS z,"
+                + q + "type AS type," + q + "action AS action," + rolledBackExpr + "," + q + "data AS data";
     }
 
     private static boolean containsAction(int[] actions, int target) {
@@ -209,35 +311,36 @@ public class EntityAPI {
         return false;
     }
 
-    private static void appendEntityTypeFilters(LookupRaw.SqlBuilder sb, LookupOptions selected,
-            int[] includeEntityIds, int[] excludeEntityIds, TablePrefix prefix, DatabaseType type) {
+    private static void appendEntityTypeFilters(LookupRaw.SqlBuilder sb, String alias, LookupOptions selected,
+            int[] includeEntityIds, int[] excludeEntityIds, boolean skipInclude, TablePrefix prefix, DatabaseType type) {
         if (type != null && type.isPostgreSQL()) {
-            if (!selected.getIncludeEntities().isEmpty()) {
-                appendPostgresEntityTypePredicate(sb, includeEntityIds, selected.getIncludeEntities().contains(EntityType.PLAYER), true, type);
+            if (!skipInclude && !selected.getIncludeEntities().isEmpty()) {
+                appendPostgresEntityTypePredicate(sb, alias, includeEntityIds, selected.getIncludeEntities().contains(EntityType.PLAYER), true, type);
             }
             if (!selected.getExcludeEntities().isEmpty()) {
-                appendPostgresEntityTypePredicate(sb, excludeEntityIds, selected.getExcludeEntities().contains(EntityType.PLAYER), false, type);
+                appendPostgresEntityTypePredicate(sb, alias, excludeEntityIds, selected.getExcludeEntities().contains(EntityType.PLAYER), false, type);
             }
             return;
         }
-        if (!selected.getIncludeEntities().isEmpty()) {
+        if (!skipInclude && !selected.getIncludeEntities().isEmpty()) {
             List<String> bindings = new ArrayList<>();
-            sb.append(" AND ").append(entityPredicate(selected.getIncludeEntities(), bindings, prefix));
+            sb.append(" AND ").append(entityPredicate(alias, selected.getIncludeEntities(), bindings, prefix));
             for (String binding : bindings) {
                 sb.addString(binding);
             }
         }
         if (!selected.getExcludeEntities().isEmpty()) {
             List<String> bindings = new ArrayList<>();
-            sb.append(" AND NOT ").append(entityPredicate(selected.getExcludeEntities(), bindings, prefix));
+            sb.append(" AND NOT ").append(entityPredicate(alias, selected.getExcludeEntities(), bindings, prefix));
             for (String binding : bindings) {
                 sb.addString(binding);
             }
         }
     }
 
-    private static void appendPostgresEntityTypePredicate(LookupRaw.SqlBuilder sb, int[] entityIds,
+    private static void appendPostgresEntityTypePredicate(LookupRaw.SqlBuilder sb, String alias, int[] entityIds,
             boolean includePlayer, boolean include, DatabaseType type) {
+        String q = (alias == null || alias.isEmpty()) ? "" : alias + ".";
         boolean hasIds = entityIds != null && entityIds.length > 0;
         if (!hasIds && !includePlayer) {
             if (include) {
@@ -247,13 +350,13 @@ public class EntityAPI {
         }
         sb.append(include ? " AND (" : " AND NOT (");
         if (hasIds) {
-            sb.appendIntList("entity_rows.type", entityIds, false, type);
+            sb.appendIntList(q + "type", entityIds, false, type);
             if (includePlayer) {
-                sb.append(" OR (entity_rows.action = ? AND entity_rows.type = 0)").addInt(LookupActions.ENTITY_KILL);
+                sb.append(" OR (").append(q).append("action = ? AND ").append(q).append("type = 0)").addInt(LookupActions.ENTITY_KILL);
             }
         }
         else {
-            sb.append("entity_rows.action = ? AND entity_rows.type = 0").addInt(LookupActions.ENTITY_KILL);
+            sb.append(q).append("action = ? AND ").append(q).append("type = 0").addInt(LookupActions.ENTITY_KILL);
         }
         sb.append(')');
     }
@@ -388,7 +491,8 @@ public class EntityAPI {
         }
     }
 
-    private static String entityPredicate(List<EntityType> entities, List<String> bindings, TablePrefix prefix) {
+    private static String entityPredicate(String alias, List<EntityType> entities, List<String> bindings, TablePrefix prefix) {
+        String q = (alias == null || alias.isEmpty()) ? "" : alias + ".";
         StringJoiner placeholders = new StringJoiner(",");
         for (EntityType entity : entities) {
             String name = entity.name().toLowerCase(Locale.ROOT);
@@ -397,9 +501,9 @@ public class EntityAPI {
             placeholders.add("?");
             bindings.add("minecraft:" + name);
         }
-        String predicate = "entity_rows.type IN (SELECT id FROM " + prefix.table("entity_map") + " WHERE LOWER(entity) IN (" + placeholders + "))";
+        String predicate = q + "type IN (SELECT id FROM " + prefix.table("entity_map") + " WHERE LOWER(entity) IN (" + placeholders + "))";
         if (entities.contains(EntityType.PLAYER)) {
-            predicate += " OR (entity_rows.action=" + LookupActions.ENTITY_KILL + " AND entity_rows.type=0)";
+            predicate += " OR (" + q + "action=" + LookupActions.ENTITY_KILL + " AND " + q + "type=0)";
         }
         return "(" + predicate + ")";
     }

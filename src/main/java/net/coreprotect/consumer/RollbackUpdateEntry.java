@@ -15,20 +15,31 @@ public final class RollbackUpdateEntry implements BatchEntry {
     private final int action;
     private final List<Long> rowIds;
     private final int rolledBack;
+    private final long eventTime;
     private final CompletableFuture<Void> completionFuture;
     private volatile boolean terminal;
 
     public RollbackUpdateEntry(int table, int action, List<Long> rowIds, int rolledBack) {
-        this(UUID.randomUUID(), table, action, rowIds, rolledBack, new CompletableFuture<Void>());
+        this(table, action, rowIds, rolledBack, 0L);
+    }
+
+    public RollbackUpdateEntry(int table, int action, List<Long> rowIds, int rolledBack, long eventTime) {
+        this(UUID.randomUUID(), table, action, rowIds, rolledBack, eventTime, new CompletableFuture<Void>());
     }
 
     public RollbackUpdateEntry(UUID storageToken, int table, int action, List<Long> rowIds, int rolledBack,
             CompletableFuture<Void> completionFuture) {
+        this(storageToken, table, action, rowIds, rolledBack, 0L, completionFuture);
+    }
+
+    public RollbackUpdateEntry(UUID storageToken, int table, int action, List<Long> rowIds, int rolledBack,
+            long eventTime, CompletableFuture<Void> completionFuture) {
         this.storageToken = Objects.requireNonNull(storageToken, "storageToken");
         this.table = table;
         this.action = action;
         this.rowIds = copyDistinctIds(Objects.requireNonNull(rowIds, "rowIds"));
         this.rolledBack = rolledBack;
+        this.eventTime = Math.max(0L, eventTime);
         this.completionFuture = Objects.requireNonNull(completionFuture, "completionFuture");
     }
 
@@ -59,6 +70,10 @@ public final class RollbackUpdateEntry implements BatchEntry {
 
     public int rolledBack() {
         return rolledBack;
+    }
+
+    public long eventTime() {
+        return eventTime;
     }
 
     public CompletableFuture<Void> completionFuture() {

@@ -2,11 +2,14 @@ package net.coreprotect.database;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -17,12 +20,16 @@ import net.coreprotect.command.lookup.StandardLookupThread;
 import net.coreprotect.database.lookup.BlockLookup;
 import net.coreprotect.database.lookup.ChestTransactionLookup;
 import net.coreprotect.database.lookup.InspectorLookup;
+import net.coreprotect.model.action.EntityActionFilter;
+import net.coreprotect.model.lookup.LookupRollbackState;
+import net.coreprotect.model.lookup.LookupSummaryRow;
 
 class UnifiedPaginationCountTest {
 
     @AfterEach
     void tearDown() {
         InspectorLookup.clearCountCacheForTesting();
+        StandardLookupThread.clearSummaryCacheForTesting();
     }
 
     @Test
@@ -241,5 +248,60 @@ class UnifiedPaginationCountTest {
         assertTrue(QueryGuard.isTimeoutException(new RuntimeException(new SQLException("statement timeout", "XX000"))));
         assertFalse(QueryGuard.isTimeoutException(new SQLException("relation does not exist", "42P01")));
         assertFalse(QueryGuard.isTimeoutException(null));
+    }
+
+    @Test
+    void inspectorSteppedProbingEnabledForPage2PlusOnPostgresOnly() {
+        long now = 1_750_000_000L;
+        // Page 1, Page 2, and Page 10 all probe stepped recent windows on PostgreSQL
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 1, 0L, now));
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 2, 0L, now));
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 10, 0L, now));
+        assertTrue(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL, 3, now - 7L * 86_400L, now));
+        // Already inside 24h window -> no need to probe 24h
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.POSTGRESQL_TIMESCALEDB, 2, now - 3_600L, now));
+        // MySQL / SQLite never use PG stepped probing
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.MYSQL, 1, 0L, now));
+        assertFalse(InspectorLookup.shouldProbeRecentWindow(DatabaseType.MYSQL, 2, 0L, now));
+    }
+
+    @Test
+    void summarySessionCacheServesPage2PlusWithZeroSqlAndRespectsCapAndInvalidation() {
+        String scope = StandardLookupThread.buildSummaryScopeKey(
+                1, true, new Integer[] { 50, -50, 50, 0, 255, -50, 50 }, 1_750_000_000L, 0L,
+                LookupRollbackState.ANY, null, List.of(), EntityActionFilter.DEFAULT,
+                List.of(), List.of(), List.of(), Collections.emptyMap());
+
+        // Populate 500 cached groups out of 700 total groups
+        List<LookupSummaryRow> top500 = new ArrayList<>(500);
+        for (int i = 0; i < 500; i++) {
+            top500.add(new LookupSummaryRow(1000 + i, 1, i, 1000 - i, 1000 - 2L * i));
+        }
+        StandardLookupThread.putCachedSummaryResult("player-sum", 42L, scope, top500, 700L, 50_000L);
+
+        // Page 2 (offset 7, size 7) -> cache hit with exact slice and totals
+        StandardLookupThread.SummaryCacheSlice page2 = StandardLookupThread.resolveCachedSummarySlice(
+                "player-sum", 42L, true, scope, 7, 7);
+        assertNotNull(page2);
+        assertEquals(700L, page2.totalGroups());
+        assertEquals(50_000L, page2.totalRecordRows());
+        assertEquals(7, page2.pageRows().size());
+        assertEquals(1007, page2.pageRows().get(0).getUserId());
+        assertEquals(1013, page2.pageRows().get(6).getUserId());
+
+        // Deep page past 500 cached groups (offset 497, size 7 -> ends at 504 > 500) -> cache miss (falls back to SQL)
+        assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 42L, true, scope, 497, 7));
+
+        // Out-of-range page (>= 700 total groups) -> cache hit returning empty list with 0 SQL
+        StandardLookupThread.SummaryCacheSlice oob = StandardLookupThread.resolveCachedSummarySlice(
+                "player-sum", 42L, true, scope, 700, 7);
+        assertNotNull(oob);
+        assertTrue(oob.pageRows().isEmpty());
+        assertEquals(700L, oob.totalGroups());
+
+        // New command (allowCacheHit = false) or bumped generation invalidates hit
+        assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 42L, false, scope, 7, 7));
+        assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 43L, true, scope, 7, 7));
+        assertNull(StandardLookupThread.resolveCachedSummarySlice("player-sum", 42L, true, scope + "|other", 7, 7));
     }
 }

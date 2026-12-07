@@ -114,7 +114,7 @@ public final class PostgresRollbackState {
             throw new IllegalArgumentException("Invalid rolled_back state: " + rolledBack);
         }
 
-        if (events.size() >= 32) {
+        if (events.size() >= 2) {
             String p = PostgresSchema.validatePrefix(prefix);
             String sql = rolledBack == 0 ? "DELETE FROM " + p + "rollback_state WHERE table_id=? AND event_rowid=ANY(?::bigint[])"
                     : "INSERT INTO " + p + "rollback_state(table_id,event_rowid,event_time,rolled_back) SELECT ?,id,t,? FROM unnest(?::bigint[],?::bigint[]) AS u(id,t) "
@@ -122,22 +122,30 @@ public final class PostgresRollbackState {
             int changed = 0;
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 for (int from = 0; from < events.size(); from += DEFAULT_BATCH_SIZE) {
-                    var unique = new java.util.LinkedHashMap<Long,Long>();
-                    for (EventRef ev : events.subList(from, Math.min(events.size(), from + DEFAULT_BATCH_SIZE))) unique.put(ev.rowId(), ev.eventTime());
+                    var unique = new java.util.LinkedHashMap<Long, Long>();
+                    for (EventRef ev : events.subList(from, Math.min(events.size(), from + DEFAULT_BATCH_SIZE))) {
+                        unique.put(ev.rowId(), ev.eventTime());
+                    }
                     ps.setShort(1, tableId);
                     var ids = connection.createArrayOf("bigint", unique.keySet().toArray(Long[]::new));
-                    var times = rolledBack == 0 ? null : connection.createArrayOf("bigint", unique.values().toArray(Long[]::new));
+                    java.sql.Array times = null;
                     try {
-                        if (times == null) ps.setArray(2, ids);
+                        if (rolledBack == 0) {
+                            ps.setArray(2, ids);
+                        }
                         else {
+                            times = connection.createArrayOf("bigint", unique.values().toArray(Long[]::new));
                             ps.setShort(2, (short) rolledBack);
                             ps.setArray(3, ids);
                             ps.setArray(4, times);
                         }
                         changed += ps.executeUpdate();
-                    } finally {
+                    }
+                    finally {
                         ids.free();
-                        if (times != null) times.free();
+                        if (times != null) {
+                            times.free();
+                        }
                     }
                 }
             }
@@ -289,10 +297,11 @@ public final class PostgresRollbackState {
             String sql = "DELETE FROM " + p + "rollback_state rs "
                     + "WHERE rs.table_id = ? AND rs.event_time < ? "
                     + "AND NOT EXISTS (SELECT 1 FROM " + p + table + " e "
-                    + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid)";
+                    + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid AND e.time < ?)";
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setShort(1, tableId);
                 ps.setLong(2, cutoffEpochSeconds);
+                ps.setLong(3, cutoffEpochSeconds);
                 deleted += ps.executeUpdate();
             }
         }
@@ -317,11 +326,13 @@ public final class PostgresRollbackState {
         String sql = "DELETE FROM " + p + "rollback_state rs "
                 + "WHERE rs.table_id = ? AND rs.event_time >= ? AND rs.event_time < ? "
                 + "AND NOT EXISTS (SELECT 1 FROM " + p + tableName + " e "
-                + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid)";
+                + "WHERE e.time = rs.event_time AND e.rowid = rs.event_rowid AND e.time >= ? AND e.time < ?)";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setShort(1, tableId);
             ps.setLong(2, startTimeInclusive);
             ps.setLong(3, endTimeExclusive);
+            ps.setLong(4, startTimeInclusive);
+            ps.setLong(5, endTimeExclusive);
             return ps.executeUpdate();
         }
     }

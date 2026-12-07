@@ -64,6 +64,11 @@ public final class PostgresPurgeExecutor {
             long protectedSlicesWithTargetedDelete) {
     }
 
+    record ActiveEntitySpawnPresence(boolean hasAnyActive, boolean hasActiveBlockRef, boolean hasActiveKillRef) {
+        static final ActiveEntitySpawnPresence ALL = new ActiveEntitySpawnPresence(true, true, true);
+        static final ActiveEntitySpawnPresence NONE = new ActiveEntitySpawnPresence(false, false, false);
+    }
+
     @FunctionalInterface
     public interface CancellationCheck {
         void check() throws InterruptedException;
@@ -105,6 +110,7 @@ public final class PostgresPurgeExecutor {
         long droppedSlices = 0L;
         long deletedRows = 0L;
         long protectedSlices = 0L;
+        ActiveEntitySpawnPresence activePresence = probeActiveEntitySpawnPresence(connection, p);
 
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
@@ -117,7 +123,7 @@ public final class PostgresPurgeExecutor {
                     checkCancelled(cancellationCheck);
                     if (chunk.toExclusive() <= cutoff) {
                         if (requiresActiveEntitySpawnCheck(table)
-                                && hasActiveEntityReferencesInRange(connection, p, table, chunk.fromInclusive(), chunk.toExclusive())) {
+                                && hasActiveEntityReferencesInRange(connection, p, table, chunk.fromInclusive(), chunk.toExclusive(), activePresence)) {
                             protectedSlices++;
                             targetedDeleteChunks.add(chunk);
                         }
@@ -152,7 +158,7 @@ public final class PostgresPurgeExecutor {
                 for (PartitionRange part : expired) {
                     checkCancelled(cancellationCheck);
                     if (requiresActiveEntitySpawnCheck(table)
-                            && hasActiveEntityReferencesInRange(connection, p, table, part.fromInclusive(), part.toExclusive())) {
+                            && hasActiveEntityReferencesInRange(connection, p, table, part.fromInclusive(), part.toExclusive(), activePresence)) {
                         protectedSlices++;
                     }
                     else {
@@ -350,7 +356,9 @@ public final class PostgresPurgeExecutor {
         String p = PostgresSchema.validatePrefix(prefix);
         String entityTable = p + "entity";
         String where = "time < " + filter.endTime() + " AND time >= " + filter.startTime()
-                + " AND NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.time = " + entityTable + ".time"
+                + " AND NOT EXISTS (SELECT 1 FROM " + p + "block b WHERE b.time >= " + filter.startTime()
+                + " AND b.time < " + filter.endTime()
+                + " AND b.time = " + entityTable + ".time"
                 + " AND b.action = " + LookupActions.ENTITY_KILL + " AND b.type <> 0 AND b.data = " + entityTable + ".rowid)"
                 + " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_spawn es WHERE es.removed = 0"
                 + " AND es.kill_rowid IS NOT NULL AND es.kill_rowid = " + entityTable + ".rowid)";
@@ -718,38 +726,86 @@ public final class PostgresPurgeExecutor {
         return "block".equals(table) || "entity_container".equals(table) || "entity_interaction".equals(table);
     }
 
-    static boolean hasActiveEntityReferencesBefore(Connection connection, String prefix, String table, long cutoffExclusive) throws SQLException {
-        return hasActiveEntityReferencesInRange(connection, prefix, table, Long.MIN_VALUE, cutoffExclusive);
-    }
-
-    static boolean hasActiveEntityReferencesInRange(Connection connection, String prefix, String table, long fromInclusive, long toExclusive) throws SQLException {
-        if ("block".equals(table)) {
-            String sql = "SELECT 1 FROM ("
-                    + "(SELECT 1 FROM " + prefix + "block b "
-                    + "WHERE b.time >= ? AND b.time < ? "
-                    + "AND EXISTS (SELECT 1 FROM " + prefix + "entity_spawn es WHERE es.removed = 0 "
-                    + "AND es.block_rowid IS NOT NULL AND es.block_rowid = b.rowid) LIMIT 1) "
-                    + "UNION ALL "
-                    + "(SELECT 1 FROM " + prefix + "block b "
-                    + "WHERE b.time >= ? AND b.time < ? "
-                    + "AND b.action = " + LookupActions.ENTITY_KILL + " AND b.type <> 0 "
-                    + "AND EXISTS (SELECT 1 FROM " + prefix + "entity_spawn es WHERE es.removed = 0 "
-                    + "AND es.kill_rowid IS NOT NULL AND es.kill_rowid = b.data) LIMIT 1)"
-                    + ") active_ref LIMIT 1";
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setLong(1, fromInclusive);
-                ps.setLong(2, toExclusive);
-                ps.setLong(3, fromInclusive);
-                ps.setLong(4, toExclusive);
-                try (ResultSet rs = ps.executeQuery()) {
-                    return rs != null && rs.next();
+    static ActiveEntitySpawnPresence probeActiveEntitySpawnPresence(Connection connection, String prefix) throws SQLException {
+        String sql = "SELECT "
+                + "EXISTS (SELECT 1 FROM " + prefix + "entity_spawn WHERE removed = 0), "
+                + "EXISTS (SELECT 1 FROM " + prefix + "entity_spawn WHERE removed = 0 AND block_rowid IS NOT NULL), "
+                + "EXISTS (SELECT 1 FROM " + prefix + "entity_spawn WHERE removed = 0 AND kill_rowid IS NOT NULL)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            if (ps == null) {
+                return ActiveEntitySpawnPresence.ALL;
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs != null && rs.next()) {
+                    return new ActiveEntitySpawnPresence(rs.getBoolean(1), rs.getBoolean(2), rs.getBoolean(3));
                 }
             }
         }
+        return ActiveEntitySpawnPresence.ALL;
+    }
+
+    static boolean hasActiveEntityReferencesBefore(Connection connection, String prefix, String table, long cutoffExclusive) throws SQLException {
+        return hasActiveEntityReferencesInRange(connection, prefix, table, Long.MIN_VALUE, cutoffExclusive, ActiveEntitySpawnPresence.ALL);
+    }
+
+    static boolean hasActiveEntityReferencesInRange(Connection connection, String prefix, String table, long fromInclusive, long toExclusive) throws SQLException {
+        return hasActiveEntityReferencesInRange(connection, prefix, table, fromInclusive, toExclusive, ActiveEntitySpawnPresence.ALL);
+    }
+
+    static boolean hasActiveEntityReferencesInRange(
+            Connection connection,
+            String prefix,
+            String table,
+            long fromInclusive,
+            long toExclusive,
+            ActiveEntitySpawnPresence presence) throws SQLException {
+        ActiveEntitySpawnPresence effective = presence != null ? presence : ActiveEntitySpawnPresence.ALL;
+        if ("block".equals(table)) {
+            if (effective.hasActiveBlockRef()) {
+                String blockArmSql = "WITH active AS MATERIALIZED ("
+                        + "SELECT block_rowid FROM " + prefix + "entity_spawn "
+                        + "WHERE removed = 0 AND block_rowid IS NOT NULL) "
+                        + "SELECT 1 FROM active a "
+                        + "JOIN " + prefix + "block b ON b.rowid = a.block_rowid "
+                        + "WHERE b.time >= ? AND b.time < ? "
+                        + "AND b.action = " + LookupActions.ENTITY_SPAWN + " LIMIT 1";
+                try (PreparedStatement ps = connection.prepareStatement(blockArmSql)) {
+                    ps.setLong(1, fromInclusive);
+                    ps.setLong(2, toExclusive);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs != null && rs.next()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (effective.hasActiveKillRef()) {
+                String killArmSql = "WITH active AS MATERIALIZED ("
+                        + "SELECT kill_rowid FROM " + prefix + "entity_spawn "
+                        + "WHERE removed = 0 AND kill_rowid IS NOT NULL) "
+                        + "SELECT 1 FROM active a "
+                        + "JOIN " + prefix + "block b ON b.data = a.kill_rowid "
+                        + "WHERE b.time >= ? AND b.time < ? "
+                        + "AND b.action = " + LookupActions.ENTITY_KILL + " AND b.type <> 0 LIMIT 1";
+                try (PreparedStatement ps = connection.prepareStatement(killArmSql)) {
+                    ps.setLong(1, fromInclusive);
+                    ps.setLong(2, toExclusive);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        return rs != null && rs.next();
+                    }
+                }
+            }
+            return false;
+        }
         if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
-            String sql = "SELECT 1 FROM " + prefix + table + " t "
-                    + "JOIN " + prefix + "entity_spawn es ON es.rowid = t.entity_spawn_rowid "
-                    + "WHERE t.time >= ? AND t.time < ? AND es.removed = 0 LIMIT 1";
+            if (!effective.hasAnyActive()) {
+                return false;
+            }
+            String sql = "WITH active AS MATERIALIZED ("
+                    + "SELECT rowid FROM " + prefix + "entity_spawn WHERE removed = 0) "
+                    + "SELECT 1 FROM active a "
+                    + "JOIN " + prefix + table + " t ON t.entity_spawn_rowid = a.rowid "
+                    + "WHERE t.time >= ? AND t.time < ? LIMIT 1";
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setLong(1, fromInclusive);
                 ps.setLong(2, toExclusive);

@@ -25,9 +25,18 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.entity.EntityType;
 import org.junit.jupiter.api.Test;
 
+import net.coreprotect.command.PurgeCommand;
+import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.PurgeFilter;
+import net.coreprotect.database.logger.EntitySpawnLogger;
+import net.coreprotect.model.entity.EntitySpawnData;
+import net.coreprotect.model.entity.EntitySpawnIdentity;
 
 class PostgresWriteAndPurgeTest {
 
@@ -254,6 +263,7 @@ class PostgresWriteAndPurgeTest {
         }
 
         verify(unnestPs, times(1)).executeUpdate();
+        verify(mockArray, times(13)).free();
     }
 
     @Test
@@ -429,5 +439,370 @@ class PostgresWriteAndPurgeTest {
         }
         assertEquals(List.of(10, 20, 25, 30, 40), persisted);
         assertTrue(marks.isEmpty());
+    }
+
+    @Test
+    void sweepOrphanedEntitiesIncludesConstantTimeBoundsInsideNotExists() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        List<String> sqls = new ArrayList<>();
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            sqls.add(inv.getArgument(0));
+            return ps;
+        });
+        when(ps.executeUpdate()).thenReturn(3);
+
+        PurgeFilter filter = new PurgeFilter(1_600_000_000L, 1_700_000_000L, 0, null, List.of(), List.of(), List.of(), false);
+        long removed = PostgresPurgeExecutor.sweepOrphanedEntities(conn, "hp_", filter, null);
+
+        assertEquals(3L, removed);
+        assertEquals(1, sqls.size());
+        String sql = sqls.get(0);
+        assertTrue(sql.contains("FROM hp_block b WHERE b.time >= 1600000000 AND b.time < 1700000000 AND b.time = hp_entity.time"), sql);
+    }
+
+    @Test
+    void hasActiveEntityReferencesUsesAction13MaterializedActiveCtesAndPresencePreCheck() throws Exception {
+        Connection conn = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        List<String> sqls = new ArrayList<>();
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            sqls.add(inv.getArgument(0));
+            return ps;
+        });
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(false);
+
+        // 1. Pre-check says zero active rows: skips ALL queries for block, entity_container, entity_interaction!
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(
+                conn, "hp_", "block", 100L, 200L, PostgresPurgeExecutor.ActiveEntitySpawnPresence.NONE));
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(
+                conn, "hp_", "entity_container", 100L, 200L, PostgresPurgeExecutor.ActiveEntitySpawnPresence.NONE));
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(
+                conn, "hp_", "entity_interaction", 100L, 200L, PostgresPurgeExecutor.ActiveEntitySpawnPresence.NONE));
+        assertTrue(sqls.isEmpty(), "Expected 0 SQL queries when presence pre-check is NONE, got: " + sqls);
+
+        // 2. Only block_rowid active (kill_rowid absent): runs ONLY Arm 1 with WITH active AS MATERIALIZED and b.action = 13!
+        var blockOnly = new PostgresPurgeExecutor.ActiveEntitySpawnPresence(true, true, false);
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(conn, "hp_", "block", 100L, 200L, blockOnly));
+        assertEquals(1, sqls.size());
+        assertTrue(sqls.get(0).contains("WITH active AS MATERIALIZED (SELECT block_rowid FROM hp_entity_spawn WHERE removed = 0 AND block_rowid IS NOT NULL)"), sqls.get(0));
+        assertTrue(sqls.get(0).contains("AND b.action = 13 LIMIT 1"), sqls.get(0));
+
+        // 3. Only kill_rowid active: runs ONLY Arm 2 driven from WITH active AS MATERIALIZED!
+        sqls.clear();
+        var killOnly = new PostgresPurgeExecutor.ActiveEntitySpawnPresence(true, false, true);
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(conn, "hp_", "block", 100L, 200L, killOnly));
+        assertEquals(1, sqls.size());
+        assertTrue(sqls.get(0).contains("WITH active AS MATERIALIZED (SELECT kill_rowid FROM hp_entity_spawn WHERE removed = 0 AND kill_rowid IS NOT NULL)"), sqls.get(0));
+        assertTrue(sqls.get(0).contains("AND b.action = 3 AND b.type <> 0 LIMIT 1"), sqls.get(0));
+
+        // 4. entity_container / entity_interaction driven from WITH active AS MATERIALIZED!
+        sqls.clear();
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(conn, "hp_", "entity_container", 100L, 200L, blockOnly));
+        assertFalse(PostgresPurgeExecutor.hasActiveEntityReferencesInRange(conn, "hp_", "entity_interaction", 100L, 200L, blockOnly));
+        assertEquals(2, sqls.size());
+        assertTrue(sqls.get(0).contains("WITH active AS MATERIALIZED (SELECT rowid FROM hp_entity_spawn WHERE removed = 0)"), sqls.get(0));
+        assertTrue(sqls.get(0).contains("JOIN hp_entity_container t ON t.entity_spawn_rowid = a.rowid"), sqls.get(0));
+        assertTrue(sqls.get(1).contains("JOIN hp_entity_interaction t ON t.entity_spawn_rowid = a.rowid"), sqls.get(1));
+
+        // 5. probeActiveEntitySpawnPresence issues a single 1-RTT EXISTS probe
+        sqls.clear();
+        when(rs.next()).thenReturn(true);
+        when(rs.getBoolean(1)).thenReturn(true);
+        when(rs.getBoolean(2)).thenReturn(true);
+        when(rs.getBoolean(3)).thenReturn(false);
+        var probed = PostgresPurgeExecutor.probeActiveEntitySpawnPresence(conn, "hp_");
+        assertEquals(new PostgresPurgeExecutor.ActiveEntitySpawnPresence(true, true, false), probed);
+        assertEquals(1, sqls.size());
+        assertTrue(sqls.get(0).contains("EXISTS (SELECT 1 FROM hp_entity_spawn WHERE removed = 0 AND block_rowid IS NOT NULL)"), sqls.get(0));
+        assertTrue(sqls.get(0).contains("EXISTS (SELECT 1 FROM hp_entity_spawn WHERE removed = 0 AND kill_rowid IS NOT NULL)"), sqls.get(0));
+    }
+
+    @Test
+    void deleteOrphanedEntityRowsMaterializesCandidatesWithTimeExclusionOnPostgresWhileKeepingMysqlUnchanged() throws Exception {
+        PurgeFilter filter = new PurgeFilter(1_600_000_000L, 1_700_000_000L, 2, null, List.of(), List.of(), List.of(), false);
+
+        // MySQL/SQLite condition remains 100% unchanged
+        String mysqlCond = filter.unreferencedSpawnCondition("co_");
+        assertTrue(mysqlCond.contains("NOT EXISTS (SELECT 1 FROM co_entity_container WHERE entity_spawn_rowid=co_entity_spawn.rowid)"), mysqlCond);
+        assertFalse(mysqlCond.contains("ec.time >="), mysqlCond);
+
+        // PostgreSQL condition includes time exclusion bounds
+        String pgCond = filter.unreferencedSpawnCondition("hp_", DatabaseType.POSTGRESQL_TIMESCALEDB);
+        assertTrue(pgCond.contains("ec.time >= 1599999940 AND ec.time >= hp_entity_spawn.time - 60"), pgCond);
+        assertTrue(pgCond.contains("ei.time >= 1599999940 AND ei.time >= hp_entity_spawn.time - 60"), pgCond);
+
+        // PurgeCommand.deleteOrphanedEntityRows on PostgreSQL executes materialized keyset-paginated CTEs
+        DatabaseType prevType = ConfigHandler.databaseType;
+        try {
+            ConfigHandler.databaseType = DatabaseType.POSTGRESQL_TIMESCALEDB;
+            Connection conn = mock(Connection.class);
+            PreparedStatement ps = mock(PreparedStatement.class);
+            ResultSet rs = mock(ResultSet.class);
+            List<String> sqls = new ArrayList<>();
+            when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+                sqls.add(inv.getArgument(0));
+                return ps;
+            });
+            when(ps.executeQuery()).thenReturn(rs);
+            when(rs.next()).thenReturn(true, true, true);
+            when(rs.getLong(1)).thenReturn(5L, 5L, 5L);
+            when(rs.getInt(2)).thenReturn(50, 50, 50);
+            when(rs.getLong(3)).thenReturn(1L, 2L, 4L);
+
+            long deletedSpawns = PurgeCommand.deleteOrphanedEntityRows(conn, "hp_", filter);
+            assertEquals(4L, deletedSpawns);
+            assertEquals(3, sqls.size());
+
+            // 1. kill_rowid NULL update
+            assertTrue(sqls.get(0).contains("WITH cand AS MATERIALIZED ("), sqls.get(0));
+            assertTrue(sqls.get(0).contains("SET kill_rowid = NULL"), sqls.get(0));
+            // 2. block_rowid NULL update with action = 13 + time >= c.time - 60 + constant bound
+            assertTrue(sqls.get(1).contains("WITH cand AS MATERIALIZED ("), sqls.get(1));
+            assertTrue(sqls.get(1).contains("SET block_rowid = NULL"), sqls.get(1));
+            assertTrue(sqls.get(1).contains("e.action = 13"), sqls.get(1));
+            assertTrue(sqls.get(1).contains("e.time >= 1599999940 AND e.time >= c.time - 60"), sqls.get(1));
+            assertTrue(sqls.get(1).contains("es.wid = 2"), sqls.get(1));
+            // 3. unreferenced entity_spawn DELETE with materialized cand + ec.time/ei.time >= c.time - 60
+            assertTrue(sqls.get(2).contains("WITH cand AS MATERIALIZED ("), sqls.get(2));
+            assertTrue(sqls.get(2).contains("DELETE FROM hp_entity_spawn target USING cand c"), sqls.get(2));
+            assertTrue(sqls.get(2).contains("ec.time >= 1599999940 AND ec.time >= c.time - 60"), sqls.get(2));
+            assertTrue(sqls.get(2).contains("ei.time >= 1599999940 AND ei.time >= c.time - 60"), sqls.get(2));
+        }
+        finally {
+            ConfigHandler.databaseType = prevType;
+        }
+    }
+
+    @Test
+    void entitySpawnLoggerOnPostgresPreallocatesBlockRowIdPreservesCopyBatchingAndPerFlushSavepoint() throws Exception {
+        Connection conn = mock(Connection.class);
+        Statement txStmt = mock(Statement.class);
+        PreparedStatement seqPs = mock(PreparedStatement.class);
+        ResultSet seqRs = mock(ResultSet.class);
+        PreparedStatement spawnPs = mock(PreparedStatement.class);
+        ResultSet spawnRs = mock(ResultSet.class);
+        PreparedStatement unnestPs = mock(PreparedStatement.class);
+        Array mockArray = mock(Array.class);
+
+        List<String> executedPreparedSql = new ArrayList<>();
+        List<String> txSqls = new ArrayList<>();
+        when(conn.createStatement()).thenReturn(txStmt);
+        when(txStmt.execute(anyString())).thenAnswer(inv -> {
+            txSqls.add(inv.getArgument(0));
+            return false;
+        });
+        when(conn.isWrapperFor(any())).thenReturn(false);
+        when(conn.createArrayOf(anyString(), any())).thenReturn(mockArray);
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            executedPreparedSql.add(sql);
+            if ("SELECT nextval(?)".equals(sql)) return seqPs;
+            if (sql.contains("INSERT INTO co_entity_spawn")) return spawnPs;
+            if (sql.contains("UNNEST")) return unnestPs;
+            return mock(PreparedStatement.class);
+        });
+        when(seqPs.executeQuery()).thenReturn(seqRs);
+        when(seqRs.next()).thenReturn(true);
+        when(seqRs.getLong(1)).thenReturn(1000L);
+        when(spawnPs.executeQuery()).thenReturn(spawnRs);
+        when(spawnRs.next()).thenReturn(true, true);
+        when(spawnRs.getLong(1)).thenReturn(501L, 502L);
+        when(unnestPs.executeUpdate()).thenReturn(2);
+
+        World world = mock(World.class);
+        Location loc = new Location(world, 10.5, 64.0, 20.5);
+        EntitySpawnData spawn1 = EntitySpawnData.log(UUID.randomUUID(), EntityType.ZOMBIE, loc);
+        EntitySpawnData spawn2 = EntitySpawnData.log(UUID.randomUUID(), EntityType.SKELETON, loc);
+
+        try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL_TIMESCALEDB, "co_", new PostgresHiLoSequence(), 4, 64)) {
+            batch.begin();
+            EntitySpawnIdentity id1 = EntitySpawnLogger.logResolvedIdentity(batch, 1_700_000_000, 1, spawn1, loc, 1, 54, null);
+            EntitySpawnIdentity id2 = EntitySpawnLogger.logResolvedIdentity(batch, 1_700_000_001, 1, spawn2, loc, 1, 51, null);
+            assertTrue(id1.hasSpawnLog());
+            assertTrue(id2.hasSpawnLog());
+            assertEquals(501, id1.getRowId());
+            assertEquals(502, id2.getRowId());
+
+            // Neither spawn forced a premature flush or a linkEntitySpawnBlock UPDATE!
+            verify(unnestPs, never()).executeUpdate();
+            assertTrue(executedPreparedSql.stream().noneMatch(s -> s.contains("UPDATE co_entity_spawn SET block_rowid")),
+                    "Must pass pre-allocated blockRowId directly in INSERT without UPDATE: " + executedPreparedSql);
+            // Both entity_spawn INSERTs received non-null pre-allocated Hi-Lo blockRowIds 1 and 2
+            verify(spawnPs).setLong(2, 1L);
+            verify(spawnPs).setLong(2, 2L);
+
+            assertTrue(batch.commit());
+        }
+
+        // Single batched UNNEST flush on commit with its own per-flush savepoint (never spanning addEntitySpawn)
+        verify(unnestPs, times(1)).executeUpdate();
+        long spCount = txSqls.stream().filter(s -> s.startsWith("SAVEPOINT hp_batch_")).count();
+        long relCount = txSqls.stream().filter(s -> s.startsWith("RELEASE SAVEPOINT hp_batch_")).count();
+        assertEquals(1L, spCount, "Expected exactly 1 per-flush savepoint on commit: " + txSqls);
+        assertEquals(1L, relCount, "Expected exactly 1 savepoint release on commit: " + txSqls);
+        assertTrue(txSqls.stream().noneMatch(s -> s.contains("entity_spawn_log")),
+                "Must not wrap PG entity spawn in executeAtomically savepoint: " + txSqls);
+    }
+
+    @Test
+    void entitySpawnLoggerOnPostgresLeavesZeroOrphanedBlockRowWhenAddEntitySpawnFails() throws Exception {
+        Connection conn = mock(Connection.class);
+        Statement txStmt = mock(Statement.class);
+        PreparedStatement seqPs = mock(PreparedStatement.class);
+        ResultSet seqRs = mock(ResultSet.class);
+        PreparedStatement spawnPs = mock(PreparedStatement.class);
+        PreparedStatement unnestPs = mock(PreparedStatement.class);
+        when(conn.createStatement()).thenReturn(txStmt);
+        when(conn.isWrapperFor(any())).thenReturn(false);
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if ("SELECT nextval(?)".equals(sql)) return seqPs;
+            if (sql.contains("INSERT INTO co_entity_spawn")) return spawnPs;
+            if (sql.contains("UNNEST")) return unnestPs;
+            return mock(PreparedStatement.class);
+        });
+        when(seqPs.executeQuery()).thenReturn(seqRs);
+        when(seqRs.next()).thenReturn(true);
+        when(seqRs.getLong(1)).thenReturn(1000L);
+        when(spawnPs.executeQuery()).thenThrow(new SQLException("duplicate uuid", "23505"));
+
+        World world = mock(World.class);
+        Location loc = new Location(world, 10.5, 64.0, 20.5);
+        EntitySpawnData spawn = EntitySpawnData.log(UUID.randomUUID(), EntityType.ZOMBIE, loc);
+
+        try (PostgresCopyWriteBatch batch = new PostgresCopyWriteBatch(conn, DatabaseType.POSTGRESQL, "co_", new PostgresHiLoSequence(), 4, 64)) {
+            assertThrows(SQLException.class, () ->
+                    EntitySpawnLogger.logResolvedIdentity(batch, 1_700_000_000, 1, spawn, loc, 1, 54, null));
+            batch.flushAllHighVolumeBuffers();
+        }
+        verify(unnestPs, never()).executeUpdate();
+    }
+
+    @Test
+    void writeDictionaryUsesReturningOneRttHappyPathAndSelectFallbackOnlyForConflicts() throws Exception {
+        Connection conn = mock(Connection.class);
+        java.sql.DatabaseMetaData meta = mock(java.sql.DatabaseMetaData.class);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getURL()).thenReturn("jdbc:postgresql://localhost/test");
+        when(conn.getSchema()).thenReturn("public");
+
+        byte[] itemA = new byte[] { 10, 20, 30 };
+        byte[] itemB = new byte[] { 40, 50, 60 };
+        byte[] hashA = DeduplicationStore.sha256(itemA);
+        byte[] hashB = DeduplicationStore.sha256(itemB);
+
+        // 1. Happy path: INSERT ... RETURNING returns BOTH itemA and itemB -> 0 SELECT statements!
+        PreparedStatement insertPs1 = mock(PreparedStatement.class);
+        ResultSet insertRs1 = mock(ResultSet.class);
+        PreparedStatement selectPs1 = mock(PreparedStatement.class);
+        Array arr1 = mock(Array.class);
+        Array arr2 = mock(Array.class);
+        when(conn.createArrayOf(anyString(), any(Object[].class))).thenReturn(arr1, arr2);
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("RETURNING meta_hash,id")) return insertPs1;
+            if (sql.startsWith("SELECT meta_hash,id")) return selectPs1;
+            return mock(PreparedStatement.class);
+        });
+        when(insertPs1.executeQuery()).thenReturn(insertRs1);
+        when(insertRs1.next()).thenReturn(true, true, false);
+        when(insertRs1.getBytes(1)).thenReturn(hashA, hashB);
+        when(insertRs1.getLong(2)).thenReturn(101L, 102L);
+
+        DeduplicationStore store = new DeduplicationStore(4L * 1024L * 1024L);
+        DeduplicationStore.WriteDictionary dict1 = store.new WriteDictionary(conn, "hp_");
+        Long[] happyIds = dict1.itemIds(new byte[][] { itemA, itemB, itemA });
+        assertArrayEquals(new Long[] { 101L, 102L, 101L }, happyIds);
+        verify(insertPs1, times(1)).executeQuery();
+        verify(selectPs1, never()).executeQuery();
+        verify(arr1).free();
+        verify(arr2).free();
+
+        // 2. Concurrent conflict path: INSERT ... RETURNING returns ONLY itemA; itemB hits ON CONFLICT ->
+        //    follow-up SELECT runs ONLY for itemB!
+        PreparedStatement insertPs2 = mock(PreparedStatement.class);
+        ResultSet insertRs2 = mock(ResultSet.class);
+        PreparedStatement selectPs2 = mock(PreparedStatement.class);
+        ResultSet selectRs2 = mock(ResultSet.class);
+        List<Object[]> createdArrays = new ArrayList<>();
+        Array arr3 = mock(Array.class);
+        Array arr4 = mock(Array.class);
+        Array arr5 = mock(Array.class);
+        when(conn.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> {
+            createdArrays.add(inv.getArgument(1));
+            return switch (createdArrays.size()) {
+                case 1 -> arr3;
+                case 2 -> arr4;
+                default -> arr5;
+            };
+        });
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("RETURNING meta_hash,id")) return insertPs2;
+            if (sql.startsWith("SELECT meta_hash,id")) return selectPs2;
+            return mock(PreparedStatement.class);
+        });
+        when(insertPs2.executeQuery()).thenReturn(insertRs2);
+        when(insertRs2.next()).thenReturn(true, false);
+        when(insertRs2.getBytes(1)).thenReturn(hashA);
+        when(insertRs2.getLong(2)).thenReturn(201L);
+
+        when(selectPs2.executeQuery()).thenReturn(selectRs2);
+        when(selectRs2.next()).thenReturn(true, false);
+        when(selectRs2.getBytes(1)).thenReturn(hashB);
+        when(selectRs2.getLong(2)).thenReturn(202L);
+
+        DeduplicationStore.WriteDictionary dict2 = store.new WriteDictionary(conn, "hp_");
+        Long[] conflictIds = dict2.itemIds(new byte[][] { itemA, itemB });
+        assertArrayEquals(new Long[] { 201L, 202L }, conflictIds);
+        verify(insertPs2, times(1)).executeQuery();
+        verify(selectPs2, times(1)).executeQuery();
+        // Verify the follow-up SELECT array contained ONLY the 1 unresolved hash (hashB), not hashA!
+        assertEquals(3, createdArrays.size());
+        assertEquals(1, createdArrays.get(2).length);
+        assertArrayEquals(hashB, (byte[]) createdArrays.get(2)[0]);
+        verify(arr3).free();
+        verify(arr4).free();
+        verify(arr5).free();
+
+        // 3. Skull profileIds happy path: 1-RTT RETURNING profile_hash,id without follow-up SELECT
+        var profile = new DeduplicationStore.SkullProfile("Alex", new byte[] { 1, 2, 3 });
+        PreparedStatement profInsert = mock(PreparedStatement.class);
+        ResultSet profInsertRs = mock(ResultSet.class);
+        PreparedStatement profSelect = mock(PreparedStatement.class);
+        List<byte[]> capturedProfileHashes = new ArrayList<>();
+        Array pArr1 = mock(Array.class);
+        Array pArr2 = mock(Array.class);
+        Array pArr3 = mock(Array.class);
+        int[] pIdx = { 0 };
+        when(conn.createArrayOf(anyString(), any(Object[].class))).thenAnswer(inv -> {
+            int idx = pIdx[0]++;
+            if (idx == 0) {
+                capturedProfileHashes.add((byte[]) ((Object[]) inv.getArgument(1))[0]);
+                return pArr1;
+            }
+            return idx == 1 ? pArr2 : pArr3;
+        });
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("RETURNING profile_hash,id")) return profInsert;
+            if (sql.startsWith("SELECT profile_hash,id")) return profSelect;
+            return mock(PreparedStatement.class);
+        });
+        when(profInsert.executeQuery()).thenReturn(profInsertRs);
+        when(profInsertRs.next()).thenReturn(true, false);
+        when(profInsertRs.getBytes(1)).thenAnswer(inv -> capturedProfileHashes.get(0));
+        when(profInsertRs.getInt(2)).thenReturn(777);
+
+        Integer[] profileIds = dict2.profileIds(new DeduplicationStore.SkullProfile[] { profile });
+        assertArrayEquals(new Integer[] { 777 }, profileIds);
+        verify(profInsert, times(1)).executeQuery();
+        verify(profSelect, never()).executeQuery();
+        verify(pArr1).free();
+        verify(pArr2).free();
+        verify(pArr3).free();
     }
 }

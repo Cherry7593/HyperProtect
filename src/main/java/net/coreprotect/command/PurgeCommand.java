@@ -858,29 +858,10 @@ public class PurgeCommand {
         int batchSize = PostgresPurgeExecutor.DEFAULT_DELETE_BATCH_SIZE;
 
         if (isPostgres) {
-            String killNullQuery = "UPDATE " + retainedPrefix + "entity_spawn SET kill_rowid = NULL "
-                    + "WHERE rowid IN (SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
-                    + "WHERE es.time < " + cutoff + " AND es.kill_rowid IS NOT NULL "
-                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity e WHERE e.rowid = es.kill_rowid) "
-                    + "LIMIT " + batchSize + ")";
-            executeBatchedPurgeUpdate(connection, killNullQuery, batchSize);
-
-            String blockTimeRange = "es.time < " + cutoff + (startTime > 0L ? " AND es.time >= " + startTime : "");
-            // Tracking can predate the spawn log. linkEntitySpawnBlock stores a rowid, not its event time.
-            String blockNullQuery = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid = NULL "
-                    + "WHERE rowid IN (SELECT es.rowid FROM " + retainedPrefix + "entity_spawn es "
-                    + "WHERE " + blockTimeRange + " AND es.block_rowid IS NOT NULL "
-                    + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e WHERE e.rowid = es.block_rowid) "
-                    + "LIMIT " + batchSize + ")";
-            executeBatchedPurgeUpdate(connection, blockNullQuery, batchSize);
-
+            executeKeysetBatchedPurgeCte(connection, buildPostgresKillNullSql(retainedPrefix, filter, batchSize), batchSize);
+            executeKeysetBatchedPurgeCte(connection, buildPostgresBlockNullSql(retainedPrefix, filter, batchSize), batchSize);
             requirePurgeNotCancelled();
-            return PostgresPurgeExecutor.deleteBatchedByRowId(
-                    connection,
-                    retainedPrefix + "entity_spawn",
-                    filter.unreferencedSpawnCondition(retainedPrefix),
-                    batchSize,
-                    PurgeCommand::requirePurgeNotCancelled);
+            return executeKeysetBatchedPurgeCte(connection, buildPostgresUnreferencedSpawnDeleteSql(retainedPrefix, filter, batchSize), batchSize);
         }
 
         String query;
@@ -902,18 +883,96 @@ public class PurgeCommand {
         return executePurgeUpdate(connection, query);
     }
 
-    private static long executeBatchedPurgeUpdate(Connection connection, String query, int batchSize) throws SQLException, InterruptedException {
-        long total = 0L;
-        for (;;) {
-            requirePurgeNotCancelled();
-            long affected = executePurgeUpdate(connection, query);
-            total += affected;
-            Database.renewRelationalLockOnConnection(connection);
-            if (affected < batchSize) {
-                break;
+    static String buildPostgresKillNullSql(String retainedPrefix, PurgeFilter filter, int batchSize) {
+        long cutoff = filter.endTime();
+        int worldId = filter.worldId();
+        StringBuilder candWhere = new StringBuilder("es.rowid > ? AND es.time < ").append(cutoff);
+        if (worldId > 0) {
+            candWhere.append(" AND es.wid = ").append(worldId);
+        }
+        candWhere.append(" AND es.kill_rowid IS NOT NULL");
+        return "WITH cand AS MATERIALIZED ("
+                + "SELECT es.rowid, es.kill_rowid FROM " + retainedPrefix + "entity_spawn es "
+                + "WHERE " + candWhere + " ORDER BY es.rowid ASC LIMIT " + batchSize
+                + "), upd AS ("
+                + "UPDATE " + retainedPrefix + "entity_spawn target SET kill_rowid = NULL "
+                + "FROM cand c WHERE target.rowid = c.rowid "
+                + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity e WHERE e.rowid = c.kill_rowid) "
+                + "RETURNING target.rowid"
+                + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM upd) FROM cand";
+    }
+
+    static String buildPostgresBlockNullSql(String retainedPrefix, PurgeFilter filter, int batchSize) {
+        long cutoff = filter.endTime();
+        long startTime = filter.startTime();
+        int worldId = filter.worldId();
+        StringBuilder candWhere = new StringBuilder("es.rowid > ? AND es.time < ").append(cutoff);
+        if (startTime > 0L) {
+            candWhere.append(" AND es.time >= ").append(startTime);
+        }
+        if (worldId > 0) {
+            candWhere.append(" AND es.wid = ").append(worldId);
+        }
+        candWhere.append(" AND es.block_rowid IS NOT NULL");
+        String constantTimeBound = startTime > 0L ? " AND e.time >= " + Math.max(0L, startTime - 60L) : "";
+        // Tracking can predate the spawn log (so e.time >= es.time); allow 60s slack while enabling chunk exclusion.
+        return "WITH cand AS MATERIALIZED ("
+                + "SELECT es.rowid, es.block_rowid, es.time FROM " + retainedPrefix + "entity_spawn es "
+                + "WHERE " + candWhere + " ORDER BY es.rowid ASC LIMIT " + batchSize
+                + "), upd AS ("
+                + "UPDATE " + retainedPrefix + "entity_spawn target SET block_rowid = NULL "
+                + "FROM cand c WHERE target.rowid = c.rowid "
+                + "AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block e "
+                + "WHERE e.rowid = c.block_rowid AND e.action = " + LookupActions.ENTITY_SPAWN
+                + constantTimeBound
+                + " AND e.time >= c.time - 60) "
+                + "RETURNING target.rowid"
+                + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM upd) FROM cand";
+    }
+
+    static String buildPostgresUnreferencedSpawnDeleteSql(String retainedPrefix, PurgeFilter filter, int batchSize) {
+        return "WITH cand AS MATERIALIZED ("
+                + "SELECT es.rowid, es.time FROM " + retainedPrefix + "entity_spawn es "
+                + "WHERE es.rowid > ? AND " + filter.unreferencedSpawnBaseCondition("es.")
+                + " ORDER BY es.rowid ASC LIMIT " + batchSize
+                + "), del AS ("
+                + "DELETE FROM " + retainedPrefix + "entity_spawn target USING cand c "
+                + "WHERE target.rowid = c.rowid "
+                + "AND " + filter.unreferencedSpawnNotExists(retainedPrefix, "c")
+                + " RETURNING target.rowid"
+                + ") SELECT COUNT(*), COALESCE(MAX(rowid), 0), (SELECT COUNT(*) FROM del) FROM cand";
+    }
+
+    private static long executeKeysetBatchedPurgeCte(Connection connection, String sql, int batchSize) throws SQLException, InterruptedException {
+        long totalAffected = 0L;
+        int lastRowId = 0;
+        try (PreparedStatement ps = preparePurgeStatement(connection, sql)) {
+            for (;;) {
+                requirePurgeNotCancelled();
+                ps.setInt(1, lastRowId);
+                long candCount;
+                int maxRowId;
+                long affected;
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs == null || !rs.next()) {
+                        break;
+                    }
+                    candCount = rs.getLong(1);
+                    maxRowId = rs.getInt(2);
+                    affected = rs.getLong(3);
+                }
+                totalAffected += affected;
+                Database.renewRelationalLockOnConnection(connection);
+                if (candCount < batchSize || maxRowId <= lastRowId) {
+                    break;
+                }
+                lastRowId = maxRowId;
             }
         }
-        return total;
+        finally {
+            activePurgeStatement = null;
+        }
+        return totalAffected;
     }
 
     private static String formatPurgeTableName(String table) {

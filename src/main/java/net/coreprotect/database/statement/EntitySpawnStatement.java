@@ -42,7 +42,7 @@ import net.coreprotect.utility.serialize.EntityDataCodec.Kind;
 public final class EntitySpawnStatement {
 
     private static final String SPAWN_IDENTITY_COLUMNS = "rowid AS id,uuid,wid,origin_x,origin_y,origin_z,block_rowid";
-    private static final String LOOKUP_COLUMNS = "rowid AS id,block_rowid,time,uuid,current_wid,x,y,z";
+    private static final String LOOKUP_COLUMNS = "rowid AS id,block_rowid,time,uuid,wid,origin_x,origin_y,origin_z,current_wid,x,y,z";
 
     private EntitySpawnStatement() {
         throw new IllegalStateException("Database class");
@@ -166,7 +166,7 @@ public final class EntitySpawnStatement {
 
     public static Set<UUID> loadActiveUuids(Connection connection, Location location, Integer[] radius, long startTime, long endTime) throws Exception {
         Set<UUID> uuids = new HashSet<>();
-        readChunkRows(connection, "uuid", true, location, radius, startTime, endTime,
+        readChunkRows(connection, "uuid", true, location, radius, startTime, endTime, -1,
                 row -> uuids.add(UUID.fromString(row.getString("uuid"))));
         return uuids;
     }
@@ -182,18 +182,42 @@ public final class EntitySpawnStatement {
 
         Map<UUID, EntityLookupContext.Row> rows = new LinkedHashMap<>();
         Set<UUID> databaseCandidates = new HashSet<>();
-        readChunkRows(connection, LOOKUP_COLUMNS + ",removed", false, location, radius, startTime, endTime, resultSet -> {
-            EntityLookupContext.Row row = lookupRow(resultSet);
-            rows.put(row.getUuid(), row);
-            if (resultSet.getInt("removed") == 0) {
-                databaseCandidates.add(row.getUuid());
+        boolean[] overflowed = { false };
+        int probeLimit = EntityLookupContext.MAXIMUM_REUSABLE_ROWS + 1;
+        readChunkRows(connection, LOOKUP_COLUMNS + ",removed", false, location, radius, startTime, endTime, probeLimit, resultSet -> {
+            if (overflowed[0]) {
+                return;
             }
+            if (rows.size() >= EntityLookupContext.MAXIMUM_REUSABLE_ROWS) {
+                overflowed[0] = true;
+                rows.clear();
+                databaseCandidates.clear();
+                return;
+            }
+            UUID uuid = UUID.fromString(resultSet.getString("uuid"));
+            if (resultSet.getInt("removed") == 0) {
+                databaseCandidates.add(uuid);
+            }
+            rows.put(uuid, lookupRow(resultSet, uuid));
         });
 
+        if (overflowed[0]) {
+            // Bounded LIMIT 10001 stopped streaming dead rows; fetch only active (removed = 0) candidates
+            // via the tiny partial index hp_entity_spawn_active_spatial_idx.
+            readChunkRows(connection, "uuid", true, location, radius, startTime, endTime, -1,
+                    row -> databaseCandidates.add(UUID.fromString(row.getString("uuid"))));
+        }
+
         EntitySpawnTracking.LoadedEntityRadius loadedEntities = EntitySpawnTracking.findLoadedEntities(location, radius, databaseCandidates);
+        if (overflowed[0]) {
+            return EntityLookupContext.overflowed(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
+        }
         Set<UUID> missing = new HashSet<>(loadedEntities.getInside());
         missing.removeAll(rows.keySet());
         if (!missing.isEmpty()) {
+            if (rows.size() + missing.size() > EntityLookupContext.MAXIMUM_REUSABLE_ROWS) {
+                return EntityLookupContext.overflowed(loadedEntities.getInside(), loadedEntities.getLoadedCandidates());
+            }
             for (EntityLookupContext.Row row : loadLookupRows(connection, missing)) {
                 rows.put(row.getUuid(), row);
             }
@@ -201,9 +225,8 @@ public final class EntitySpawnStatement {
         return EntityLookupContext.reusable(loadedEntities.getInside(), loadedEntities.getLoadedCandidates(), rows.values());
     }
 
-    private static void readChunkRows(Connection connection, String columns, boolean activeOnly, Location location, Integer[] radius, long startTime,
-            long endTime, StatementBatches.RowReader read) throws Exception {
-        StringBuilder query = new StringBuilder("SELECT ").append(columns).append(" FROM ").append(ConfigHandler.prefix)
+    public static String buildChunkRowsQuery(String prefix, String columns, boolean activeOnly, long startTime, long endTime, int limit) {
+        StringBuilder query = new StringBuilder("SELECT ").append(columns).append(" FROM ").append(prefix)
                 .append("entity_spawn WHERE current_wid=? AND x>=? AND x<? AND z>=? AND z<?");
         if (activeOnly) {
             query.append(" AND removed=0");
@@ -214,8 +237,17 @@ public final class EntitySpawnStatement {
         if (endTime > 0L) {
             query.append(" AND time<=?");
         }
+        if (limit > 0) {
+            query.append(" LIMIT ?");
+        }
+        return query.toString();
+    }
 
-        try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
+    private static void readChunkRows(Connection connection, String columns, boolean activeOnly, Location location, Integer[] radius, long startTime,
+            long endTime, int limit, StatementBatches.RowReader read) throws Exception {
+        String query = buildChunkRowsQuery(ConfigHandler.prefix, columns, activeOnly, startTime, endTime, limit);
+
+        try (PreparedStatement statement = connection.prepareStatement(query)) {
             statement.setInt(1, WorldUtils.getWorldId(location.getWorld().getName()));
             statement.setDouble(2, (double) chunkStart(radius[1]));
             statement.setDouble(3, (double) (chunkStart(radius[2]) + 16L));
@@ -226,7 +258,10 @@ public final class EntitySpawnStatement {
                 statement.setLong(parameterIndex++, startTime);
             }
             if (endTime > 0L) {
-                statement.setLong(parameterIndex, endTime);
+                statement.setLong(parameterIndex++, endTime);
+            }
+            if (limit > 0) {
+                statement.setInt(parameterIndex, limit);
             }
             StatementBatches.readRows(statement, read);
         }
@@ -245,6 +280,10 @@ public final class EntitySpawnStatement {
     }
 
     private static EntityLookupContext.Row lookupRow(ResultSet resultSet) throws SQLException {
+        return lookupRow(resultSet, UUID.fromString(resultSet.getString("uuid")));
+    }
+
+    private static EntityLookupContext.Row lookupRow(ResultSet resultSet, UUID uuid) throws SQLException {
         long blockRowId = resultSet.getLong("block_rowid");
         Long linkedBlockRowId = resultSet.wasNull() ? null : blockRowId;
         long time = resultSet.getLong("time");
@@ -253,11 +292,15 @@ public final class EntitySpawnStatement {
                 resultSet.getInt("id"),
                 linkedBlockRowId,
                 lookupTime,
-                UUID.fromString(resultSet.getString("uuid")),
+                uuid,
                 nullableInteger(resultSet, "current_wid"),
                 nullableDouble(resultSet, "x"),
                 nullableDouble(resultSet, "y"),
-                nullableDouble(resultSet, "z")
+                nullableDouble(resultSet, "z"),
+                nullableInteger(resultSet, "wid"),
+                nullableDouble(resultSet, "origin_x"),
+                nullableDouble(resultSet, "origin_y"),
+                nullableDouble(resultSet, "origin_z")
         );
     }
 

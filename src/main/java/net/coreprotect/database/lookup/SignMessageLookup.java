@@ -76,7 +76,7 @@ public class SignMessageLookup {
             List<SignRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (type.isPostgreSQL() && safePage == 1) {
+            if (type.isPostgreSQL()) {
                 for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, 0L, false)) {
                     LookupRaw.BoundSql probeWhere = buildSignWhere(worldId, x, y, z, probeTime, type);
                     InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("sign", index,

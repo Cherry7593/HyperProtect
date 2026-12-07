@@ -47,6 +47,46 @@ public final class EntitySpawnLogger {
         int worldId = WorldUtils.getWorldId(location.getWorld().getName());
         int entityId = EntityUtils.getEntityId(type);
 
+        return logResolvedIdentity(batch, time, userId, data, location, worldId, entityId, existingIdentity);
+    }
+
+    public static EntitySpawnIdentity logResolvedIdentity(
+            ConsumerWriteBatch batch,
+            int time,
+            int userId,
+            EntitySpawnData data,
+            Location location,
+            int worldId,
+            int entityId,
+            EntitySpawnIdentity existingIdentity) throws Exception {
+        if (batch.supportsPreallocatedBlockId()) {
+            long blockRowId = batch.allocateBlockRowId();
+            EntitySpawnIdentity identity = existingIdentity;
+            if (identity == null) {
+                Location currentLocation = data.getLocation();
+                int currentWorldId = (currentLocation == location || currentLocation.getWorld() == location.getWorld())
+                        ? worldId
+                        : WorldUtils.getWorldId(currentLocation.getWorld().getName());
+                int trackingRowId = batch.addEntitySpawn(
+                        time, blockRowId, null, data.getUuid(),
+                        worldId, currentWorldId,
+                        location.getX(), location.getY(), location.getZ(),
+                        currentLocation.getX(), currentLocation.getY(), currentLocation.getZ(),
+                        currentLocation.getYaw(), currentLocation.getPitch(),
+                        null, 0);
+                identity = new EntitySpawnIdentity(trackingRowId, data.getUuid(), worldId, location.getX(), location.getY(), location.getZ());
+            }
+            else {
+                EntitySpawnStatement.linkBlock(batch, identity.getRowId(), blockRowId);
+            }
+            batch.addBlockWithAllocatedId(
+                    blockRowId, time, userId, worldId,
+                    location.getBlockX(), location.getBlockY(), location.getBlockZ(),
+                    entityId, identity.getRowId(), null, null, LookupActions.ENTITY_SPAWN, 0);
+            identity.markSpawnLogged();
+            return identity;
+        }
+
         EntitySpawnIdentity[] identity = { existingIdentity };
         batch.executeAtomically("entity_spawn_log", () -> {
             if (identity[0] == null) {

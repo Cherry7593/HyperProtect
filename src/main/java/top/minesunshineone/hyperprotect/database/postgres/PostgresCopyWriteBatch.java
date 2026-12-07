@@ -222,16 +222,34 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public long addBlockReturningId(int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
-        long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
+        long rowId = allocateBlockRowId();
+        addBlockWithAllocatedId(rowId, time, userId, worldId, x, y, z, type, data, meta, blockData, action, rolledBack);
+        return rowId;
+    }
+
+    @Override
+    public boolean supportsPreallocatedBlockId() {
+        return true;
+    }
+
+    @Override
+    public long allocateBlockRowId() throws Exception {
+        return hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
+    }
+
+    @Override
+    public void addBlockWithAllocatedId(long rowId, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
+        if (rowId <= 0L) {
+            throw new IllegalArgumentException("Pre-allocated block rowId must be positive: " + rowId);
+        }
         blockBuffer.add(new BlockRow(
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         // rowId is allocated client-side via Hi-Lo and no FK or same-tx SELECT requires premature
-        // visibility before executeAtomically/commit; preserve full binary COPY batches.
+        // visibility before commit; preserve full binary COPY batches and per-flush savepoints.
         if (blockBuffer.size() >= flushThreshold) {
             flushBlocks();
         }
-        return rowId;
     }
 
     @Override
@@ -383,11 +401,15 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private void flushSkulls() throws SQLException {
         if (skullBuffer.isEmpty()) return;
         Integer[] profiles = dictionary.profileIds(skullBuffer.stream().map(SkullRow::profile).toArray(DeduplicationStore.SkullProfile[]::new));
+        List<Array> arrays = new ArrayList<>(3);
         try (var insert = connection.prepareStatement("INSERT INTO " + prefix + "skull(rowid,time,profile_id) SELECT * FROM unnest(?::int[],?::bigint[],?::int[])")) {
-            bindArray(insert, 1, "int4", skullBuffer.stream().map(SkullRow::rowId).toArray(Integer[]::new));
-            bindArray(insert, 2, "bigint", skullBuffer.stream().map(SkullRow::time).toArray(Long[]::new));
-            bindArray(insert, 3, "int4", profiles);
+            bindArray(insert, 1, "int4", skullBuffer.stream().map(SkullRow::rowId).toArray(Integer[]::new), arrays);
+            bindArray(insert, 2, "bigint", skullBuffer.stream().map(SkullRow::time).toArray(Long[]::new), arrays);
+            bindArray(insert, 3, "int4", profiles, arrays);
             insert.executeUpdate();
+        }
+        finally {
+            freeArrays(arrays);
         }
         skullBuffer.clear();
     }
@@ -683,16 +705,16 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         }
     }
 
-    private void bindYArray(PreparedStatement ps, int index, Integer[] ys, boolean legacySmallIntY) throws SQLException {
+    private void bindYArray(PreparedStatement ps, int index, Integer[] ys, boolean legacySmallIntY, List<Array> allocated) throws SQLException {
         if (legacySmallIntY) {
             Short[] clamped = new Short[ys.length];
             for (int i = 0; i < ys.length; i++) {
                 clamped[i] = PostgresSchema.clampSmallInt(ys[i]);
             }
-            bindArray(ps, index, "int2", clamped);
+            bindArray(ps, index, "int2", clamped, allocated);
         }
         else {
-            bindArray(ps, index, "int4", ys);
+            bindArray(ps, index, "int4", ys, allocated);
         }
     }
 
@@ -728,21 +750,25 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) "
                 + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::bytea[], ?::smallint[], ?::smallint[])";
+        List<Array> arrays = new ArrayList<>(13);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            bindArray(ps, 1, "bigint", rowIds);
-            bindArray(ps, 2, "bigint", times);
-            bindArray(ps, 3, "int4", users);
-            bindArray(ps, 4, "int2", wids);
-            bindArray(ps, 5, "int4", xs);
-            bindYArray(ps, 6, ys, legacySmallIntY);
-            bindArray(ps, 7, "int4", zs);
-            bindArray(ps, 8, "int4", types);
-            bindArray(ps, 9, "int4", datas);
-            bindArray(ps, 10, "bigint", ids);
-            bindArray(ps, 11, "bytea", blockDatas);
-            bindArray(ps, 12, "int2", actions);
-            bindArray(ps, 13, "int2", rolledBacks);
+            bindArray(ps, 1, "bigint", rowIds, arrays);
+            bindArray(ps, 2, "bigint", times, arrays);
+            bindArray(ps, 3, "int4", users, arrays);
+            bindArray(ps, 4, "int2", wids, arrays);
+            bindArray(ps, 5, "int4", xs, arrays);
+            bindYArray(ps, 6, ys, legacySmallIntY, arrays);
+            bindArray(ps, 7, "int4", zs, arrays);
+            bindArray(ps, 8, "int4", types, arrays);
+            bindArray(ps, 9, "int4", datas, arrays);
+            bindArray(ps, 10, "bigint", ids, arrays);
+            bindArray(ps, 11, "bytea", blockDatas, arrays);
+            bindArray(ps, 12, "int2", actions, arrays);
+            bindArray(ps, 13, "int2", rolledBacks, arrays);
             ps.executeUpdate();
+        }
+        finally {
+            freeArrays(arrays);
         }
     }
 
@@ -778,21 +804,25 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
                 + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
+        List<Array> arrays = new ArrayList<>(13);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            bindArray(ps, 1, "bigint", rowIds);
-            bindArray(ps, 2, "bigint", times);
-            bindArray(ps, 3, "int4", users);
-            bindArray(ps, 4, "int2", wids);
-            bindArray(ps, 5, "int4", xs);
-            bindYArray(ps, 6, ys, legacySmallIntY);
-            bindArray(ps, 7, "int4", zs);
-            bindArray(ps, 8, "int4", types);
-            bindArray(ps, 9, "int4", datas);
-            bindArray(ps, 10, "int4", amounts);
-            bindArray(ps, 11, "bigint", ids);
-            bindArray(ps, 12, "int2", actions);
-            bindArray(ps, 13, "int2", rolledBacks);
+            bindArray(ps, 1, "bigint", rowIds, arrays);
+            bindArray(ps, 2, "bigint", times, arrays);
+            bindArray(ps, 3, "int4", users, arrays);
+            bindArray(ps, 4, "int2", wids, arrays);
+            bindArray(ps, 5, "int4", xs, arrays);
+            bindYArray(ps, 6, ys, legacySmallIntY, arrays);
+            bindArray(ps, 7, "int4", zs, arrays);
+            bindArray(ps, 8, "int4", types, arrays);
+            bindArray(ps, 9, "int4", datas, arrays);
+            bindArray(ps, 10, "int4", amounts, arrays);
+            bindArray(ps, 11, "bigint", ids, arrays);
+            bindArray(ps, 12, "int2", actions, arrays);
+            bindArray(ps, 13, "int2", rolledBacks, arrays);
             ps.executeUpdate();
+        }
+        finally {
+            freeArrays(arrays);
         }
     }
 
@@ -830,22 +860,26 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) "
                 + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::int[], ?::int[], ?::bigint[], ?::smallint[], ?::smallint[])";
+        List<Array> arrays = new ArrayList<>(14);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            bindArray(ps, 1, "bigint", rowIds);
-            bindArray(ps, 2, "bigint", times);
-            bindArray(ps, 3, "int4", users);
-            bindArray(ps, 4, "int4", spawnIds);
-            bindArray(ps, 5, "int2", wids);
-            bindArray(ps, 6, "int4", xs);
-            bindYArray(ps, 7, ys, legacySmallIntY);
-            bindArray(ps, 8, "int4", zs);
-            bindArray(ps, 9, "int4", types);
-            bindArray(ps, 10, "int4", datas);
-            bindArray(ps, 11, "int4", amounts);
-            bindArray(ps, 12, "bigint", ids);
-            bindArray(ps, 13, "int2", actions);
-            bindArray(ps, 14, "int2", rolledBacks);
+            bindArray(ps, 1, "bigint", rowIds, arrays);
+            bindArray(ps, 2, "bigint", times, arrays);
+            bindArray(ps, 3, "int4", users, arrays);
+            bindArray(ps, 4, "int4", spawnIds, arrays);
+            bindArray(ps, 5, "int2", wids, arrays);
+            bindArray(ps, 6, "int4", xs, arrays);
+            bindYArray(ps, 7, ys, legacySmallIntY, arrays);
+            bindArray(ps, 8, "int4", zs, arrays);
+            bindArray(ps, 9, "int4", types, arrays);
+            bindArray(ps, 10, "int4", datas, arrays);
+            bindArray(ps, 11, "int4", amounts, arrays);
+            bindArray(ps, 12, "bigint", ids, arrays);
+            bindArray(ps, 13, "int2", actions, arrays);
+            bindArray(ps, 14, "int2", rolledBacks, arrays);
             ps.executeUpdate();
+        }
+        finally {
+            freeArrays(arrays);
         }
     }
 
@@ -879,26 +913,44 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         String yType = legacySmallIntY ? "smallint" : "int";
         String sql = "INSERT INTO " + prefix + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) "
                 + "SELECT * FROM UNNEST(?::bigint[], ?::bigint[], ?::int[], ?::smallint[], ?::int[], ?::" + yType + "[], ?::int[], ?::int[], ?::bigint[], ?::int[], ?::smallint[], ?::smallint[])";
+        List<Array> arrays = new ArrayList<>(12);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            bindArray(ps, 1, "bigint", rowIds);
-            bindArray(ps, 2, "bigint", times);
-            bindArray(ps, 3, "int4", users);
-            bindArray(ps, 4, "int2", wids);
-            bindArray(ps, 5, "int4", xs);
-            bindYArray(ps, 6, ys, legacySmallIntY);
-            bindArray(ps, 7, "int4", zs);
-            bindArray(ps, 8, "int4", types);
-            bindArray(ps, 9, "bigint", ids);
-            bindArray(ps, 10, "int4", amounts);
-            bindArray(ps, 11, "int2", actions);
-            bindArray(ps, 12, "int2", rolledBacks);
+            bindArray(ps, 1, "bigint", rowIds, arrays);
+            bindArray(ps, 2, "bigint", times, arrays);
+            bindArray(ps, 3, "int4", users, arrays);
+            bindArray(ps, 4, "int2", wids, arrays);
+            bindArray(ps, 5, "int4", xs, arrays);
+            bindYArray(ps, 6, ys, legacySmallIntY, arrays);
+            bindArray(ps, 7, "int4", zs, arrays);
+            bindArray(ps, 8, "int4", types, arrays);
+            bindArray(ps, 9, "bigint", ids, arrays);
+            bindArray(ps, 10, "int4", amounts, arrays);
+            bindArray(ps, 11, "int2", actions, arrays);
+            bindArray(ps, 12, "int2", rolledBacks, arrays);
             ps.executeUpdate();
+        }
+        finally {
+            freeArrays(arrays);
         }
     }
 
-    private void bindArray(PreparedStatement ps, int index, String sqlType, Object[] values) throws SQLException {
+    private void bindArray(PreparedStatement ps, int index, String sqlType, Object[] values, List<Array> allocated) throws SQLException {
         Array array = connection.createArrayOf(sqlType, values);
+        allocated.add(array);
         ps.setArray(index, array);
+    }
+
+    private static void freeArrays(List<Array> arrays) {
+        for (Array array : arrays) {
+            if (array != null) {
+                try {
+                    array.free();
+                }
+                catch (SQLException ignored) {
+                }
+            }
+        }
+        arrays.clear();
     }
 
     private boolean canUseBinaryCopy() {

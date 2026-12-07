@@ -71,7 +71,7 @@ public class InteractionLookup {
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (type.isPostgreSQL() && safePage == 1) {
+            if (type.isPostgreSQL()) {
                 for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
                     LookupRaw.BoundSql probeWhere = buildInteractionWhere(worldId, x, y, z, probeTime, type);
                     InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index,

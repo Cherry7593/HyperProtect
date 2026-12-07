@@ -176,7 +176,12 @@ public class BlockAPI {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
             DatabaseType type = LookupFilter.activeType();
             TablePrefix prefix = TablePrefix.current();
-            LookupRaw.BoundSql bound = buildBlockLookupQuery(filter, selected, blocksOnly, prefix, type);
+            LookupFilter activeFilter = filter.tightenForRollback(connection,
+                    new short[] { LookupRaw.ROLLBACK_TABLE_BLOCK }, false, prefix, type);
+            if (activeFilter == null) {
+                return;
+            }
+            LookupRaw.BoundSql bound = buildBlockLookupQuery(activeFilter, selected, blocksOnly, prefix, type);
 
             try (PreparedStatement statement = LookupFilter.prepareAndBind(connection, bound);
                     ResultSet results = statement.executeQuery()) {
@@ -198,22 +203,59 @@ public class BlockAPI {
     static LookupRaw.BoundSql buildBlockLookupQuery(LookupFilter filter, LookupOptions selected, boolean blocksOnly,
             TablePrefix prefix, DatabaseType type) {
         DatabaseType resolvedType = type != null ? type : DatabaseType.MYSQL;
+        String userColumn = resolvedType.getUserColumn();
         String rolledBackExpr = LookupRaw.useRollbackStateTable(resolvedType) ? "0 AS rolled_back" : "rolled_back";
         String order = InspectorLookup.descendingEventOrder(resolvedType);
-        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
-        sb.append("SELECT rowid AS id,time,").append(resolvedType.getUserColumn())
-                .append(",action,type,data,blockdata,").append(rolledBackExpr).append(",wid,x,y,z FROM ")
-                .append(filter.baseTable("block", "", prefix)).append(' ')
-                .append(filter.widIndexHint("block", resolvedType));
-        filter.appendWhere(sb, "block", "", resolvedType);
-        filter.appendRollbackWhere(sb, "block", "", false, prefix, resolvedType);
-        filter.appendBlockMaterialWhere(sb, resolvedType);
         int[] actions = blocksOnly && selected.getBlockActions().isEmpty()
                 ? new int[] { BlockAction.BREAK.id(), BlockAction.PLACE.id(), BlockAction.INTERACTION.id() }
                 : selected.getBlockActions().stream().mapToInt(BlockAction::id).toArray();
-        LookupFilter.appendActionWhere(sb, "", actions, resolvedType);
-        sb.append(" ORDER BY ").append(order);
-        filter.appendLimit(sb);
+
+        boolean driven = filter.isDrivenByRollbackState("block", resolvedType);
+        boolean rareAction = LookupFilter.isRareActionFilter("block", actions);
+        boolean gridLateral = !driven && filter.isGridLateralEligible("block", resolvedType, false, rareAction);
+        LookupFilter.KeyLateralSpec keyLateral = (!driven && !gridLateral)
+                ? filter.resolveKeyLateral("block", resolvedType, true, false, null, false)
+                : null;
+
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        if (driven) {
+            String selectCols = "e.rowid AS id,e.time AS time,e." + userColumn + " AS " + userColumn
+                    + ",e.action AS action,e.type AS type,e.data AS data,e.blockdata AS blockdata,0 AS rolled_back,"
+                    + "e.wid AS wid,e.x AS x,e.y AS y,e.z AS z";
+            filter.appendRollbackStateDriverOpen(sb, selectCols, "block", "e", null, false, prefix, resolvedType);
+            filter.appendBlockMaterialWhere(sb, "e", resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "e", actions, resolvedType);
+            sb.append(" ORDER BY rs.event_time DESC, rs.event_rowid DESC");
+            filter.appendLimit(sb);
+        }
+        else if (gridLateral) {
+            String innerCols = "rowid AS id,time," + userColumn + ",action,type,data,blockdata," + rolledBackExpr + ",wid,x,y,z";
+            filter.appendGridLateralOpen(sb, innerCols, filter.baseTable("block", "", prefix), "", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "", false, prefix, resolvedType);
+            filter.appendBlockMaterialWhere(sb, "", resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "", actions, resolvedType);
+            filter.appendLateralClose(sb, "", false);
+        }
+        else if (keyLateral != null) {
+            String innerCols = "rowid AS id,time," + userColumn + ",action,type,data,blockdata," + rolledBackExpr + ",wid,x,y,z";
+            filter.appendKeyLateralOpen(sb, keyLateral, innerCols, filter.baseTable("block", "", prefix), "", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "", false, prefix, resolvedType);
+            filter.appendBlockMaterialWhere(sb, "", resolvedType, !keyLateral.isUserKey());
+            LookupFilter.appendActionWhere(sb, "", actions, resolvedType);
+            filter.appendLateralClose(sb, "", false);
+        }
+        else {
+            sb.append("SELECT rowid AS id,time,").append(userColumn)
+                    .append(",action,type,data,blockdata,").append(rolledBackExpr).append(",wid,x,y,z FROM ")
+                    .append(filter.baseTable("block", "", prefix)).append(' ')
+                    .append(filter.widIndexHint("block", resolvedType));
+            filter.appendWhere(sb, "block", "", resolvedType);
+            filter.appendRollbackWhere(sb, "block", "", false, prefix, resolvedType);
+            filter.appendBlockMaterialWhere(sb, "", resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "", actions, resolvedType);
+            sb.append(" ORDER BY ").append(order);
+            filter.appendLimit(sb);
+        }
 
         String outerOrder = order.replace("rowid", "q.id").replace("time", "q.time");
         return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupRaw.ROLLBACK_TABLE_BLOCK, false, null, null, outerOrder, prefix, resolvedType);
@@ -237,7 +279,13 @@ public class BlockAPI {
         return LookupFilter.execute(options, (connection, filter, selected, result) -> {
             DatabaseType type = LookupFilter.activeType();
             TablePrefix prefix = TablePrefix.current();
-            LookupRaw.BoundSql bound = buildContainerLookupQuery(filter, selected, prefix, type);
+            LookupFilter activeFilter = filter.tightenForRollback(connection,
+                    new short[] { LookupRaw.ROLLBACK_TABLE_CONTAINER, LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER },
+                    false, prefix, type);
+            if (activeFilter == null) {
+                return;
+            }
+            LookupRaw.BoundSql bound = buildContainerLookupQuery(activeFilter, selected, prefix, type);
 
             List<ContainerRow> rows = new ArrayList<>();
             Map<Long, Long> blockRowTimes = new LinkedHashMap<>();
@@ -293,62 +341,154 @@ public class BlockAPI {
                 ? "entity_rows.meta_id AS meta_id,entity_rows.metadata AS raw_metadata," + (useRs ? "0" : "entity_rows.rolled_back") + " AS rolled_back," + LookupRaw.ROLLBACK_TABLE_ENTITY_CONTAINER + " AS rs_table_id"
                 : "entity_rows.metadata AS metadata,entity_rows.rolled_back AS rolled_back";
 
+        String containerSelectCols = InventorySources.CONTAINER
+                + " AS source,container_rows.rowid AS id,container_rows.time AS time,container_rows."
+                + userColumn + " AS " + userColumn
+                + ",container_rows.wid AS wid,container_rows.x AS x,container_rows.y AS y,container_rows.z AS z,"
+                + "container_rows.action AS action,container_rows.type AS type,container_rows.data AS data,container_rows.amount AS amount,"
+                + containerMetaCols + ",0 AS block_rowid,0 AS block_time";
+        String entitySelectCols = InventorySources.ENTITY_CONTAINER
+                + " AS source,entity_rows.rowid AS id,entity_rows.time AS time,entity_rows."
+                + userColumn + " AS " + userColumn
+                + ",spawn_rows.current_wid AS wid,spawn_rows.x AS x,spawn_rows.y AS y,spawn_rows.z AS z,"
+                + "entity_rows.action AS action,entity_rows.type AS type,entity_rows.data AS data,entity_rows.amount AS amount,"
+                + entityMetaCols + ",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time";
+        String entitySpawnJoin = "INNER JOIN " + prefix.table("entity_spawn") + " spawn_rows ON spawn_rows.rowid = entity_rows.entity_spawn_rowid";
+
+        boolean containerDriven = filter.isDrivenByRollbackState("container", resolvedType);
+        boolean containerGridLateral = !containerDriven && filter.isGridLateralEligible("container", resolvedType, false, false);
+        LookupFilter.KeyLateralSpec containerKeyLateral = (!containerDriven && !containerGridLateral)
+                ? filter.resolveKeyLateral("container", resolvedType, false, false, null, false)
+                : null;
+
+        boolean ecDriven = filter.isDrivenByRollbackState("entity_container", resolvedType);
+        boolean ecGridLateral = !ecDriven && filter.isGridLateralEligible("entity_container", resolvedType, false, false);
+        LookupFilter.KeyLateralSpec ecKeyLateral = (!ecDriven && !ecGridLateral)
+                ? filter.resolveKeyLateral("entity_container", resolvedType, false, false, null, false)
+                : null;
+
         LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
         sb.append("SELECT * FROM (");
 
-        // Arm 1: block containers (base table + grid pushdown + per-arm ORDER BY ... LIMIT)
-        sb.append("(SELECT ").append(String.valueOf(InventorySources.CONTAINER))
-                .append(" AS source,container_rows.rowid AS id,container_rows.time AS time,container_rows.")
-                .append(userColumn).append(" AS ").append(userColumn)
-                .append(",container_rows.wid AS wid,container_rows.x AS x,container_rows.y AS y,container_rows.z AS z,")
-                .append("container_rows.action AS action,container_rows.type AS type,container_rows.data AS data,container_rows.amount AS amount,")
-                .append(containerMetaCols).append(",0 AS block_rowid,0 AS block_time FROM ")
-                .append(filter.baseTable("container", "container_rows", prefix)).append(' ');
-        filter.appendWhere(sb, "container", "container_rows", resolvedType);
-        filter.appendRollbackWhere(sb, "container", "container_rows", false, prefix, resolvedType);
-        filter.appendMaterialWhere(sb, "container_rows", resolvedType);
-        LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
-        sb.append(" ORDER BY ").append(containerOrder).append(" LIMIT ?)").addLong(armLimit);
+        // Arm 1: block containers (base table + safe grid/key LATERAL or ROLLED_BACK driver)
+        sb.append('(');
+        if (containerDriven) {
+            filter.appendRollbackStateDriverOpen(sb, containerSelectCols, "container", "container_rows", null, false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "container_rows", false, resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
+            sb.append(" ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?)").addLong(armLimit);
+        }
+        else if (containerGridLateral) {
+            filter.appendGridLateralOpen(sb, containerSelectCols, filter.baseTable("container", "container_rows", prefix), "container_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "container", "container_rows", false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "container_rows", false, resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
+            filter.appendLateralClose(sb, "container_rows", true);
+            sb.append(')');
+        }
+        else if (containerKeyLateral != null) {
+            filter.appendKeyLateralOpen(sb, containerKeyLateral, containerSelectCols, filter.baseTable("container", "container_rows", prefix), "container_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "container", "container_rows", false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "container_rows", false, resolvedType, !containerKeyLateral.isUserKey());
+            LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
+            filter.appendLateralClose(sb, "container_rows", true);
+            sb.append(')');
+        }
+        else {
+            sb.append("SELECT ").append(containerSelectCols).append(" FROM ")
+                    .append(filter.baseTable("container", "container_rows", prefix)).append(' ');
+            filter.appendWhere(sb, "container", "container_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "container", "container_rows", false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "container_rows", false, resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "container_rows", actions, resolvedType);
+            sb.append(" ORDER BY ").append(containerOrder).append(" LIMIT ?)").addLong(armLimit);
+        }
 
         // Arm 2: entity containers at their original location (grid-pruned, no cross-table OR)
-        sb.append(" UNION ALL (SELECT ").append(String.valueOf(InventorySources.ENTITY_CONTAINER))
-                .append(" AS source,entity_rows.rowid AS id,entity_rows.time AS time,entity_rows.")
-                .append(userColumn).append(" AS ").append(userColumn)
-                .append(",spawn_rows.current_wid AS wid,spawn_rows.x AS x,spawn_rows.y AS y,spawn_rows.z AS z,")
-                .append("entity_rows.action AS action,entity_rows.type AS type,entity_rows.data AS data,entity_rows.amount AS amount,")
-                .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time FROM ")
-                .append(filter.baseTable("entity_container", "entity_rows", prefix))
-                .append(" INNER JOIN ").append(prefix.table("entity_spawn"))
-                .append(" spawn_rows ON spawn_rows.rowid = entity_rows.entity_spawn_rowid ");
-        filter.appendEntityContainerOriginalWhere(sb, "entity_rows", resolvedType);
-        filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
-        filter.appendMaterialWhere(sb, "entity_rows", resolvedType);
-        LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
-        sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
-
-        // Arm 3 (only when world/location filter is present): moved entity containers whose current location matches
-        if (filter.hasWorldFilter()) {
-            sb.append(" UNION ALL (SELECT ").append(String.valueOf(InventorySources.ENTITY_CONTAINER))
-                    .append(" AS source,entity_rows.rowid AS id,entity_rows.time AS time,entity_rows.")
-                    .append(userColumn).append(" AS ").append(userColumn)
-                    .append(",spawn_rows.current_wid AS wid,spawn_rows.x AS x,spawn_rows.y AS y,spawn_rows.z AS z,")
-                    .append("entity_rows.action AS action,entity_rows.type AS type,entity_rows.data AS data,entity_rows.amount AS amount,")
-                    .append(entityMetaCols).append(",COALESCE(spawn_rows.block_rowid,0) AS block_rowid,COALESCE(spawn_rows.time,0) AS block_time FROM ")
-                    .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
-                    .append(filter.baseTable("entity_container", "entity_rows", prefix))
-                    .append(" ON entity_rows.entity_spawn_rowid = spawn_rows.rowid ");
-            filter.appendEntityContainerCurrentWhere(sb, "entity_rows", "spawn_rows", resolvedType);
+        sb.append(" UNION ALL (");
+        if (ecDriven) {
+            filter.appendRollbackStateDriverOpen(sb, entitySelectCols, "entity_container", "entity_rows", entitySpawnJoin, false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "entity_rows", false, resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+            sb.append(" ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?)").addLong(armLimit);
+        }
+        else if (ecGridLateral) {
+            filter.appendGridLateralOpen(sb, entitySelectCols,
+                    filter.baseTable("entity_container", "entity_rows", prefix) + " " + entitySpawnJoin,
+                    "entity_rows", resolvedType);
             filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
-            filter.appendMaterialWhere(sb, "entity_rows", resolvedType);
+            filter.appendMaterialWhere(sb, "entity_rows", false, resolvedType, false);
+            LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+            filter.appendLateralClose(sb, "entity_rows", true);
+            sb.append(')');
+        }
+        else if (ecKeyLateral != null) {
+            filter.appendKeyLateralOpen(sb, ecKeyLateral, entitySelectCols,
+                    filter.baseTable("entity_container", "entity_rows", prefix) + " " + entitySpawnJoin,
+                    "entity_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "entity_rows", false, resolvedType, !ecKeyLateral.isUserKey());
+            LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+            filter.appendLateralClose(sb, "entity_rows", true);
+            sb.append(')');
+        }
+        else {
+            sb.append("SELECT ").append(entitySelectCols).append(" FROM ")
+                    .append(filter.baseTable("entity_container", "entity_rows", prefix))
+                    .append(' ').append(entitySpawnJoin).append(' ');
+            filter.appendEntityContainerOriginalWhere(sb, "entity_rows", resolvedType);
+            filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
+            filter.appendMaterialWhere(sb, "entity_rows", false, resolvedType, false);
             LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
             sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
+        }
+
+        // Arm 3 (only when world/location filter is present): moved entity containers whose current location matches.
+        // On PostgreSQL, isolate inside a MATERIALIZED CTE (no ORDER BY / LIMIT inside CTE) to prevent LIMIT-biased Nested Loops.
+        LookupRaw.BoundSql arm3Cte = null;
+        if (filter.hasWorldFilter()) {
+            if (isPg) {
+                LookupRaw.SqlBuilder cte = new LookupRaw.SqlBuilder();
+                cte.append("SELECT ").append(entitySelectCols).append(" FROM ")
+                        .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
+                        .append(filter.baseTable("entity_container", "entity_rows", prefix))
+                        .append(" ON entity_rows.entity_spawn_rowid = spawn_rows.rowid");
+                if (ecDriven) {
+                    filter.appendRollbackStateJoinClause(cte, "entity_container", "entity_rows", false, prefix, resolvedType);
+                }
+                cte.append(' ');
+                filter.appendEntityContainerCurrentWhere(cte, "entity_rows", "spawn_rows", resolvedType);
+                if (ecDriven) {
+                    filter.appendRollbackStateEventTimeBounds(cte);
+                }
+                else {
+                    filter.appendRollbackWhere(cte, "entity_container", "entity_rows", false, prefix, resolvedType);
+                }
+                filter.appendMaterialWhere(cte, "entity_rows", false, resolvedType, false);
+                LookupFilter.appendActionWhere(cte, "entity_rows", actions, resolvedType);
+                arm3Cte = cte.build();
+
+                sb.append(" UNION ALL (SELECT * FROM hp_container_ec_arm3_hits ORDER BY time DESC, id DESC LIMIT ?)").addLong(armLimit);
+            }
+            else {
+                sb.append(" UNION ALL (SELECT ").append(entitySelectCols).append(" FROM ")
+                        .append(prefix.table("entity_spawn")).append(" spawn_rows INNER JOIN ")
+                        .append(filter.baseTable("entity_container", "entity_rows", prefix))
+                        .append(" ON entity_rows.entity_spawn_rowid = spawn_rows.rowid ");
+                filter.appendEntityContainerCurrentWhere(sb, "entity_rows", "spawn_rows", resolvedType);
+                filter.appendRollbackWhere(sb, "entity_container", "entity_rows", false, prefix, resolvedType);
+                filter.appendMaterialWhere(sb, "entity_rows", false, resolvedType, false);
+                LookupFilter.appendActionWhere(sb, "entity_rows", actions, resolvedType);
+                sb.append(" ORDER BY ").append(entityOrder).append(" LIMIT ?)").addLong(armLimit);
+            }
         }
 
         sb.append(") AS container_lookup ORDER BY time DESC, source DESC, id DESC");
         filter.appendLimit(sb);
 
-        return LookupFilter.wrapDeferredPgJoins(sb.build(), LookupFilter.MULTI_TABLE_RS_ID, true,
+        LookupRaw.BoundSql wrapped = LookupFilter.wrapDeferredPgJoins(sb.build(), LookupFilter.MULTI_TABLE_RS_ID, true,
                 "metadata", "raw_metadata", "q.time DESC, q.source DESC, q.id DESC", prefix, resolvedType);
+        return arm3Cte != null ? LookupFilter.prependMaterializedCte(wrapped, "hp_container_ec_arm3_hits", arm3Cte) : wrapped;
     }
 
     private static ContainerRow readContainerRow(Connection connection, ResultSet results, DatabaseType type) throws Exception {

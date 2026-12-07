@@ -10,7 +10,7 @@ import java.util.UUID;
 
 public final class EntityLookupContext {
 
-    private static final int MAXIMUM_REUSABLE_ROWS = 4_096;
+    public static final int MAXIMUM_REUSABLE_ROWS = 10_000;
 
     private final Set<UUID> loadedEntityUuids;
     private final Set<UUID> loadedEntityCandidates;
@@ -18,10 +18,21 @@ public final class EntityLookupContext {
     private final Set<Integer> entitySpawnRowIds;
     private final Set<Long> blockRowIds;
     private final boolean reusable;
+    private final boolean overflowed;
 
-    private EntityLookupContext(Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates, Collection<Row> rows, boolean reusable) {
+    private EntityLookupContext(Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates, Collection<Row> rows,
+            boolean reusable, boolean overflowed) {
         this.loadedEntityUuids = immutableSet(loadedEntityUuids);
         this.loadedEntityCandidates = immutableSet(loadedEntityCandidates);
+        boolean exceeded = overflowed || (reusable && rows.size() > MAXIMUM_REUSABLE_ROWS);
+        this.overflowed = exceeded;
+        if (exceeded) {
+            this.rows = Collections.emptyList();
+            this.entitySpawnRowIds = Collections.emptySet();
+            this.blockRowIds = Collections.emptySet();
+            this.reusable = false;
+            return;
+        }
         this.rows = Collections.unmodifiableList(new ArrayList<>(rows));
 
         Set<Integer> entityIds = new LinkedHashSet<>();
@@ -34,15 +45,19 @@ public final class EntityLookupContext {
         }
         entitySpawnRowIds = Collections.unmodifiableSet(entityIds);
         blockRowIds = Collections.unmodifiableSet(blockIds);
-        this.reusable = reusable && rows.size() <= MAXIMUM_REUSABLE_ROWS;
+        this.reusable = reusable;
     }
 
     public static EntityLookupContext legacy(Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates) {
-        return new EntityLookupContext(loadedEntityUuids, loadedEntityCandidates, Collections.emptyList(), false);
+        return new EntityLookupContext(loadedEntityUuids, loadedEntityCandidates, Collections.emptyList(), false, false);
     }
 
     public static EntityLookupContext reusable(Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates, Collection<Row> rows) {
-        return new EntityLookupContext(loadedEntityUuids, loadedEntityCandidates, rows, true);
+        return new EntityLookupContext(loadedEntityUuids, loadedEntityCandidates, rows, true, false);
+    }
+
+    public static EntityLookupContext overflowed(Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates) {
+        return new EntityLookupContext(loadedEntityUuids, loadedEntityCandidates, Collections.emptyList(), false, true);
     }
 
     public Set<UUID> getLoadedEntityUuids() {
@@ -69,6 +84,10 @@ public final class EntityLookupContext {
         return reusable;
     }
 
+    public boolean isOverflowed() {
+        return overflowed;
+    }
+
     private static <T> Set<T> immutableSet(Set<T> values) {
         if (values == null || values.isEmpty()) {
             return Collections.emptySet();
@@ -86,12 +105,21 @@ public final class EntityLookupContext {
         private final Double x;
         private final Double y;
         private final Double z;
+        private final Integer originWorldId;
+        private final Double originX;
+        private final Double originY;
+        private final Double originZ;
 
         public Row(int rowId, Long blockRowId, long time, UUID uuid, int currentWorldId, double x, double y, double z) {
-            this(rowId, blockRowId, Long.valueOf(time), uuid, Integer.valueOf(currentWorldId), Double.valueOf(x), Double.valueOf(y), Double.valueOf(z));
+            this(rowId, blockRowId, Long.valueOf(time), uuid, Integer.valueOf(currentWorldId), Double.valueOf(x), Double.valueOf(y), Double.valueOf(z), null, null, null, null);
         }
 
         public Row(int rowId, Long blockRowId, Long time, UUID uuid, Integer currentWorldId, Double x, Double y, Double z) {
+            this(rowId, blockRowId, time, uuid, currentWorldId, x, y, z, null, null, null, null);
+        }
+
+        public Row(int rowId, Long blockRowId, Long time, UUID uuid, Integer currentWorldId, Double x, Double y, Double z,
+                Integer originWorldId, Double originX, Double originY, Double originZ) {
             this.rowId = rowId;
             this.blockRowId = blockRowId;
             this.time = time;
@@ -100,6 +128,10 @@ public final class EntityLookupContext {
             this.x = x;
             this.y = y;
             this.z = z;
+            this.originWorldId = originWorldId;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
         }
 
         public int getRowId() {
@@ -132,6 +164,22 @@ public final class EntityLookupContext {
 
         public Double getZ() {
             return z;
+        }
+
+        public Integer getOriginWorldId() {
+            return originWorldId;
+        }
+
+        public Double getOriginX() {
+            return originX;
+        }
+
+        public Double getOriginY() {
+            return originY;
+        }
+
+        public Double getOriginZ() {
+            return originZ;
         }
     }
 }

@@ -93,19 +93,16 @@ class QuerySqlSecurityTest {
         LookupRaw.ArrayParam gridZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgParams.get(8));
         assertArrayEquals(new Object[] { -2, -1 }, gridZArr.elements());
 
-        // Non-grid PG table ("sign") retains discrete x = ANY(?::int[]) AND z = ANY(?::int[]) with no grid_x/grid_z
+        // Non-grid PG table ("sign") uses range x/z predicates (preserving Hypercore minmax(x), minmax(z) pruning) with no grid_x/grid_z
         LookupRaw.BoundSql pgSignSmall = LookupRaw.buildSpatialPredicate(
                 "sign", 1, -3, 1, 60, 68, -131, -127, DatabaseType.POSTGRESQL_TIMESCALEDB);
         assertTrue(pgSignSmall.sql().contains("wid = ?"));
-        assertTrue(pgSignSmall.sql().contains("x = ANY(?::int[])"), pgSignSmall.sql());
-        assertTrue(pgSignSmall.sql().contains("z = ANY(?::int[])"), pgSignSmall.sql());
+        assertTrue(pgSignSmall.sql().contains("x >= ? AND x <= ? AND z >= ? AND z <= ?"), pgSignSmall.sql());
+        assertFalse(pgSignSmall.sql().contains("x = ANY(?::int[])"), pgSignSmall.sql());
+        assertFalse(pgSignSmall.sql().contains("z = ANY(?::int[])"), pgSignSmall.sql());
         assertTrue(pgSignSmall.sql().contains("y >= ? AND y <= ?"), pgSignSmall.sql());
         assertFalse(pgSignSmall.sql().contains("grid_x"), pgSignSmall.sql());
-        assertEquals(5, pgSignSmall.parameters().size());
-        LookupRaw.ArrayParam signXArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgSignSmall.parameters().get(1));
-        assertArrayEquals(new Object[] { -3, -2, -1, 0, 1 }, signXArr.elements());
-        LookupRaw.ArrayParam signZArr = assertInstanceOf(LookupRaw.ArrayParam.class, pgSignSmall.parameters().get(2));
-        assertArrayEquals(new Object[] { -131, -130, -129, -128, -127 }, signZArr.elements());
+        assertEquals(List.of(1, -3, 1, -131, -127, 60, 68), pgSignSmall.parameters());
 
         // Single grid cell (min == max): uses exact equality grid_x = ? AND grid_z = ?
         LookupRaw.BoundSql pgSameGrid = LookupRaw.buildSpatialPredicate(

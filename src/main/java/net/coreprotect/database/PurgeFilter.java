@@ -134,12 +134,38 @@ public final class PurgeFilter {
     }
 
     public String unreferencedSpawnCondition(String prefix) {
+        return unreferencedSpawnCondition(prefix, null);
+    }
+
+    public String unreferencedSpawnCondition(String prefix, DatabaseType databaseType) {
         String safePrefix = safePrefix(prefix);
         String spawn = safePrefix + "entity_spawn";
+        if (databaseType != null && databaseType.isPostgreSQL()) {
+            return unreferencedSpawnBaseCondition(spawn + ".")
+                    + " AND " + unreferencedSpawnNotExists(safePrefix, spawn);
+        }
         return timeCondition("") + (worldId > 0 ? " AND wid = " + worldId : "")
                 + " AND removed=1 AND block_rowid IS NULL AND kill_rowid IS NULL"
                 + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_container WHERE entity_spawn_rowid=" + spawn + ".rowid)"
                 + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_interaction WHERE entity_spawn_rowid=" + spawn + ".rowid)";
+    }
+
+    public String unreferencedSpawnBaseCondition(String qualifier) {
+        return timeCondition(qualifier) + (worldId > 0 ? " AND " + qualifier + "wid = " + worldId : "")
+                + " AND " + qualifier + "removed=1 AND " + qualifier + "block_rowid IS NULL AND " + qualifier + "kill_rowid IS NULL";
+    }
+
+    public String unreferencedSpawnNotExists(String prefix, String spawnAlias) {
+        String safePrefix = safePrefix(prefix);
+        long minTimeBound = timeStart > 0L ? Math.max(0L, timeStart - 60L) : -1L;
+        String ecMinBound = minTimeBound >= 0L ? " AND ec.time >= " + minTimeBound : "";
+        String eiMinBound = minTimeBound >= 0L ? " AND ei.time >= " + minTimeBound : "";
+        return "NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_container ec WHERE ec.entity_spawn_rowid=" + spawnAlias + ".rowid"
+                + ecMinBound
+                + " AND ec.time >= " + spawnAlias + ".time - 60)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_interaction ei WHERE ei.entity_spawn_rowid=" + spawnAlias + ".rowid"
+                + eiMinBound
+                + " AND ei.time >= " + spawnAlias + ".time - 60)";
     }
 
     /**

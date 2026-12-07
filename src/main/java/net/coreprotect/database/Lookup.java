@@ -78,7 +78,7 @@ public class Lookup extends Queue {
             CountResult result = countLookupRowsPostgres(statement, user, checkUuids, checkUsers, restrictList, excludeList,
                     excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData,
                     startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId,
-                    0L, failOnError, false);
+                    0L, failOnError, false, null);
             return result.lowerBound() ? Math.max(result.rows(), (long) LookupRaw.COUNT_CAP + 1L) : result.rows();
         }
         return countLookupRowsSingle(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
@@ -100,12 +100,23 @@ public class Lookup extends Queue {
             EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
             Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
             Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId) {
+        return countLookupRowsForPagination(statement, user, checkUuids, checkUsers, restrictList, excludeList,
+                excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData,
+                startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId, null);
+    }
+
+    public static CountResult countLookupRowsForPagination(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
+            Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId,
+            LookupRaw.EntitySpawnCache sharedEntitySpawnCache) {
         DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
         if (dbType != null && dbType.isPostgreSQL()) {
             return countLookupRowsPostgres(statement, user, checkUuids, checkUsers, restrictList, excludeList,
                     excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData,
                     startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId,
-                    QueryGuard.PAGINATION_COUNT_DEADLINE_MILLIS, false, true);
+                    QueryGuard.PAGINATION_COUNT_DEADLINE_MILLIS, false, true, sharedEntitySpawnCache);
         }
         long rows = countLookupRowsSingle(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
                 actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime,
@@ -149,7 +160,8 @@ public class Lookup extends Queue {
             EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
             Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
             Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId,
-            long deadlineMillis, boolean failOnError, boolean bestEffort) {
+            long deadlineMillis, boolean failOnError, boolean bestEffort,
+            LookupRaw.EntitySpawnCache sharedEntitySpawnCache) {
         DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
         boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
                 && LookupRaw.useRollbackStateTable(dbType);
@@ -165,7 +177,9 @@ public class Lookup extends Queue {
             slices = List.of(new TimeSlice(startTime, endTime));
         }
 
-        LookupRaw.EntitySpawnCache entitySpawnCache = new LookupRaw.EntitySpawnCache(startTime, endTime);
+        LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
+                ? sharedEntitySpawnCache
+                : new LookupRaw.EntitySpawnCache(startTime, endTime);
         long[] perTable = rowData != null ? new long[rowData.length] : null;
 
         try {
@@ -541,8 +555,21 @@ public class Lookup extends Queue {
             EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
             Integer[] radius, Long[] rowData, long startTime, long endTime, int offset, int size, boolean restrictWorld,
             Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int worldId, int page) {
+        return detailPage(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actions,
+                entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime, offset, size,
+                restrictWorld, entityContainerId, rollbackState, cursor, worldId, page, null);
+    }
+
+    public static LookupPage detailPage(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actions,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, Long[] rowData, long startTime, long endTime, int offset, int size, boolean restrictWorld,
+            Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int worldId, int page,
+            LookupRaw.EntitySpawnCache sharedEntitySpawnCache) {
         int[] source = {0};
-        LookupRaw.EntitySpawnCache entitySpawnCache = new LookupRaw.EntitySpawnCache(startTime, endTime);
+        LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
+                ? sharedEntitySpawnCache
+                : new LookupRaw.EntitySpawnCache(startTime, endTime);
         java.util.function.LongFunction<List<Object[]>> fetch = lowerBound -> LookupRaw.performLookupRawInternal(statement,
                 user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actions, entityActionFilter,
                 messageFilters, entityContext, location, radius, rowData, lowerBound, endTime, offset, size + 1, restrictWorld,

@@ -372,23 +372,46 @@ public final class DeduplicationStore {
             if (missing.isEmpty()) return ids;
             String table = prefix + "item_meta_map";
             byte[][] distinct = missing.keySet().stream().map(key -> key.bytes).toArray(byte[][]::new);
-            var hashArray = connection.createArrayOf("bytea", distinct);
-            var dataArray = connection.createArrayOf("bytea", missing.values().toArray(byte[][]::new));
-            // Two statements: READ COMMITTED must see rows won by a concurrent inserter
-            // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
-            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(meta_hash,data) SELECT * FROM unnest(?::bytea[],?::bytea[]) ORDER BY 1 ON CONFLICT(meta_hash) DO NOTHING");
-                    var select = connection.prepareStatement("SELECT meta_hash,id FROM " + table + " WHERE meta_hash=ANY(?::bytea[])")) {
+            java.sql.Array hashArray = null;
+            java.sql.Array dataArray = null;
+            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(meta_hash,data) SELECT * FROM unnest(?::bytea[],?::bytea[]) ORDER BY 1 ON CONFLICT(meta_hash) DO NOTHING RETURNING meta_hash,id")) {
+                hashArray = connection.createArrayOf("bytea", distinct);
+                dataArray = connection.createArrayOf("bytea", missing.values().toArray(byte[][]::new));
                 insert.setArray(1, hashArray);
                 insert.setArray(2, dataArray);
-                insert.executeUpdate();
-                select.setArray(1, hashArray);
-                try (ResultSet rs = select.executeQuery()) {
-                    while (rs.next()) items.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
+                try (ResultSet rs = insert.executeQuery()) {
+                    while (rs != null && rs.next()) {
+                        items.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
+                    }
                 }
             }
             finally {
-                hashArray.free();
-                dataArray.free();
+                freeQuietly(hashArray);
+                freeQuietly(dataArray);
+            }
+            java.util.List<byte[]> unresolved = null;
+            for (ByteArrayKey key : missing.keySet()) {
+                if (!items.containsKey(new ScopedKey<>(namespace, key))) {
+                    if (unresolved == null) unresolved = new java.util.ArrayList<>();
+                    unresolved.add(key.bytes);
+                }
+            }
+            if (unresolved != null) {
+                // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
+                // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
+                java.sql.Array unresolvedArray = null;
+                try (var select = connection.prepareStatement("SELECT meta_hash,id FROM " + table + " WHERE meta_hash=ANY(?::bytea[])")) {
+                    unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
+                    select.setArray(1, unresolvedArray);
+                    try (ResultSet rs = select.executeQuery()) {
+                        while (rs != null && rs.next()) {
+                            items.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
+                        }
+                    }
+                }
+                finally {
+                    freeQuietly(unresolvedArray);
+                }
             }
             for (int i = 0; i < values.length; i++) {
                 if (values[i] != null && ids[i] == null) {
@@ -413,30 +436,66 @@ public final class DeduplicationStore {
             }
             if (missing.isEmpty()) return ids;
             String table = prefix + "skull_profile_map";
-            var hashArray = connection.createArrayOf("bytea", missing.keySet().stream().map(k -> k.bytes).toArray(byte[][]::new));
-            var owners = connection.createArrayOf("text", missing.values().stream().map(v -> v.owner).toArray(String[]::new));
-            var skins = connection.createArrayOf("bytea", missing.values().stream().map(v -> v.skinRaw).toArray(byte[][]::new));
-            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(profile_hash,owner,skin_raw) SELECT * FROM unnest(?::bytea[],?::text[],?::bytea[]) ORDER BY 1 ON CONFLICT(profile_hash) DO NOTHING");
-                    var select = connection.prepareStatement("SELECT profile_hash,id FROM " + table + " WHERE profile_hash=ANY(?::bytea[])")) {
+            java.sql.Array hashArray = null;
+            java.sql.Array owners = null;
+            java.sql.Array skins = null;
+            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(profile_hash,owner,skin_raw) SELECT * FROM unnest(?::bytea[],?::text[],?::bytea[]) ORDER BY 1 ON CONFLICT(profile_hash) DO NOTHING RETURNING profile_hash,id")) {
+                hashArray = connection.createArrayOf("bytea", missing.keySet().stream().map(k -> k.bytes).toArray(byte[][]::new));
+                owners = connection.createArrayOf("text", missing.values().stream().map(v -> v.owner).toArray(String[]::new));
+                skins = connection.createArrayOf("bytea", missing.values().stream().map(v -> v.skinRaw).toArray(byte[][]::new));
                 insert.setArray(1, hashArray);
                 insert.setArray(2, owners);
                 insert.setArray(3, skins);
-                insert.executeUpdate();
-                select.setArray(1, hashArray);
-                try (ResultSet rs = select.executeQuery()) {
-                    while (rs.next()) profiles.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
+                try (ResultSet rs = insert.executeQuery()) {
+                    while (rs != null && rs.next()) {
+                        profiles.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
+                    }
                 }
             }
             finally {
-                hashArray.free();
-                owners.free();
-                skins.free();
+                freeQuietly(hashArray);
+                freeQuietly(owners);
+                freeQuietly(skins);
+            }
+            java.util.List<byte[]> unresolved = null;
+            for (ByteArrayKey key : missing.keySet()) {
+                if (!profiles.containsKey(new ScopedKey<>(namespace, key))) {
+                    if (unresolved == null) unresolved = new java.util.ArrayList<>();
+                    unresolved.add(key.bytes);
+                }
+            }
+            if (unresolved != null) {
+                // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
+                // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
+                java.sql.Array unresolvedArray = null;
+                try (var select = connection.prepareStatement("SELECT profile_hash,id FROM " + table + " WHERE profile_hash=ANY(?::bytea[])")) {
+                    unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
+                    select.setArray(1, unresolvedArray);
+                    try (ResultSet rs = select.executeQuery()) {
+                        while (rs != null && rs.next()) {
+                            profiles.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
+                        }
+                    }
+                }
+                finally {
+                    freeQuietly(unresolvedArray);
+                }
             }
             for (int i = 0; i < ids.length; i++) {
                 if (ids[i] == null) ids[i] = profiles.get(new ScopedKey<>(namespace, hashes[i]));
                 if (ids[i] == null) throw new SQLException("Unresolved skull profile reference", "40001");
             }
             return ids;
+        }
+
+        private static void freeQuietly(java.sql.Array array) {
+            if (array != null) {
+                try {
+                    array.free();
+                }
+                catch (SQLException ignored) {
+                }
+            }
         }
 
         void finished(boolean committed) {

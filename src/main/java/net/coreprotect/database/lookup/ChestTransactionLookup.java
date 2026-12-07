@@ -125,7 +125,7 @@ public class ChestTransactionLookup {
             List<ChestRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (type.isPostgreSQL() && safePage == 1) {
+            if (type.isPostgreSQL()) {
                 for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, existingMinTime, false)) {
                     InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
                             entitySpawnRowId, Long.valueOf(probeTime), doubleChestUnion, exact,

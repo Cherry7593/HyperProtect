@@ -127,7 +127,7 @@ public class BlockLookup {
 
             if (entitySpawnRowId == null) {
                 placedTypes = placedEntityTypeIds();
-                if (type.isPostgreSQL() && safePage == 1) {
+                if (type.isPostgreSQL()) {
                     for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
                         LookupRaw.BoundSql probeWhere = buildBlockWhere(worldId, x, y, z, probeTime, placedTypes, type);
                         InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index, probeWhere,

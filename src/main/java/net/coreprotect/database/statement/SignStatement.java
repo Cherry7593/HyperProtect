@@ -120,7 +120,8 @@ public class SignStatement {
     /**
      * Builds the PostgreSQL/TimescaleDB-native single-table {@code CROSS JOIN LATERAL} query over {@code unnest(...)}
      * to resolve previous sign states in batch without a 64-branch {@code UNION ALL} lock explosion and with
-     * chunk-pruning {@code s.time <= req.after_time} + {@code ORDER BY s.time DESC, s.rowid DESC LIMIT 1}.
+     * static batch-level {@code s.time <= ?} ({@code max(after_time)}) plus per-row {@code s.time <= req.after_time}
+     * chunk pruning and {@code ORDER BY s.time DESC, s.rowid DESC LIMIT 1}.
      */
     public static String buildPostgresRollbackStatesSql(String prefix) {
         return "SELECT previous_sign.*, req.after_id FROM "
@@ -132,6 +133,7 @@ public class SignStatement {
                 + "FROM " + prefix + "sign s "
                 + "WHERE s.wid = req.wid AND s.x = req.x AND s.y = req.y AND s.z = req.z "
                 + "AND s.face = req.face "
+                + "AND s.time <= ? "
                 + "AND s.time <= req.after_time AND (s.time, s.rowid) < (req.after_time, req.after_id) "
                 + "ORDER BY s.time DESC, s.rowid DESC LIMIT 1"
                 + ") AS previous_sign";
@@ -163,12 +165,17 @@ public class SignStatement {
                 Integer[] ys = new Integer[batchSize];
                 Integer[] zs = new Integer[batchSize];
                 Short[] faces = new Short[batchSize];
+                long maxAfterTime = Long.MIN_VALUE;
                 for (int i = 0; i < batchSize; i++) {
                     Object[] row = rows.get(start + i);
                     long id = ((Number) row[0]).longValue();
+                    long afterTime = ((Number) row[1]).longValue();
                     selected.put(id, row);
                     afterIds[i] = Long.valueOf(id);
-                    afterTimes[i] = Long.valueOf(((Number) row[1]).longValue());
+                    afterTimes[i] = Long.valueOf(afterTime);
+                    if (afterTime > maxAfterTime) {
+                        maxAfterTime = afterTime;
+                    }
                     wids[i] = Short.valueOf(((Number) row[10]).shortValue());
                     xs[i] = Integer.valueOf(((Number) row[3]).intValue());
                     ys[i] = Integer.valueOf(((Number) row[4]).intValue());
@@ -188,6 +195,7 @@ public class SignStatement {
                     for (int i = 0; i < arrays.length; i++) {
                         ps.setArray(i + 1, arrays[i]);
                     }
+                    ps.setLong(8, maxAfterTime);
                     try (ResultSet result = ps.executeQuery()) {
                         applyRollbackStateResults(result, selected);
                     }

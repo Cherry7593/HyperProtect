@@ -50,7 +50,23 @@ public class BlockStatement {
         return batch.addBlockReturningId(time, id, wid, x, y, z, type, data, byteData, bBlockData, action, rolledBack);
     }
 
+    public static final long BLOCK_TYPE_TIGHT_TIME_SLACK_SECONDS = 1L;
     public static final long BLOCK_TYPE_TIME_SLACK_SECONDS = 60L;
+
+    /**
+     * Builds the fast-path PostgreSQL/TimescaleDB batch lookup probing a tight {@code ±1s}
+     * {@code PRIMARY KEY (time, rowid)} window per rowid (avoiding 120s PK scans over busy chunks).
+     */
+    public static String buildLoadTypesByRowIdsTightTimeSql(String prefix) {
+        return "SELECT matched.id, matched.type FROM "
+                + "unnest(?::bigint[], ?::bigint[]) AS req(target_id, event_time) "
+                + "CROSS JOIN LATERAL ("
+                + "SELECT b.rowid AS id, b.type FROM " + prefix + "block b "
+                + "WHERE b.time BETWEEN ? AND ? "
+                + "AND b.time BETWEEN req.event_time - 1 AND req.event_time + 1 "
+                + "AND b.rowid = req.target_id LIMIT 1"
+                + ") AS matched";
+    }
 
     public static String buildLoadTypesByRowIdsWithTimeSql(String prefix) {
         return "SELECT matched.id, matched.type FROM "
@@ -77,8 +93,9 @@ public class BlockStatement {
 
     /**
      * Loads block {@code type} values for the given {@code rowid -> eventTime} entries.
-     * On PostgreSQL/TimescaleDB, entries with a positive timestamp use {@code PRIMARY KEY (time, rowid)}
-     * with both batch-level and per-row {@code time BETWEEN} chunk/partition pruning (no {@code _rowid_idx} needed).
+     * On PostgreSQL/TimescaleDB, entries with a positive timestamp probe a tight {@code ±1s}
+     * {@code PRIMARY KEY (time, rowid)} window first, falling back to {@code ±60s} and then
+     * untimed {@code hp_block_rowid_idx} only for any missing IDs.
      */
     public static Map<Long, Integer> loadTypesByRowIds(Connection connection, Map<Long, Long> rowIdToTime) throws SQLException {
         Map<Long, Integer> types = new HashMap<>();
@@ -107,76 +124,146 @@ public class BlockStatement {
         }
 
         if (!timed.isEmpty()) {
-            String sql = buildLoadTypesByRowIdsWithTimeSql(ConfigHandler.prefix);
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
-                for (int start = 0; start < timed.size(); start += 500) {
-                    int end = Math.min(start + 500, timed.size());
-                    int batchSize = end - start;
-                    Long[] targetIds = new Long[batchSize];
-                    Long[] minTimes = new Long[batchSize];
-                    Long[] maxTimes = new Long[batchSize];
-                    long batchMin = Long.MAX_VALUE;
-                    long batchMax = Long.MIN_VALUE;
-                    for (int i = 0; i < batchSize; i++) {
-                        Map.Entry<Long, Long> entry = timed.get(start + i);
-                        long eventTime = entry.getValue().longValue();
-                        long minT = Math.max(0L, eventTime - BLOCK_TYPE_TIME_SLACK_SECONDS);
-                        long maxT = eventTime + BLOCK_TYPE_TIME_SLACK_SECONDS;
-                        targetIds[i] = entry.getKey();
-                        minTimes[i] = Long.valueOf(minT);
-                        maxTimes[i] = Long.valueOf(maxT);
-                        if (minT < batchMin) {
-                            batchMin = minT;
-                        }
-                        if (maxT > batchMax) {
-                            batchMax = maxT;
-                        }
-                    }
-                    Array[] arrays = new Array[3];
-                    try {
-                        arrays[0] = connection.createArrayOf("int8", targetIds);
-                        arrays[1] = connection.createArrayOf("int8", minTimes);
-                        arrays[2] = connection.createArrayOf("int8", maxTimes);
-                        ps.setArray(1, arrays[0]);
-                        ps.setArray(2, arrays[1]);
-                        ps.setArray(3, arrays[2]);
-                        ps.setLong(4, batchMin);
-                        ps.setLong(5, batchMax);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            while (rs.next()) {
-                                int type = rs.getInt("type");
-                                if (!rs.wasNull()) {
-                                    types.put(rs.getLong("id"), type);
-                                }
-                            }
-                        }
-                    }
-                    finally {
-                        for (Array array : arrays) {
-                            if (array != null) {
-                                try {
-                                    array.free();
-                                }
-                                catch (SQLException ignored) {
-                                    // Ignore driver cleanup errors.
-                                }
-                            }
-                        }
+            // Stage 1: tight ±1s PK probe (hits 99.9% of rows without scanning 120s of busy chunks)
+            loadTypesByRowIdsTight(connection, ConfigHandler.prefix, timed, types);
+
+            // Stage 2: ±60s fallback ONLY for entries missed by the ±1s probe
+            List<Map.Entry<Long, Long>> missedTight = new ArrayList<>();
+            for (Map.Entry<Long, Long> entry : timed) {
+                if (!types.containsKey(entry.getKey())) {
+                    missedTight.add(entry);
+                }
+            }
+            if (!missedTight.isEmpty()) {
+                loadTypesByRowIdsWithSlack(connection, ConfigHandler.prefix, missedTight, BLOCK_TYPE_TIME_SLACK_SECONDS, types);
+                // Stage 3: untimed hp_block_rowid_idx fallback ONLY for entries still missing
+                for (Map.Entry<Long, Long> entry : missedTight) {
+                    if (!types.containsKey(entry.getKey())) {
+                        untimed.add(entry.getKey());
                     }
                 }
             }
         }
 
-        // The hint comes from entity_spawn.time, not necessarily block.time (e.g. migrated rows).
-        for (Map.Entry<Long, Long> entry : timed) {
-            if (!types.containsKey(entry.getKey())) {
-                untimed.add(entry.getKey());
-            }
-        }
         if (!untimed.isEmpty()) {
             types.putAll(loadTypesByRowIds(connection, untimed));
         }
         return types;
+    }
+
+    private static void loadTypesByRowIdsTight(Connection connection, String prefix,
+            List<Map.Entry<Long, Long>> entries, Map<Long, Integer> types) throws SQLException {
+        String sql = buildLoadTypesByRowIdsTightTimeSql(prefix);
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (int start = 0; start < entries.size(); start += 500) {
+                int end = Math.min(start + 500, entries.size());
+                int batchSize = end - start;
+                Long[] targetIds = new Long[batchSize];
+                Long[] eventTimes = new Long[batchSize];
+                long batchMin = Long.MAX_VALUE;
+                long batchMax = Long.MIN_VALUE;
+                for (int i = 0; i < batchSize; i++) {
+                    Map.Entry<Long, Long> entry = entries.get(start + i);
+                    long eventTime = entry.getValue().longValue();
+                    long minT = Math.max(0L, eventTime - BLOCK_TYPE_TIGHT_TIME_SLACK_SECONDS);
+                    long maxT = eventTime + BLOCK_TYPE_TIGHT_TIME_SLACK_SECONDS;
+                    targetIds[i] = entry.getKey();
+                    eventTimes[i] = Long.valueOf(eventTime);
+                    if (minT < batchMin) {
+                        batchMin = minT;
+                    }
+                    if (maxT > batchMax) {
+                        batchMax = maxT;
+                    }
+                }
+                Array[] arrays = new Array[2];
+                try {
+                    arrays[0] = connection.createArrayOf("int8", targetIds);
+                    arrays[1] = connection.createArrayOf("int8", eventTimes);
+                    ps.setArray(1, arrays[0]);
+                    ps.setArray(2, arrays[1]);
+                    ps.setLong(3, batchMin);
+                    ps.setLong(4, batchMax);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            int type = rs.getInt("type");
+                            if (!rs.wasNull()) {
+                                types.put(rs.getLong("id"), type);
+                            }
+                        }
+                    }
+                }
+                finally {
+                    freeArrays(arrays);
+                }
+            }
+        }
+    }
+
+    private static void loadTypesByRowIdsWithSlack(Connection connection, String prefix,
+            List<Map.Entry<Long, Long>> entries, long slackSeconds, Map<Long, Integer> types) throws SQLException {
+        String sql = buildLoadTypesByRowIdsWithTimeSql(prefix);
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (int start = 0; start < entries.size(); start += 500) {
+                int end = Math.min(start + 500, entries.size());
+                int batchSize = end - start;
+                Long[] targetIds = new Long[batchSize];
+                Long[] minTimes = new Long[batchSize];
+                Long[] maxTimes = new Long[batchSize];
+                long batchMin = Long.MAX_VALUE;
+                long batchMax = Long.MIN_VALUE;
+                for (int i = 0; i < batchSize; i++) {
+                    Map.Entry<Long, Long> entry = entries.get(start + i);
+                    long eventTime = entry.getValue().longValue();
+                    long minT = Math.max(0L, eventTime - slackSeconds);
+                    long maxT = eventTime + slackSeconds;
+                    targetIds[i] = entry.getKey();
+                    minTimes[i] = Long.valueOf(minT);
+                    maxTimes[i] = Long.valueOf(maxT);
+                    if (minT < batchMin) {
+                        batchMin = minT;
+                    }
+                    if (maxT > batchMax) {
+                        batchMax = maxT;
+                    }
+                }
+                Array[] arrays = new Array[3];
+                try {
+                    arrays[0] = connection.createArrayOf("int8", targetIds);
+                    arrays[1] = connection.createArrayOf("int8", minTimes);
+                    arrays[2] = connection.createArrayOf("int8", maxTimes);
+                    ps.setArray(1, arrays[0]);
+                    ps.setArray(2, arrays[1]);
+                    ps.setArray(3, arrays[2]);
+                    ps.setLong(4, batchMin);
+                    ps.setLong(5, batchMax);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            int type = rs.getInt("type");
+                            if (!rs.wasNull()) {
+                                types.put(rs.getLong("id"), type);
+                            }
+                        }
+                    }
+                }
+                finally {
+                    freeArrays(arrays);
+                }
+            }
+        }
+    }
+
+    private static void freeArrays(Array[] arrays) {
+        for (Array array : arrays) {
+            if (array != null) {
+                try {
+                    array.free();
+                }
+                catch (SQLException ignored) {
+                    // Ignore driver cleanup errors.
+                }
+            }
+        }
     }
 
     public static byte[] serializeMetadata(List<Object> metadata) {

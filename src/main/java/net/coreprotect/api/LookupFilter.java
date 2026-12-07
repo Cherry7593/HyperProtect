@@ -5,11 +5,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.stream.Collectors;
 
@@ -39,12 +42,24 @@ import net.coreprotect.utility.WorldUtils;
 
 final class LookupFilter {
     static final int MAX_GRID_ANY_SPAN = 16;
+    static final int MAX_GRID_LATERAL_CELLS = 25;
+    static final int MIN_KEY_LATERAL_IDS = 2;
+    static final int MAX_KEY_LATERAL_IDS = 32;
+    static final long ROLLBACK_TIGHTEN_WINDOW_SECONDS = 86_400L;
     static final short MULTI_TABLE_RS_ID = -2;
     static final short NO_ROLLBACK_STATE_JOIN = -1;
+
+    record KeyLateralSpec(String column, int[] ids, boolean isUserKey) {
+    }
+
+    record RollbackTimeBounds(long minTime, long maxTime) {
+    }
 
     private final Integer userId;
     private final int checkTime;
     private final Integer checkEndTime;
+    private final Long tightenedMinTime;
+    private final Long tightenedMaxTime;
     private final RollbackState rollbackState;
     private final Location location;
     private final Integer worldId;
@@ -61,9 +76,17 @@ final class LookupFilter {
     private DatabaseType lastDialect;
 
     private LookupFilter(Integer userId, int checkTime, Integer checkEndTime, RollbackState rollbackState, Location location, Integer worldId, boolean invalidLocation, int radius, int limitOffset, int limitCount, List<Material> includeMaterials, List<Material> excludeMaterials, Map<Integer, Material> materialTypes, String includeUserIds, String excludeUserIds, boolean hasExcludeUsers) {
+        this(userId, checkTime, checkEndTime, null, null, rollbackState, location, worldId, invalidLocation, radius,
+                limitOffset, limitCount, includeMaterials, excludeMaterials, materialTypes, includeUserIds,
+                excludeUserIds, hasExcludeUsers);
+    }
+
+    private LookupFilter(Integer userId, int checkTime, Integer checkEndTime, Long tightenedMinTime, Long tightenedMaxTime, RollbackState rollbackState, Location location, Integer worldId, boolean invalidLocation, int radius, int limitOffset, int limitCount, List<Material> includeMaterials, List<Material> excludeMaterials, Map<Integer, Material> materialTypes, String includeUserIds, String excludeUserIds, boolean hasExcludeUsers) {
         this.userId = userId;
         this.checkTime = checkTime;
         this.checkEndTime = checkEndTime;
+        this.tightenedMinTime = tightenedMinTime;
+        this.tightenedMaxTime = tightenedMaxTime;
         this.rollbackState = rollbackState;
         this.location = location;
         this.worldId = worldId;
@@ -80,11 +103,27 @@ final class LookupFilter {
     }
 
     LookupFilter withCheckTime(int newCheckTime) {
-        LookupFilter copy = new LookupFilter(userId, newCheckTime, checkEndTime, rollbackState, location, worldId,
-                invalidLocation, radius, limitOffset, limitCount, includeMaterials, excludeMaterials, materialTypes,
-                includeUserIds, excludeUserIds, hasExcludeUsers);
+        LookupFilter copy = new LookupFilter(userId, newCheckTime, checkEndTime, tightenedMinTime, tightenedMaxTime,
+                rollbackState, location, worldId, invalidLocation, radius, limitOffset, limitCount, includeMaterials,
+                excludeMaterials, materialTypes, includeUserIds, excludeUserIds, hasExcludeUsers);
         copy.lastDialect = this.lastDialect;
         return copy;
+    }
+
+    LookupFilter withTightenedRollbackBounds(long minTime, long maxTime) {
+        LookupFilter copy = new LookupFilter(userId, checkTime, checkEndTime, Long.valueOf(minTime), Long.valueOf(maxTime),
+                rollbackState, location, worldId, invalidLocation, radius, limitOffset, limitCount, includeMaterials,
+                excludeMaterials, materialTypes, includeUserIds, excludeUserIds, hasExcludeUsers);
+        copy.lastDialect = this.lastDialect;
+        return copy;
+    }
+
+    Long getTightenedMinTime() {
+        return tightenedMinTime;
+    }
+
+    Long getTightenedMaxTime() {
+        return tightenedMaxTime;
     }
 
     int getCheckTime() {
@@ -175,7 +214,10 @@ final class LookupFilter {
         // Only apply stepped probing (24h -> 7d -> 30d -> 180d -> full) to explicit small paginated API queries
         // (targetCount <= 256). Unbounded or large-limit queries (e.g. default 10,000 cap) execute ONCE directly
         // so full-history reads never repeat SQL + Java hydration 5x.
+        // Skip stepped probing for ROLLED_BACK because 2-step hp_rollback_state tightening narrows the exact
+        // [minTime, maxTime] bounds in a single ~2ms query and short-circuits immediately when empty.
         if (type != null && type.isPostgreSQL() && filter.checkTime == 0
+                && filter.rollbackState != RollbackState.ROLLED_BACK
                 && filter.hasExplicitLimit() && targetCount <= STEPPED_PROBE_MAX_LIMIT) {
             long anchor = filter.checkEndTime != null ? filter.checkEndTime.longValue() : nowSeconds;
             for (long probeStart : Lookup.steppedProbeStarts(anchor, 0L, false)) {
@@ -283,6 +325,295 @@ final class LookupFilter {
         return (long) effectiveLimitOffset() + (long) effectiveLimitCount();
     }
 
+    boolean hasIncludedUserFilter() {
+        return userId != null || includeUserIds != null;
+    }
+
+    static boolean supportsTypeIndex(String baseTable) {
+        return "block".equals(baseTable)
+                || "container".equals(baseTable)
+                || "entity_container".equals(baseTable)
+                || "item".equals(baseTable);
+    }
+
+    /**
+     * Returns {@code true} when every requested action on {@code block} is covered by the partial
+     * {@code hp_block_rare_action_idx (action, time DESC, rowid DESC) WHERE action IN (2, 3, 13)}.
+     */
+    static boolean isRareActionFilter(String baseTable, int[] actions) {
+        if (!"block".equals(baseTable) || actions == null || actions.length == 0) {
+            return false;
+        }
+        for (int action : actions) {
+            if (action != LookupActions.INTERACTION
+                    && action != LookupActions.ENTITY_KILL
+                    && action != LookupActions.ENTITY_SPAWN) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    boolean isDrivenByRollbackState(String baseTable, DatabaseType type) {
+        return rollbackState == RollbackState.ROLLED_BACK
+                && LookupRaw.useRollbackStateTable(type)
+                && LookupRaw.rollbackStateTableId(baseTable) >= 0;
+    }
+
+    boolean shouldTightenRollbackBounds(DatabaseType type, long nowSeconds) {
+        if (rollbackState != RollbackState.ROLLED_BACK || !LookupRaw.useRollbackStateTable(type)) {
+            return false;
+        }
+        if (tightenedMinTime != null && tightenedMaxTime != null) {
+            return false;
+        }
+        if (checkTime <= 0) {
+            return true;
+        }
+        long upper = checkEndTime != null ? checkEndTime.longValue() : nowSeconds;
+        return (upper - (long) checkTime) > ROLLBACK_TIGHTEN_WINDOW_SECONDS;
+    }
+
+    LookupRaw.BoundSql buildRollbackBoundsSql(short[] tableIds, boolean inventory, TablePrefix prefix, DatabaseType type) {
+        short[] rolledValues = inventory ? new short[] { 2, 3 } : new short[] { 1, 3 };
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("SELECT MIN(event_time) AS min_time, MAX(event_time) AS max_time FROM ")
+                .append(prefix.table("rollback_state")).append(" WHERE ");
+        if (tableIds.length == 1) {
+            sb.append("table_id = ?").addShort(tableIds[0]);
+        }
+        else {
+            sb.appendShortList("table_id", tableIds, false, type);
+        }
+        sb.append(" AND ");
+        sb.appendShortList("rolled_back", rolledValues, false, type);
+        sb.append(" AND event_time > ?").addInt(checkTime);
+        if (checkEndTime != null) {
+            sb.append(" AND event_time <= ?").addInt(checkEndTime.intValue());
+        }
+        return sb.build();
+    }
+
+    RollbackTimeBounds queryRollbackTimeBounds(Connection connection, short[] tableIds, boolean inventory,
+            TablePrefix prefix, DatabaseType type) throws SQLException {
+        LookupRaw.BoundSql bound = buildRollbackBoundsSql(tableIds, inventory, prefix, type);
+        try (PreparedStatement statement = prepareAndBind(connection, bound);
+                ResultSet results = statement.executeQuery()) {
+            if (!results.next()) {
+                return null;
+            }
+            long minTime = results.getLong("min_time");
+            if (results.wasNull()) {
+                return null;
+            }
+            long maxTime = results.getLong("max_time");
+            if (results.wasNull()) {
+                return null;
+            }
+            return new RollbackTimeBounds(minTime, maxTime);
+        }
+    }
+
+    LookupFilter tightenForRollback(Connection connection, short[] tableIds, boolean inventory,
+            TablePrefix prefix, DatabaseType type) throws SQLException {
+        return tightenForRollback(connection, tableIds, inventory, prefix, type, System.currentTimeMillis() / 1000L);
+    }
+
+    LookupFilter tightenForRollback(Connection connection, short[] tableIds, boolean inventory,
+            TablePrefix prefix, DatabaseType type, long nowSeconds) throws SQLException {
+        if (!shouldTightenRollbackBounds(type, nowSeconds)) {
+            return this;
+        }
+        RollbackTimeBounds bounds = queryRollbackTimeBounds(connection, tableIds, inventory, prefix, type);
+        if (bounds == null) {
+            return null;
+        }
+        return withTightenedRollbackBounds(bounds.minTime(), bounds.maxTime());
+    }
+
+    /**
+     * Multi-cell grid {@code LATERAL} gate for PostgreSQL/TimescaleDB grid-indexed tables.
+     * Strictly gated to {@code 1 < spanGx * spanGz <= 25} with NO selective leading-index filters
+     * ({@code user}, {@code type}/material, rare {@code action}) and never on {@code ROLLED_BACK}
+     * compressed chunks, preventing the 6,636x {@code grid_idx} hijack regression.
+     */
+    boolean isGridLateralEligible(String baseTable, DatabaseType type, boolean extraTypeFilter, boolean hasRareActionFilter) {
+        if (type == null || !type.isPostgreSQL() || !LookupRaw.supportsGridPruning(type, baseTable)) {
+            return false;
+        }
+        if (isDrivenByRollbackState(baseTable, type) || worldId == null || location == null || radius <= 0) {
+            return false;
+        }
+        if (effectiveLimitCount() <= 0 || armLimit() <= 0L) {
+            return false;
+        }
+        if (hasIncludedUserFilter() || !includeMaterials.isEmpty() || extraTypeFilter || hasRareActionFilter) {
+            return false;
+        }
+        int minX = clampToInt((long) location.getBlockX() - radius);
+        int maxX = clampToInt((long) location.getBlockX() + radius);
+        int minZ = clampToInt((long) location.getBlockZ() - radius);
+        int maxZ = clampToInt((long) location.getBlockZ() + radius);
+        long spanGx = (long) (maxX >> 7) - (long) (minX >> 7) + 1L;
+        long spanGz = (long) (maxZ >> 7) - (long) (minZ >> 7) + 1L;
+        long totalCells = spanGx * spanGz;
+        return totalCells > 1L && totalCells <= MAX_GRID_LATERAL_CELLS;
+    }
+
+    /**
+     * Resolves a single-key multi-user or multi-material/type {@code LATERAL} plan for non-spatial
+     * PostgreSQL API queries ({@code location == null}) with {@code limit > 0} and {@code 2 <= ids.length <= 32}.
+     */
+    KeyLateralSpec resolveKeyLateral(String baseTable, DatabaseType type, boolean blockMaterialMode,
+            boolean inventoryBlock, int[] extraTypeIds, boolean hasExtraTypeFilter) {
+        if (type == null || !type.isPostgreSQL() || hasLocation() || effectiveLimitCount() <= 0 || armLimit() <= 0L) {
+            return null;
+        }
+        if (isDrivenByRollbackState(baseTable, type)) {
+            return null;
+        }
+        boolean hasUserFilter = hasIncludedUserFilter();
+        boolean hasTypeFilter = !includeMaterials.isEmpty() || hasExtraTypeFilter;
+
+        if (!hasTypeFilter && userId == null && includeUserIds != null && !includeUserIds.isEmpty()) {
+            int[] ids = parseDistinctIntIds(includeUserIds);
+            if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
+                return new KeyLateralSpec(type.getUserColumn(), ids, true);
+            }
+        }
+        if (!hasUserFilter && supportsTypeIndex(baseTable)) {
+            if (extraTypeIds != null) {
+                int[] ids = distinctIntArray(extraTypeIds);
+                if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
+                    return new KeyLateralSpec("type", ids, false);
+                }
+            }
+            else if (!includeMaterials.isEmpty()) {
+                if (blockMaterialMode) {
+                    if (buildLegacyStonePredicate(includeMaterials, type, "") == null) {
+                        int[] ids = materialIdArray(includeMaterials, false);
+                        if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
+                            return new KeyLateralSpec("type", ids, false);
+                        }
+                    }
+                }
+                else {
+                    int[] ids = materialIdArray(includeMaterials, inventoryBlock);
+                    if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
+                        return new KeyLateralSpec("type", ids, false);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    void appendGridLateralOpen(LookupRaw.SqlBuilder sb, String innerSelect, String tableAndJoins,
+            String alias, DatabaseType type) {
+        this.lastDialect = type;
+        int minX = clampToInt((long) location.getBlockX() - radius);
+        int maxX = clampToInt((long) location.getBlockX() + radius);
+        int minZ = clampToInt((long) location.getBlockZ() - radius);
+        int maxZ = clampToInt((long) location.getBlockZ() + radius);
+        int minGx = minX >> 7;
+        int maxGx = maxX >> 7;
+        int minGz = minZ >> 7;
+        int maxGz = maxZ >> 7;
+        int[] gxValues = rangeArray(minGx, maxGx - minGx + 1);
+        int[] gzValues = rangeArray(minGz, maxGz - minGz + 1);
+        String q = qualifier(alias);
+        sb.append("SELECT t.* FROM unnest(?::int[]) AS gx(v) CROSS JOIN unnest(?::int[]) AS gz(v) CROSS JOIN LATERAL (SELECT ")
+                .addIntArray(gxValues).addIntArray(gzValues)
+                .append(innerSelect).append(" FROM ").append(tableAndJoins)
+                .append(" WHERE ").append(q).append("wid = ? AND ").append(q).append("grid_x = gx.v AND ").append(q).append("grid_z = gz.v")
+                .addInt(worldId.intValue())
+                .append(" AND ").append(q).append("x >= ? AND ").append(q).append("x <= ? AND ").append(q).append("z >= ? AND ").append(q).append("z <= ?")
+                .addInt(minX).addInt(maxX).addInt(minZ).addInt(maxZ);
+        appendTimeAndUserWhere(sb, alias, type, false, false);
+    }
+
+    void appendKeyLateralOpen(LookupRaw.SqlBuilder sb, KeyLateralSpec spec, String innerSelect,
+            String tableAndJoins, String alias, DatabaseType type) {
+        this.lastDialect = type;
+        String q = qualifier(alias);
+        sb.append("SELECT t.* FROM unnest(?::int[]) AS k(v) CROSS JOIN LATERAL (SELECT ")
+                .addIntArray(spec.ids())
+                .append(innerSelect).append(" FROM ").append(tableAndJoins)
+                .append(" WHERE ").append(q).append(spec.column()).append(" = k.v");
+        appendTimeAndUserWhere(sb, alias, type, false, spec.isUserKey());
+        if (worldId != null) {
+            sb.append(" AND ").append(LocationQuery.predicate(q + "wid", " = ?")).addInt(worldId.intValue());
+        }
+    }
+
+    void appendLateralClose(LookupRaw.SqlBuilder sb, String alias, boolean isUnionArm) {
+        String q = qualifier(alias);
+        long armLimit = armLimit();
+        sb.append(" ORDER BY ").append(q).append("time DESC, ").append(q).append("rowid DESC LIMIT ?) AS t").addLong(armLimit);
+        if (isUnionArm) {
+            sb.append(" ORDER BY t.time DESC, t.id DESC LIMIT ?").addLong(armLimit);
+        }
+        else {
+            sb.append(" ORDER BY t.time DESC, t.id DESC");
+            appendLimit(sb);
+        }
+    }
+
+    void appendRollbackStateDriverOpen(LookupRaw.SqlBuilder sb, String selectCols, String baseTable,
+            String alias, String extraJoin, boolean inventory, TablePrefix prefix, DatabaseType type) {
+        this.lastDialect = type;
+        String q = qualifier(alias);
+        sb.append("SELECT ").append(selectCols)
+                .append(" FROM ").append(prefix.table("rollback_state")).append(" rs INNER JOIN ")
+                .append(prefix.table(baseTable)).append(' ').append(alias)
+                .append(" ON ").append(q).append("time = rs.event_time AND ").append(q).append("rowid = rs.event_rowid");
+        if (extraJoin != null && !extraJoin.isEmpty()) {
+            sb.append(' ').append(extraJoin);
+        }
+        sb.append(' ');
+        appendRollbackStateDriverWhere(sb, baseTable, inventory, type);
+        appendTimeAndUserWhere(sb, alias, type, false, false);
+        appendSpatialAndGrid(sb, baseTable, alias, type);
+    }
+
+    void appendRollbackStateDriverWhere(LookupRaw.SqlBuilder sb, String baseTable, boolean inventory, DatabaseType type) {
+        short tableId = LookupRaw.rollbackStateTableId(baseTable);
+        short[] rolledValues = inventory ? new short[] { 2, 3 } : new short[] { 1, 3 };
+        sb.append("WHERE rs.table_id = ? AND ").addShort(tableId);
+        sb.appendShortList("rs.rolled_back", rolledValues, false, type);
+        appendRollbackStateEventTimeBounds(sb);
+    }
+
+    void appendRollbackStateJoinClause(LookupRaw.SqlBuilder sb, String baseTable, String eventAlias,
+            boolean inventory, TablePrefix prefix, DatabaseType type) {
+        short tableId = LookupRaw.rollbackStateTableId(baseTable);
+        short[] rolledValues = inventory ? new short[] { 2, 3 } : new short[] { 1, 3 };
+        String q = qualifier(eventAlias);
+        sb.append(" INNER JOIN ").append(prefix.table("rollback_state"))
+                .append(" rs ON rs.table_id = ? AND rs.event_rowid = ").append(q).append("rowid")
+                .append(" AND rs.event_time = ").append(q).append("time AND ").addShort(tableId);
+        sb.appendShortList("rs.rolled_back", rolledValues, false, type);
+    }
+
+    void appendRollbackStateEventTimeBounds(LookupRaw.SqlBuilder sb) {
+        if (tightenedMinTime != null && tightenedMaxTime != null) {
+            sb.append(" AND rs.event_time >= ? AND rs.event_time <= ?")
+                    .addLong(tightenedMinTime.longValue()).addLong(tightenedMaxTime.longValue());
+        }
+        else {
+            sb.append(" AND rs.event_time > ?").addInt(checkTime);
+            if (checkEndTime != null) {
+                sb.append(" AND rs.event_time <= ?").addInt(checkEndTime.intValue());
+            }
+        }
+    }
+
+    static LookupRaw.BoundSql prependMaterializedCte(LookupRaw.BoundSql query, String cteName, LookupRaw.BoundSql cteBody) {
+        LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
+        sb.append("WITH ").append(cteName).append(" AS MATERIALIZED (").append(cteBody).append(") ").append(query);
+        return sb.build();
+    }
+
     String baseTable(String table, String alias, TablePrefix prefix) {
         return prefix.table(table) + alias(alias);
     }
@@ -299,17 +630,32 @@ final class LookupFilter {
         appendSpatialAndGrid(sb, baseTable, alias, type);
     }
 
+    void appendEventTimeBounds(LookupRaw.SqlBuilder sb, String qualifier, boolean withWhere) {
+        sb.append(withWhere ? "WHERE " : " AND ");
+        if (tightenedMinTime != null && tightenedMaxTime != null) {
+            sb.append(qualifier).append("time >= ? AND ").append(qualifier).append("time <= ?")
+                    .addLong(tightenedMinTime.longValue()).addLong(tightenedMaxTime.longValue());
+        }
+        else {
+            sb.append(qualifier).append("time > ?").addInt(checkTime);
+            if (checkEndTime != null) {
+                sb.append(" AND ").append(qualifier).append("time <= ?").addInt(checkEndTime.intValue());
+            }
+        }
+    }
+
     void appendTimeAndUserWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type) {
+        appendTimeAndUserWhere(sb, alias, type, true, false);
+    }
+
+    void appendTimeAndUserWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type, boolean withWhere, boolean skipIncludeUsers) {
         this.lastDialect = type;
         String qualifier = qualifier(alias);
-        sb.append("WHERE ").append(qualifier).append("time > ?").addInt(checkTime);
-        if (checkEndTime != null) {
-            sb.append(" AND ").append(qualifier).append("time <= ?").addInt(checkEndTime.intValue());
-        }
-        if (userId != null) {
+        appendEventTimeBounds(sb, qualifier, withWhere);
+        if (!skipIncludeUsers && userId != null) {
             sb.append(" AND ").append(qualifier).append(type.getUserColumn()).append(" = ?").addInt(userId.intValue());
         }
-        appendUserWhere(sb, alias, includeUserIds, excludeUserIds, hasExcludeUsers, type);
+        appendUserWhere(sb, alias, skipIncludeUsers ? null : includeUserIds, excludeUserIds, hasExcludeUsers, type);
     }
 
     void appendSpatialAndGrid(LookupRaw.SqlBuilder sb, String baseTable, String alias, DatabaseType type) {
@@ -496,6 +842,41 @@ final class LookupFilter {
         sb.append(") entity_locations)");
     }
 
+    void appendNegatedSpawnOriginSpatial(LookupRaw.SqlBuilder sb, String spawnQualifier) {
+        if (worldId == null) {
+            return;
+        }
+        if (location == null) {
+            sb.append(" AND ").append(spawnQualifier).append("wid <> ?").addInt(worldId.intValue());
+            return;
+        }
+        int x = location.getBlockX();
+        int y = location.getBlockY();
+        int z = location.getBlockZ();
+        if (radius > 0) {
+            int minX = clampToInt((long) x - radius);
+            int maxX = clampToInt((long) x + radius);
+            int minZ = clampToInt((long) z - radius);
+            int maxZ = clampToInt((long) z + radius);
+            sb.append(" AND NOT (").append(spawnQualifier).append("wid = ?").addInt(worldId.intValue())
+                    .append(" AND ").append(spawnQualifier).append("origin_x >= ?").addInt(minX)
+                    .append(" AND ").append(spawnQualifier).append("origin_x < ?").addLong((long) maxX + 1L)
+                    .append(" AND ").append(spawnQualifier).append("origin_z >= ?").addInt(minZ)
+                    .append(" AND ").append(spawnQualifier).append("origin_z < ?").addLong((long) maxZ + 1L)
+                    .append(')');
+        }
+        else {
+            sb.append(" AND NOT (").append(spawnQualifier).append("wid = ?").addInt(worldId.intValue())
+                    .append(" AND ").append(spawnQualifier).append("origin_x >= ?").addInt(x)
+                    .append(" AND ").append(spawnQualifier).append("origin_x < ?").addLong((long) x + 1L)
+                    .append(" AND ").append(spawnQualifier).append("origin_y >= ?").addInt(y)
+                    .append(" AND ").append(spawnQualifier).append("origin_y < ?").addLong((long) y + 1L)
+                    .append(" AND ").append(spawnQualifier).append("origin_z >= ?").addInt(z)
+                    .append(" AND ").append(spawnQualifier).append("origin_z < ?").addLong((long) z + 1L)
+                    .append(')');
+        }
+    }
+
     /**
      * Appends the tracked-entity current-location arm WHERE clause for {@code EntityAPI} {@code UNION ALL} queries.
      * Matches moved {@code ENTITY_SPAWN} rows whose current location is in bounds while excluding rows already
@@ -505,13 +886,12 @@ final class LookupFilter {
         appendTimeAndUserWhere(sb, blockAlias, type);
         String blk = qualifier(blockAlias);
         String sp = qualifier(spawnAlias);
-        sb.append(" AND (").append(sp).append("time <= 0 OR (").append(blk).append("time >= ").append(sp)
+        sb.append(" AND ").append(sp).append("block_rowid IS NOT NULL")
+                .append(" AND (").append(sp).append("time <= 0 OR (").append(blk).append("time >= ").append(sp)
                 .append("time - 60 AND ").append(blk).append("time <= ").append(sp).append("time + 60))");
         if (worldId != null) {
             appendCurrentSpawnSpatial(sb, sp);
-            if (location == null) {
-                sb.append(" AND ").append(sp).append("wid <> ?").addInt(worldId.intValue());
-            }
+            appendNegatedSpawnOriginSpatial(sb, sp);
             appendNegatedOriginalSpatial(sb, blk);
         }
     }
@@ -573,8 +953,12 @@ final class LookupFilter {
     }
 
     void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, boolean inventoryBlock, DatabaseType type) {
+        appendMaterialWhere(sb, alias, inventoryBlock, type, false);
+    }
+
+    void appendMaterialWhere(LookupRaw.SqlBuilder sb, String alias, boolean inventoryBlock, DatabaseType type, boolean skipInclude) {
         String qualifier = qualifier(alias);
-        if (!includeMaterials.isEmpty()) {
+        if (!skipInclude && !includeMaterials.isEmpty()) {
             appendIdWhere(sb, qualifier + "type", materialIds(includeMaterials, inventoryBlock), true, type);
         }
         if (!excludeMaterials.isEmpty()) {
@@ -589,27 +973,37 @@ final class LookupFilter {
     }
 
     void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb) {
-        appendBlockMaterialWhere(sb, effectiveDialect());
+        appendBlockMaterialWhere(sb, "", effectiveDialect(), false);
     }
 
     void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb, DatabaseType type) {
+        appendBlockMaterialWhere(sb, "", type, false);
+    }
+
+    void appendBlockMaterialWhere(LookupRaw.SqlBuilder sb, String alias, DatabaseType type, boolean skipInclude) {
+        String q = qualifier(alias);
         String entityActions = LookupActions.ENTITY_KILL + "," + LookupActions.ENTITY_SPAWN;
         if (!includeMaterials.isEmpty()) {
-            LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(includeMaterials, type);
-            if (predicate == null) {
-                sb.append(" AND 1 = 0");
+            if (skipInclude) {
+                sb.append(" AND ").append(q).append("action NOT IN (").append(entityActions).append(')');
             }
             else {
-                sb.append(" AND action NOT IN (").append(entityActions).append(") AND ").append(predicate);
+                LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(includeMaterials, type, q);
+                if (predicate == null) {
+                    sb.append(" AND 1 = 0");
+                }
+                else {
+                    sb.append(" AND ").append(q).append("action NOT IN (").append(entityActions).append(") AND ").append(predicate);
+                }
             }
         }
         if (!excludeMaterials.isEmpty()) {
-            LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(excludeMaterials, type);
+            LookupRaw.BoundSql predicate = buildBlockMaterialPredicate(excludeMaterials, type, q);
             if (predicate != null) {
-                sb.append(" AND (action IN (").append(entityActions).append(") OR NOT ").append(predicate).append(")");
+                sb.append(" AND (").append(q).append("action IN (").append(entityActions).append(") OR NOT ").append(predicate).append(")");
             }
             else {
-                sb.append(" AND (action IN (").append(entityActions).append(") OR type IS NOT NULL)");
+                sb.append(" AND (").append(q).append("action IN (").append(entityActions).append(") OR ").append(q).append("type IS NOT NULL)");
             }
         }
     }
@@ -686,21 +1080,21 @@ final class LookupFilter {
         return LookupRaw.useRollbackStateTable(type) ? results.getInt("effective_rolled_back") : results.getInt("rolled_back");
     }
 
-    private LookupRaw.BoundSql buildBlockMaterialPredicate(List<Material> materials, DatabaseType type) {
+    private LookupRaw.BoundSql buildBlockMaterialPredicate(List<Material> materials, DatabaseType type, String qualifier) {
         boolean isPg = type != null && type.isPostgreSQL();
         List<Material> blockMaterials = materials.stream().filter(material -> material != Material.STONE).collect(Collectors.toList());
         int[] nonStoneIds = materialIdArray(blockMaterials, false);
-        LookupRaw.BoundSql stone = buildLegacyStonePredicate(materials, type);
+        LookupRaw.BoundSql stone = buildLegacyStonePredicate(materials, type, qualifier);
         if (nonStoneIds.length == 0) {
             return stone;
         }
         LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
         sb.append('(');
         if (isPg) {
-            sb.appendIntList("type", nonStoneIds, false, type);
+            sb.appendIntList(qualifier + "type", nonStoneIds, false, type);
         }
         else {
-            sb.append("type IN (").append(joinIntIds(nonStoneIds)).append(')');
+            sb.append(qualifier).append("type IN (").append(joinIntIds(nonStoneIds)).append(')');
         }
         if (stone != null) {
             sb.append(" OR ").append(stone);
@@ -709,7 +1103,7 @@ final class LookupFilter {
         return sb.build();
     }
 
-    private LookupRaw.BoundSql buildLegacyStonePredicate(List<Material> materials, DatabaseType type) {
+    private LookupRaw.BoundSql buildLegacyStonePredicate(List<Material> materials, DatabaseType type, String qualifier) {
         boolean isPg = type != null && type.isPostgreSQL();
         List<Integer> stoneDataList = new ArrayList<>();
         for (int data = 1; data <= 6; data++) {
@@ -730,16 +1124,21 @@ final class LookupFilter {
         LookupRaw.SqlBuilder sb = new LookupRaw.SqlBuilder();
         sb.append('(');
         if (isPg) {
-            sb.appendIntList("type", stoneIds, false, type);
+            sb.appendIntList(qualifier + "type", stoneIds, false, type);
         }
         else {
-            sb.append("type IN (").append(joinIntIds(stoneIds)).append(')');
+            sb.append(qualifier).append("type IN (").append(joinIntIds(stoneIds)).append(')');
         }
         sb.append(" AND (");
         boolean added = false;
         if (includeBaseStone) {
             // On PG, hp_block.data is INTEGER NOT NULL DEFAULT 0; avoid non-sargable COALESCE(data, 0).
-            sb.append(isPg ? "data NOT BETWEEN 1 AND 6" : "COALESCE(data,0) NOT BETWEEN 1 AND 6");
+            if (isPg) {
+                sb.append(qualifier).append("data NOT BETWEEN 1 AND 6");
+            }
+            else {
+                sb.append("COALESCE(").append(qualifier).append("data,0) NOT BETWEEN 1 AND 6");
+            }
             added = true;
         }
         if (!stoneDataList.isEmpty()) {
@@ -748,10 +1147,10 @@ final class LookupFilter {
             }
             int[] dataArr = stoneDataList.stream().mapToInt(Integer::intValue).toArray();
             if (isPg) {
-                sb.appendIntList("data", dataArr, false, type);
+                sb.appendIntList(qualifier + "data", dataArr, false, type);
             }
             else {
-                sb.append("COALESCE(data,0) IN (").append(joinIntIds(dataArr)).append(')');
+                sb.append("COALESCE(").append(qualifier).append("data,0) IN (").append(joinIntIds(dataArr)).append(')');
             }
         }
         sb.append("))");
@@ -807,6 +1206,34 @@ final class LookupFilter {
         }
     }
 
+    private static int[] parseDistinctIntIds(String ids) {
+        return distinctIntArray(parseIntIds(ids));
+    }
+
+    private static int[] distinctIntArray(int[] ids) {
+        if (ids == null || ids.length <= 1) {
+            return ids == null ? new int[0] : ids;
+        }
+        Set<Integer> unique = new LinkedHashSet<>(ids.length * 2);
+        for (int id : ids) {
+            unique.add(Integer.valueOf(id));
+        }
+        int[] result = new int[unique.size()];
+        int idx = 0;
+        for (Integer id : unique) {
+            result[idx++] = id.intValue();
+        }
+        return result;
+    }
+
+    private static int[] rangeArray(int start, int length) {
+        int[] values = new int[length];
+        for (int i = 0; i < length; i++) {
+            values[i] = start + i;
+        }
+        return values;
+    }
+
     private static int[] parseIntIds(String ids) {
         String[] parts = ids.split(",");
         List<Integer> values = new ArrayList<>(parts.length);
@@ -843,6 +1270,7 @@ final class LookupFilter {
         for (int i = 0; i < result.size(); i++) {
             arr[i] = result.get(i).intValue();
         }
+        Arrays.sort(arr);
         return arr;
     }
 

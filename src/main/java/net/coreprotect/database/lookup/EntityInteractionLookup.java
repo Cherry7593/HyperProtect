@@ -82,7 +82,7 @@ public final class EntityInteractionLookup {
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
-            if (type.isPostgreSQL() && safePage == 1) {
+            if (type.isPostgreSQL()) {
                 for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(currentTime, existingMinTime, false)) {
                     InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
                             buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),

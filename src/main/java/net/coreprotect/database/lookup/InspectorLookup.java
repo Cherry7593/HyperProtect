@@ -110,7 +110,7 @@ public final class InspectorLookup {
     }
 
     public static boolean shouldProbeRecentWindow(DatabaseType type, int page, long existingMinTime, long nowSeconds) {
-        return type != null && type.isPostgreSQL() && clampPage(page) == 1
+        return type != null && type.isPostgreSQL() && clampPage(page) >= 1
                 && recentProbeStart(nowSeconds) > Math.max(0L, existingMinTime);
     }
 

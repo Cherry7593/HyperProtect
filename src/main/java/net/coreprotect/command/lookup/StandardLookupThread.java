@@ -81,10 +81,27 @@ public class StandardLookupThread implements Runnable {
     private static final AtomicBoolean SUMMARY_LOOKUP_ACTIVE = new AtomicBoolean(false);
     static final int MAX_CURSOR_HISTORY_SESSIONS = 512;
     static final int MAX_CACHED_CURSORS_PER_SESSION = 64;
+    static final int MAX_ENTITY_CONTEXT_CACHE_SESSIONS = 512;
+    static final long ENTITY_CONTEXT_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
+    static final int MAX_SUMMARY_CACHE_SESSIONS = 64;
+    static final long SUMMARY_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
+    static final int MAX_CACHED_SUMMARY_GROUPS = 500;
     private static final Map<String, PageCursorHistory> CURSOR_HISTORY = new LinkedHashMap<>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, PageCursorHistory> eldest) {
             return size() > MAX_CURSOR_HISTORY_SESSIONS;
+        }
+    };
+    private static final Map<String, CachedEntityLookupContext> ENTITY_CONTEXT_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedEntityLookupContext> eldest) {
+            return size() > MAX_ENTITY_CONTEXT_CACHE_SESSIONS;
+        }
+    };
+    private static final Map<String, CachedSummaryResult> SUMMARY_CACHE = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedSummaryResult> eldest) {
+            return size() > MAX_SUMMARY_CACHE_SESSIONS;
         }
     };
 
@@ -293,9 +310,18 @@ public class StandardLookupThread implements Runnable {
                     boolean includeEntityContainers = entityContainerId != null || actions.contains(LookupActions.CONTAINER) || LookupActions.isInventoryLookup(actions) || actions.isEmpty();
                     boolean includeEntityInteractions = !summaryLookup && (actions.isEmpty() || actions.contains(LookupActions.INTERACTION));
                     if ((includeEntitySpawns || includeEntityContainers || includeEntityInteractions) && radius != null && finalLocation != null && finalLocation.getWorld() != null) {
-                        entityContext = (includeEntityContainers || includeEntityInteractions)
-                                ? EntitySpawnStatement.loadLookupContext(connection, finalLocation, radius)
-                                : EntitySpawnStatement.loadLookupContext(connection, finalLocation, radius, timeStart, timeEnd);
+                        boolean untimedEntityScope = includeEntityContainers || includeEntityInteractions;
+                        int entityWorldId = WorldUtils.getWorldId(finalLocation.getWorld().getName());
+                        String entityScopeKey = buildEntityContextScopeKey(entityWorldId, radius, untimedEntityScope, timeStart, timeEnd);
+                        final Location entityLocation = finalLocation;
+                        entityContext = resolveCachedEntityLookupContext(
+                                identity,
+                                sessionGeneration,
+                                previousSession != null,
+                                entityScopeKey,
+                                () -> untimedEntityScope
+                                        ? EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius)
+                                        : EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius, timeStart, timeEnd));
                     }
 
                     Long[] rowData = new Long[] { 0L, 0L, 0L, 0L, 0L };
@@ -350,10 +376,13 @@ public class StandardLookupThread implements Runnable {
                                 : null;
                         long cachedTotal = previousCounts != null ? previousCounts[4] : 0L;
                         boolean cachedLowerBound = isPostgres && previousCounts != null && previousCounts[3] == 1L;
+                        LookupRaw.EntitySpawnCache sharedEntitySpawnCache = isPostgres
+                                ? LookupRaw.newEntitySpawnCache(timeStart, timeEnd)
+                                : null;
                         lookupPage = Lookup.detailPage(statement, player, uuidList, userList, blockList, excludedBlocks,
                                 excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData,
                                 timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState,
-                                activeCursor, scopedWorldId, page);
+                                activeCursor, scopedWorldId, page, sharedEntitySpawnCache);
                         long pageFloor = lookupPage.getTotalRows();
                         boolean emptyOutOfRange = lookupPage.getRows().isEmpty() && pageStart > 0L;
                         long effectiveCachedTotal = (emptyOutOfRange && cachedTotal > pageStart) ? 0L : cachedTotal;
@@ -374,7 +403,8 @@ public class StandardLookupThread implements Runnable {
                                 effectiveCachedLowerBound,
                                 () -> Lookup.countLookupRowsForPagination(statement, player, uuidList, countUsers, blockList, excludedBlocks,
                                         excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext, countLocation, radius,
-                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId));
+                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId,
+                                        sharedEntitySpawnCache));
                         rows = resolution.rows();
                         totalRowsLowerBound = resolution.lowerBound();
                         if (isPostgres) {
@@ -389,13 +419,36 @@ public class StandardLookupThread implements Runnable {
                                     cursor.getRowId(), cursor.isOrderByTime(), rowData[4], cursor.getLookupBranch());
                         }
                     }
-                    else if (checkRows) {
-                        if (outputMode == LookupOutputMode.SUMMARY) {
+                    else if (outputMode == LookupOutputMode.SUMMARY) {
+                        String summaryScopeKey = buildSummaryScopeKey(scopedWorldId, restrict_world, radius, timeStart, timeEnd,
+                                rollbackState, entityContainerId, actions, entityActionFilter, userList, excludedUsers, blockList, excludedBlocks);
+                        SummaryCacheSlice cachedSummary = resolveCachedSummarySlice(
+                                identity, sessionGeneration, previousSession != null, summaryScopeKey, (int) pageStart, displayResults);
+                        if (cachedSummary != null) {
+                            rows = cachedSummary.totalGroups();
+                            recordRows = cachedSummary.totalRecordRows();
+                            summaryRows = cachedSummary.pageRows();
+                            rowData[0] = recordRows;
+                            rowData[1] = 0L;
+                            rowData[2] = 0L;
+                            rowData[3] = 0L;
+                            rowData[4] = rows;
+                        }
+                        else if (checkRows || (pageStart + displayResults <= MAX_CACHED_SUMMARY_GROUPS && (isPostgres || Lookup.supportsSummaryWindowFunctions(statement)))) {
                             rows = 0L;
                             long previousSummaryRecordRows = (previousSession != null && previousSession.request.outputMode == LookupOutputMode.SUMMARY)
                                     ? previousSession.rowCounts()[0]
                                     : 0L;
-                            if (isPostgres || (pageStart == 0 && Lookup.supportsSummaryWindowFunctions(statement))) {
+                            boolean supportsWindow = isPostgres || Lookup.supportsSummaryWindowFunctions(statement);
+                            if (supportsWindow && pageStart + displayResults <= MAX_CACHED_SUMMARY_GROUPS) {
+                                long[] summaryRecordRows = new long[1];
+                                LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, 0, MAX_CACHED_SUMMARY_GROUPS, restrict_world, entityContainerId, rollbackState, scopedWorldId, true, summaryRecordRows);
+                                rows = summaryPage.getTotalRows();
+                                recordRows = summaryRecordRows[0];
+                                putCachedSummaryResult(identity, sessionGeneration, summaryScopeKey, summaryPage.getRows(), rows, recordRows);
+                                summaryRows = sliceSummaryRows(summaryPage.getRows(), (int) pageStart, displayResults);
+                            }
+                            else if (isPostgres || (pageStart == 0 && supportsWindow)) {
                                 long[] summaryRecordRows = new long[1];
                                 LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState, scopedWorldId, true, summaryRecordRows);
                                 rows = summaryPage.getTotalRows();
@@ -416,10 +469,11 @@ public class StandardLookupThread implements Runnable {
                             rowData[1] = 0L;
                             rowData[2] = 0L;
                             rowData[3] = 0L;
+                            rowData[4] = rows;
                         }
-                        else {
-                            rows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
-                        }
+                    }
+                    else if (checkRows) {
+                        rows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
                         rowData[4] = rows;
                     }
                     if (lookupPage == null) cursor = null;
@@ -955,6 +1009,165 @@ public class StandardLookupThread implements Runnable {
     public static void clearCursorHistoryForTesting() {
         synchronized (CURSOR_HISTORY) {
             CURSOR_HISTORY.clear();
+        }
+    }
+
+    @FunctionalInterface
+    public interface EntityContextLoader {
+        EntityLookupContext load() throws Exception;
+    }
+
+    public static String buildEntityContextScopeKey(int worldId, Integer[] radius, boolean untimed, long startTime, long endTime) {
+        return worldId + ":" + radius[1] + ":" + radius[2] + ":" + radius[3] + ":" + radius[4] + ":" + radius[5] + ":" + radius[6]
+                + ":" + (untimed ? "0:0" : (startTime + ":" + endTime));
+    }
+
+    public static EntityLookupContext resolveCachedEntityLookupContext(String identity, long generation,
+            boolean allowCacheHit, String scopeKey, EntityContextLoader loader) throws Exception {
+        if (allowCacheHit && identity != null && !identity.isEmpty() && scopeKey != null) {
+            long now = System.currentTimeMillis();
+            synchronized (ENTITY_CONTEXT_CACHE) {
+                CachedEntityLookupContext cached = ENTITY_CONTEXT_CACHE.get(identity);
+                if (cached != null) {
+                    if (cached.expiresAtMillis <= now) {
+                        ENTITY_CONTEXT_CACHE.remove(identity);
+                    }
+                    else if (cached.generation == generation && scopeKey.equals(cached.scopeKey)) {
+                        return cached.context;
+                    }
+                }
+            }
+        }
+        EntityLookupContext loaded = loader.load();
+        if (identity != null && !identity.isEmpty() && scopeKey != null && loaded != null) {
+            long expiresAt = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
+            synchronized (ENTITY_CONTEXT_CACHE) {
+                ENTITY_CONTEXT_CACHE.put(identity, new CachedEntityLookupContext(generation, scopeKey, loaded, expiresAt));
+            }
+        }
+        return loaded;
+    }
+
+    public static void clearEntityContextCacheForTesting() {
+        synchronized (ENTITY_CONTEXT_CACHE) {
+            ENTITY_CONTEXT_CACHE.clear();
+        }
+    }
+
+    public record SummaryCacheSlice(List<LookupSummaryRow> pageRows, long totalGroups, long totalRecordRows) {
+    }
+
+    public static String buildSummaryScopeKey(int scopedWorldId, boolean restrictWorld, Integer[] radius,
+            long startTime, long endTime, LookupRollbackState rollbackState, Integer entityContainerId,
+            List<Integer> actions, EntityActionFilter entityActionFilter, List<String> users,
+            List<String> excludedUsers, List<Object> includedBlocks, Map<Object, Boolean> excludedBlocks) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(scopedWorldId).append('|').append(restrictWorld).append('|');
+        if (radius != null) {
+            for (int i = 0; i < radius.length; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(radius[i]);
+            }
+        }
+        sb.append('|').append(startTime).append('|').append(endTime)
+                .append('|').append(rollbackState)
+                .append('|').append(entityContainerId)
+                .append('|').append(actions)
+                .append('|').append(entityActionFilter)
+                .append('|').append(users)
+                .append('|').append(excludedUsers)
+                .append('|').append(includedBlocks)
+                .append('|').append(excludedBlocks == null ? null : excludedBlocks.keySet());
+        return sb.toString();
+    }
+
+    public static SummaryCacheSlice resolveCachedSummarySlice(String identity, long generation, boolean allowCacheHit,
+            String scopeKey, int pageStart, int pageSize) {
+        if (!allowCacheHit || identity == null || identity.isEmpty() || scopeKey == null || pageStart < 0 || pageSize <= 0) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (SUMMARY_CACHE) {
+            CachedSummaryResult cached = SUMMARY_CACHE.get(identity);
+            if (cached == null) {
+                return null;
+            }
+            if (cached.expiresAtMillis <= now) {
+                SUMMARY_CACHE.remove(identity);
+                return null;
+            }
+            if (cached.generation != generation || !scopeKey.equals(cached.scopeKey)) {
+                return null;
+            }
+            if (pageStart >= cached.totalGroups
+                    || cached.groups.size() >= cached.totalGroups
+                    || (long) pageStart + pageSize <= cached.groups.size()) {
+                return new SummaryCacheSlice(sliceSummaryRows(cached.groups, pageStart, pageSize),
+                        cached.totalGroups, cached.totalRecordRows);
+            }
+            return null;
+        }
+    }
+
+    public static void putCachedSummaryResult(String identity, long generation, String scopeKey,
+            List<LookupSummaryRow> groups, long totalGroups, long totalRecordRows) {
+        if (identity == null || identity.isEmpty() || scopeKey == null || groups == null) {
+            return;
+        }
+        int cappedSize = Math.min(groups.size(), MAX_CACHED_SUMMARY_GROUPS);
+        List<LookupSummaryRow> copy = Collections.unmodifiableList(new ArrayList<>(groups.subList(0, cappedSize)));
+        long expiresAt = System.currentTimeMillis() + SUMMARY_CACHE_TTL_MILLIS;
+        synchronized (SUMMARY_CACHE) {
+            SUMMARY_CACHE.put(identity, new CachedSummaryResult(generation, scopeKey, copy, totalGroups, totalRecordRows, expiresAt));
+        }
+    }
+
+    public static void clearSummaryCacheForTesting() {
+        synchronized (SUMMARY_CACHE) {
+            SUMMARY_CACHE.clear();
+        }
+    }
+
+    private static List<LookupSummaryRow> sliceSummaryRows(List<LookupSummaryRow> rows, int pageStart, int pageSize) {
+        if (rows == null || rows.isEmpty() || pageStart < 0 || pageStart >= rows.size() || pageSize <= 0) {
+            return Collections.emptyList();
+        }
+        int end = (int) Math.min((long) rows.size(), (long) pageStart + pageSize);
+        return new ArrayList<>(rows.subList(pageStart, end));
+    }
+
+    private static final class CachedSummaryResult {
+        private final long generation;
+        private final String scopeKey;
+        private final List<LookupSummaryRow> groups;
+        private final long totalGroups;
+        private final long totalRecordRows;
+        private final long expiresAtMillis;
+
+        private CachedSummaryResult(long generation, String scopeKey, List<LookupSummaryRow> groups,
+                long totalGroups, long totalRecordRows, long expiresAtMillis) {
+            this.generation = generation;
+            this.scopeKey = scopeKey;
+            this.groups = groups;
+            this.totalGroups = totalGroups;
+            this.totalRecordRows = totalRecordRows;
+            this.expiresAtMillis = expiresAtMillis;
+        }
+    }
+
+    private static final class CachedEntityLookupContext {
+        private final long generation;
+        private final String scopeKey;
+        private final EntityLookupContext context;
+        private final long expiresAtMillis;
+
+        private CachedEntityLookupContext(long generation, String scopeKey, EntityLookupContext context, long expiresAtMillis) {
+            this.generation = generation;
+            this.scopeKey = scopeKey;
+            this.context = context;
+            this.expiresAtMillis = expiresAtMillis;
         }
     }
 
