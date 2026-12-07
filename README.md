@@ -65,19 +65,6 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 | **NBT & Skull Storage** | Duplicated per row | LZ4 + SHA-256 deduplication dictionaries | LZ4 + SHA-256 deduplication dictionaries |
 | **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Instant `DETACH PARTITION CONCURRENTLY` | Instant per-chunk `drop_chunks` |
 
-### Local Benchmark Reference (1,000,000 Block Events)
-
-Measured against PostgreSQL 17.12 & TimescaleDB with 1M synthetic block rows (reproducible via [DatabasePerformanceTest.java](https://github.com/MineSunshineone/HyperProtect/blob/main/src/test/java/net/coreprotect/database/DatabasePerformanceTest.java)):
-
-| Operation | Native PG 17 | TimescaleDB (Hypercore) |
-| :--- | ---: | ---: |
-| Hot data, unfiltered Page 1 lookup (P95) | 3.26 ms | 1.25 ms |
-| Multi-filter lookup (P95) | 1.36 ms | 1.48 ms |
-| Compressed + hot mixed, multi-filter lookup (P95) | — | 3.60 ms |
-| Compressed + hot mixed, real paginated detail query (P95) | — | 2.04 ms |
-| 128-row batch write visible to reader connection (P95) | 54.43 ms | 55.04 ms |
-| Publish & verify 3,200 rollback state flags | 62.31 ms | 90.94 ms |
-
 ## Requirements & Quick Start
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.3**

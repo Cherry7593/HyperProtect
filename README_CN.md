@@ -65,19 +65,6 @@
 | **NBT / 头颅存储** | 每行重复存储 | LZ4 压缩 + SHA-256 字典去重 | LZ4 压缩 + SHA-256 字典去重 |
 | **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 秒级 `DETACH PARTITION CONCURRENTLY` | 按块安全秒级 `drop_chunks` |
 
-### 本机实测参考（1,000,000 条方块事件）
-
-在 PostgreSQL 17.12 与 TimescaleDB 上基于 100 万条合成方块事件实测（可通过 [DatabasePerformanceTest.java](src/test/java/net/coreprotect/database/DatabasePerformanceTest.java) 复现）：
-
-| 测试项 | 原生 PG 17 | TimescaleDB (Hypercore) |
-| :--- | ---: | ---: |
-| 热数据、无筛选首屏查询（P95） | 3.26 ms | 1.25 ms |
-| 综合多条件筛选查询（P95） | 1.36 ms | 1.48 ms |
-| 压缩 + 热数据混合，综合筛选（P95） | — | 3.60 ms |
-| 压缩 + 热数据混合，真实明细分页（P95） | — | 2.04 ms |
-| 128 行批写到独立读连接可见（P95） | 54.43 ms | 55.04 ms |
-| 写入并确认 3,200 条回滚状态标记 | 62.31 ms | 90.94 ms |
-
 ## 运行要求与快速开始
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.3**
