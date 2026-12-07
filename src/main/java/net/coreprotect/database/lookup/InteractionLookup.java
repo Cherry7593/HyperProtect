@@ -17,6 +17,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
@@ -130,14 +131,21 @@ public class InteractionLookup {
                         .append("\n");
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
             }
-            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "interaction:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset;
+            InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, true,
+                    (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", index,
+                            buildInteractionWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, prefix, type));
+            long count = countResolution.count();
             result = resultBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
                 if (count > safeLimit) {
                     String pageInfo = Color.WHITE + "-----\n";
-                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)) + "\n";
+                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(countResolution)) + "\n";
                     result = result + pageInfo;
                 }
             }
@@ -150,7 +158,6 @@ public class InteractionLookup {
                 }
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = x + "." + y + "." + z + "." + worldId + ".2." + safeLimit;
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
@@ -172,12 +179,19 @@ public class InteractionLookup {
     }
 
     public static LookupRaw.BoundSql buildInteractionWhere(int worldId, int x, int y, int z, long checkTime, DatabaseType type) {
+        return buildInteractionWhere(worldId, x, y, z, checkTime, 0L, type);
+    }
+
+    public static LookupRaw.BoundSql buildInteractionWhere(int worldId, int x, int y, int z, long checkTime, long maxTimeExclusive, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
         if (LookupRaw.supportsGridPruning(type, "block")) {
             where.append(" AND grid_x = ? AND grid_z = ?").addInt(x >> 7).addInt(z >> 7);
         }
         where.append(" AND action = ? AND time >= ?").addInt(LookupActions.INTERACTION).addLong(checkTime);
+        if (maxTimeExclusive > 0L) {
+            where.append(" AND time < ?").addLong(maxTimeExclusive);
+        }
         return where.build();
     }
 

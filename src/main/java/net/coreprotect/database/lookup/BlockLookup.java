@@ -123,9 +123,10 @@ public class BlockLookup {
             InspectorLookup.PreparedPage pageQuery = null;
             List<BlockRow> fetchedRows = null;
             boolean hasMore = false;
+            int[] placedTypes = null;
 
             if (entitySpawnRowId == null) {
-                int[] placedTypes = placedEntityTypeIds();
+                placedTypes = placedEntityTypeIds();
                 if (type.isPostgreSQL() && safePage == 1) {
                     for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
                         LookupRaw.BoundSql probeWhere = buildBlockWhere(worldId, x, y, z, probeTime, placedTypes, type);
@@ -241,14 +242,28 @@ public class BlockLookup {
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, phrase, selector, resultUser, target, -1, x, y, z, worldId, rbFormat, false, tag.contains("+"));
             }
 
-            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            final String countIndex = index;
+            final LookupRaw.BoundSql entityWhere = where;
+            final int[] finalPlacedTypes = placedTypes;
+            String targetKey = entitySpawnRowId != null
+                    ? ("block-entity:" + entitySpawnRowId + ":" + offset)
+                    : ("block:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset);
+            InspectorLookup.CountSliceQueryBuilder countSliceBuilder = entitySpawnRowId != null
+                    ? (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", countIndex, entityWhere, capLimit, prefix, type)
+                    : (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("block", countIndex,
+                            buildBlockWhere(worldId, x, y, z, minTime, maxTimeExclusive, finalPlacedTypes, type), capLimit, prefix, type);
+            InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, checkTime, entitySpawnRowId == null, countSliceBuilder);
+            long count = countResolution.count();
             resultText = resultTextBuilder.toString();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
                 if (count > safeLimit) {
                     String pageInfo = Color.WHITE + "-----\n";
-                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)) + "\n";
+                    pageInfo = pageInfo + ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(countResolution)) + "\n";
                     resultText = resultText + pageInfo;
                 }
             }
@@ -264,7 +279,6 @@ public class BlockLookup {
                 }
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = x + "." + y + "." + z + "." + worldId + ".0." + safeLimit + (entitySpawnRowId == null ? "" : "." + entitySpawnRowId);
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(2, x, y, z, worldId, x, y, z, safePage, safeLimit, entitySpawnRowId, history, updatedAt);
@@ -285,6 +299,11 @@ public class BlockLookup {
 
     public static LookupRaw.BoundSql buildBlockWhere(int worldId, int x, int y, int z, long checkTime,
             int[] placedEntityTypes, DatabaseType type) {
+        return buildBlockWhere(worldId, x, y, z, checkTime, 0L, placedEntityTypes, type);
+    }
+
+    public static LookupRaw.BoundSql buildBlockWhere(int worldId, int x, int y, int z, long checkTime,
+            long maxTimeExclusive, int[] placedEntityTypes, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ? AND x = ? AND z = ? AND y = ?").addInt(worldId).addInt(x).addInt(z).addInt(y);
         if (LookupRaw.supportsGridPruning(type, "block")) {
@@ -310,6 +329,9 @@ public class BlockLookup {
                     LookupActions.ENTITY_SPAWN
             }, false, type);
             where.append(" AND time >= ?").addLong(checkTime);
+        }
+        if (maxTimeExclusive > 0L) {
+            where.append(" AND time < ?").addLong(maxTimeExclusive);
         }
         return where.build();
     }

@@ -4,11 +4,15 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import org.bukkit.command.CommandSender;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
@@ -19,6 +23,35 @@ public final class InspectorLookup {
     public static final String PG_DESCENDING_EVENT_ORDER = "time DESC, rowid DESC";
     public static final String PG_ASCENDING_EVENT_ORDER = "time ASC, rowid ASC";
     public static final long RECENT_PROBE_WINDOW_SECONDS = 86_400L;
+    static final int MAX_COUNT_CACHE_ENTRIES = 512;
+    static final long COUNT_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
+
+    private static final Map<String, CachedCount> COUNT_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedCount> eldest) {
+            return size() > MAX_COUNT_CACHE_ENTRIES;
+        }
+    };
+
+    public record CountResolution(long count, boolean lowerBound) {
+    }
+
+    @FunctionalInterface
+    public interface CountSliceQueryBuilder {
+        LookupRaw.BoundSql build(long minTimeInclusive, long maxTimeExclusive, int capLimit);
+    }
+
+    private static final class CachedCount {
+        private final String targetKey;
+        private final CountResolution resolution;
+        private final long expiresAtMillis;
+
+        private CachedCount(String targetKey, CountResolution resolution, long expiresAtMillis) {
+            this.targetKey = targetKey;
+            this.resolution = resolution;
+            this.expiresAtMillis = expiresAtMillis;
+        }
+    }
 
     private InspectorLookup() {
     }
@@ -85,28 +118,103 @@ public final class InspectorLookup {
         return Math.max(0L, nowSeconds - RECENT_PROBE_WINDOW_SECONDS);
     }
 
-    public static boolean isLowerBoundCount(PreparedPage pageQuery, boolean hasMore) {
-        return pageQuery != null && pageQuery.postgres && hasMore;
+    public static boolean isLowerBoundCount(CountResolution resolution) {
+        return resolution != null && resolution.lowerBound();
+    }
+
+    public static boolean isLowerBoundCount(long countedRows, boolean timedOut) {
+        return timedOut || countedRows > LookupRaw.COUNT_CAP;
+    }
+
+    public static void clearCountCache(String identity) {
+        if (identity == null || identity.isEmpty()) {
+            return;
+        }
+        synchronized (COUNT_CACHE) {
+            COUNT_CACHE.remove(identity);
+        }
+    }
+
+    public static void clearCountCacheForTesting() {
+        synchronized (COUNT_CACHE) {
+            COUNT_CACHE.clear();
+        }
+    }
+
+    static CountResolution getCachedCount(String identity, String targetKey) {
+        if (identity == null || identity.isEmpty() || targetKey == null || targetKey.isEmpty()) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (COUNT_CACHE) {
+            CachedCount entry = COUNT_CACHE.get(identity);
+            if (entry == null) {
+                return null;
+            }
+            if (entry.expiresAtMillis <= now) {
+                COUNT_CACHE.remove(identity);
+                return null;
+            }
+            if (!targetKey.equals(entry.targetKey)) {
+                return null;
+            }
+            return entry.resolution;
+        }
+    }
+
+    static void putCachedCount(String identity, String targetKey, CountResolution resolution) {
+        if (identity == null || identity.isEmpty() || targetKey == null || targetKey.isEmpty() || resolution == null) {
+            return;
+        }
+        long expiresAt = System.currentTimeMillis() + COUNT_CACHE_TTL_MILLIS;
+        synchronized (COUNT_CACHE) {
+            COUNT_CACHE.put(identity, new CachedCount(targetKey, resolution, expiresAt));
+        }
     }
 
     /**
      * Builds the capped {@code COUNT(*)} pagination query against the base event table (never a {@code *_read} view,
      * never MySQL index hints on PostgreSQL).
-     *
-     * <p>On PostgreSQL/TimescaleDB, multi-page navigation uses lower-bound {@code hasMore} pagination (zero count scan);
-     * the count query is only needed for out-of-range empty pages ({@code page > 1}) to check whether any row exists
-     * ({@code LIMIT 1}) instead of scanning up to {@code COUNT_CAP + 1} rows across historical chunks.
      */
     public static LookupRaw.BoundSql buildCountSql(String baseTable, String index, LookupRaw.BoundSql where,
             TablePrefix prefix, DatabaseType type) {
+        return buildCountSql(baseTable, index, where, LookupRaw.COUNT_CAP + 1, prefix, type);
+    }
+
+    public static LookupRaw.BoundSql buildCountSql(String baseTable, String index, LookupRaw.BoundSql where,
+            int capLimit, TablePrefix prefix, DatabaseType type) {
         boolean isPg = type != null && type.isPostgreSQL();
         String table = prefix.table(baseTable);
         String hint = isPg || index == null ? "" : index;
+        int effectiveCap = Math.max(1, capLimit);
         LookupRaw.SqlBuilder countSql = new LookupRaw.SqlBuilder();
         countSql.append("SELECT COUNT(*) AS count FROM (SELECT 1 FROM ").append(table).append(' ').append(hint)
                 .append("WHERE ").append(where)
                 .append(" LIMIT ?) AS capped")
-                .addInt(isPg ? 1 : LookupRaw.COUNT_CAP + 1);
+                .addInt(effectiveCap);
+        return countSql.build();
+    }
+
+    /**
+     * Builds a capped {@code COUNT(*)} query over a multi-arm {@code UNION ALL} (e.g., PostgreSQL
+     * double-chest queries) with both per-arm and outer {@code LIMIT ?} so PostgreSQL short-circuits
+     * immediately once the cap is reached without scanning the second arm unnecessarily.
+     */
+    public static LookupRaw.BoundSql buildUnionCountSql(String baseTable, LookupRaw.BoundSql[] armWheres,
+            int capLimit, TablePrefix prefix, DatabaseType type) {
+        String table = prefix.table(baseTable);
+        int effectiveCap = Math.max(1, capLimit);
+        LookupRaw.SqlBuilder countSql = new LookupRaw.SqlBuilder();
+        countSql.append("SELECT COUNT(*) AS count FROM (SELECT 1 FROM (");
+        for (int i = 0; i < armWheres.length; i++) {
+            if (i > 0) {
+                countSql.append(" UNION ALL ");
+            }
+            countSql.append("(SELECT 1 FROM ").append(table)
+                    .append(" WHERE ").append(armWheres[i])
+                    .append(" LIMIT ?)").addInt(effectiveCap);
+        }
+        countSql.append(") AS arms LIMIT ?) AS capped").addInt(effectiveCap);
         return countSql.build();
     }
 
@@ -188,20 +296,8 @@ public final class InspectorLookup {
 
         WrappedQuery wrapped = wrapPgDeferredJoins(unionSql.build(), baseTable, effectiveOrder, includeRollbackStateJoin, resolveItemMeta, prefix, type);
 
-        LookupRaw.SqlBuilder countSql = new LookupRaw.SqlBuilder();
-        int countCap = isPg ? 1 : LookupRaw.COUNT_CAP + 1;
-        countSql.append("SELECT COUNT(*) AS count FROM (");
-        for (int i = 0; i < armWheres.length; i++) {
-            if (i > 0) {
-                countSql.append(" UNION ALL ");
-            }
-            countSql.append("(SELECT 1 FROM ").append(table)
-                    .append(" WHERE ").append(armWheres[i])
-                    .append(" LIMIT ?)").addInt(countCap);
-        }
-        countSql.append(") AS capped");
-
-        return new PreparedPage(wrapped.query, countSql.build(), safePage, safeLimit, offset, end, wrapped.wrappedRollbackState, isPg);
+        LookupRaw.BoundSql countQuery = buildUnionCountSql(baseTable, armWheres, LookupRaw.COUNT_CAP + 1, prefix, type);
+        return new PreparedPage(wrapped.query, countQuery, safePage, safeLimit, offset, end, wrapped.wrappedRollbackState, isPg);
     }
 
     private static WrappedQuery wrapPgDeferredJoins(LookupRaw.BoundSql boundPage, String baseTable,
@@ -259,28 +355,143 @@ public final class InspectorLookup {
     }
 
     /**
-     * Resolves total row count while avoiding unbounded full-history scans on PostgreSQL/TimescaleDB:
-     * <ul>
-     *   <li>Single-page / last-page / empty page 1: returns exact {@code offset + rowsRead} with zero count query.</li>
-     *   <li>PostgreSQL/TimescaleDB with {@code hasMore == true}: returns lower-bound {@code offset + rowsRead + 1}
-     *       (matching {@code Lookup.detailPage}) with zero count query instead of scanning up to 10,001 rows across chunks.</li>
-     *   <li>PostgreSQL/TimescaleDB out-of-range empty page ({@code page > 1, rowsRead == 0}): executes {@code LIMIT 1}
-     *       existence check so callers distinguish {@code NO_RESULTS_PAGE} vs {@code NO_DATA}.</li>
-     *   <li>MySQL: preserves legacy capped {@code COUNT(*)} up to {@code COUNT_CAP + 1}.</li>
-     * </ul>
+     * Legacy compatibility entry point for callers without stepped slice builders or session caching.
      */
     public static long resolveTotalCount(Statement statement, PreparedPage pageQuery, int rowsRead, boolean hasMore) throws SQLException {
+        CountResolution resolution = resolveTotalCount(statement, pageQuery, rowsRead, hasMore,
+                null, null, System.currentTimeMillis() / 1000L, 0L, false,
+                (minTime, maxTimeExclusive, capLimit) -> pageQuery.countQuery);
+        return resolution.count();
+    }
+
+    /**
+     * Resolves total row count and exact-vs-lowerBound status across all 5 {@code /co i} inspectors:
+     * <ul>
+     *   <li>Single-page / last-page / empty page 1: returns exact {@code offset + rowsRead} with zero count SQL.</li>
+     *   <li>Page 2+ cache hit for the same {@code (player, targetKey)}: reuses Page-1 resolved count with zero SQL.</li>
+     *   <li>PostgreSQL/TimescaleDB with {@code hasMore == true}: probes disjoint newest-first time slices
+     *       ({@code 24h -> 7d -> 30d -> 180d -> full}) up to {@code COUNT_CAP + 1}, stopping immediately once
+     *       {@code COUNT_CAP} is exceeded, guarded by a {@link QueryGuard#PAGINATION_COUNT_DEADLINE_MILLIS} safety timeout
+     *       so adversarial queries fall back cleanly to {@code (pageFloor, lowerBound=true)} without stalling Page 1.</li>
+     *   <li>Exact small results ({@code <= COUNT_CAP}) return {@code lowerBound = false} (no {@code +} badge).</li>
+     * </ul>
+     */
+    public static CountResolution resolveTotalCount(Statement statement, PreparedPage pageQuery, int rowsRead, boolean hasMore,
+            String cacheIdentity, String targetKey, long anchorSeconds, long existingMinTime,
+            boolean allowSteppedSlicing, CountSliceQueryBuilder sliceQueryBuilder) throws SQLException {
+        return resolveTotalCountWithExecutor(pageQuery, rowsRead, hasMore, cacheIdentity, targetKey,
+                anchorSeconds, existingMinTime, allowSteppedSlicing, QueryGuard.PAGINATION_COUNT_DEADLINE_MILLIS,
+                (slice, remainingCap, timeoutSeconds) -> {
+                    LookupRaw.BoundSql countSql = sliceQueryBuilder != null
+                            ? sliceQueryBuilder.build(slice.startTime(), slice.endTime(), remainingCap)
+                            : pageQuery.countQuery;
+                    int effectiveTimeout = timeoutSeconds > 0 ? timeoutSeconds : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS;
+                    try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                            PreparedStatement countStmt = countSql.prepare(statement.getConnection(), effectiveTimeout);
+                            ResultSet results = countStmt.executeQuery()) {
+                        return results.next() ? results.getLong("count") : 0L;
+                    }
+                });
+    }
+
+    public static CountResolution resolveTotalCountWithExecutor(PreparedPage pageQuery, int rowsRead, boolean hasMore,
+            String cacheIdentity, String targetKey, long anchorSeconds, long existingMinTime,
+            boolean allowSteppedSlicing, long deadlineMillis, Lookup.SliceCountExecutor executor) throws SQLException {
         if (!hasMore && (rowsRead > 0 || pageQuery.page == 1)) {
-            return pageQuery.offset + rowsRead;
+            long exact = pageQuery.offset + rowsRead;
+            CountResolution resolution = new CountResolution(exact, false);
+            if (exact > 0L) {
+                putCachedCount(cacheIdentity, targetKey, resolution);
+            }
+            else {
+                clearCountCache(cacheIdentity);
+            }
+            return resolution;
         }
-        if (pageQuery.postgres && hasMore) {
-            return pageQuery.offset + rowsRead + 1L;
+
+        if (!hasMore) {
+            // Out-of-range empty page (page > 1, rowsRead == 0): distinguish NO_RESULTS_PAGE vs NO_DATA_LOCATION.
+            CountResolution cached = getCachedCount(cacheIdentity, targetKey);
+            if (cached != null && cached.count() > 0L && cached.count() <= pageQuery.offset) {
+                return cached;
+            }
+            List<Lookup.TimeSlice> slices = (pageQuery.postgres && allowSteppedSlicing)
+                    ? Lookup.steppedCountSlices(existingMinTime, 0L, anchorSeconds, false)
+                    : List.of(new Lookup.TimeSlice(existingMinTime, 0L));
+            long existenceDeadline = pageQuery.postgres ? deadlineMillis : 0L;
+            return checkExistenceInSlices(slices, existenceDeadline, executor, pageQuery.postgres);
         }
-        try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                PreparedStatement countStmt = pageQuery.countQuery.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                ResultSet results = countStmt.executeQuery()) {
-            return results.next() ? results.getLong("count") : 0L;
+
+        long pageFloor = pageQuery.offset + rowsRead + 1L;
+        if (pageQuery.page > 1) {
+            CountResolution cached = getCachedCount(cacheIdentity, targetKey);
+            if (cached != null) {
+                if (!cached.lowerBound() && cached.count() >= pageFloor) {
+                    return cached;
+                }
+                if (cached.lowerBound()) {
+                    return new CountResolution(Math.max(pageFloor, cached.count()), true);
+                }
+            }
         }
+
+        List<Lookup.TimeSlice> slices = (pageQuery.postgres && allowSteppedSlicing)
+                ? Lookup.steppedCountSlices(existingMinTime, 0L, anchorSeconds, false)
+                : List.of(new Lookup.TimeSlice(existingMinTime, 0L));
+        long effectiveDeadline = pageQuery.postgres ? deadlineMillis : 0L;
+        Lookup.CountResult counted = Lookup.executeSteppedCount(slices, LookupRaw.COUNT_CAP, effectiveDeadline, executor, pageQuery.postgres);
+
+        CountResolution resolution;
+        if (counted.lowerBound() || counted.rows() > LookupRaw.COUNT_CAP) {
+            resolution = new CountResolution(Math.max(pageFloor, Math.min(counted.rows(), LookupRaw.COUNT_CAP)), true);
+        }
+        else if (counted.rows() >= pageFloor) {
+            resolution = new CountResolution(counted.rows(), false);
+        }
+        else {
+            resolution = new CountResolution(pageFloor, true);
+        }
+        putCachedCount(cacheIdentity, targetKey, resolution);
+        return resolution;
+    }
+
+    private static CountResolution checkExistenceInSlices(List<Lookup.TimeSlice> slices, long deadlineMillis,
+            Lookup.SliceCountExecutor executor, boolean bestEffort) throws SQLException {
+        long deadlineNanos = deadlineMillis > 0L ? (System.nanoTime() + deadlineMillis * 1_000_000L) : 0L;
+        int maxTimeoutSeconds = deadlineMillis > 0L
+                ? (int) Math.max(1L, (deadlineMillis + 999L) / 1_000L)
+                : -1;
+        for (int i = 0; i < slices.size(); i++) {
+            int timeoutSeconds = -1;
+            if (deadlineNanos > 0L) {
+                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remainingMs <= 0L || (i > 0 && remainingMs < 50L)) {
+                    return new CountResolution(1L, true);
+                }
+                timeoutSeconds = (int) Math.max(1L, Math.min(maxTimeoutSeconds, (remainingMs + 999L) / 1_000L));
+            }
+            try {
+                if (executor.countSlice(slices.get(i), 1, timeoutSeconds) > 0L) {
+                    return new CountResolution(1L, true);
+                }
+            }
+            catch (QueryGuard.QueryBusyException busy) {
+                if (bestEffort) {
+                    return new CountResolution(1L, true);
+                }
+                throw busy;
+            }
+            catch (SQLException sqlEx) {
+                if (bestEffort) {
+                    if (!QueryGuard.isTimeoutException(sqlEx)) {
+                        net.coreprotect.database.Database.reportDatabaseFailure(sqlEx);
+                    }
+                    return new CountResolution(1L, true);
+                }
+                throw sqlEx;
+            }
+        }
+        return new CountResolution(0L, false);
     }
 
     private static String qualifyOuterOrder(String order) {

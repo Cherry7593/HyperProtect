@@ -24,6 +24,8 @@ public final class QueryGuard {
 
     public static final int DEFAULT_QUERY_TIMEOUT_SECONDS = 15;
     public static final int DEFAULT_SUMMARY_TIMEOUT_SECONDS = 30;
+    public static final int PAGINATION_COUNT_TIMEOUT_SECONDS = 2;
+    public static final long PAGINATION_COUNT_DEADLINE_MILLIS = 2_000L;
     public static final int DEFAULT_API_MAX_ROWS = 10_000;
     public static final int DEFAULT_LOOKUP_MAX_ROWS = 50_000;
     public static final long DEFAULT_MAX_BYTES = 16L * 1024L * 1024L;
@@ -126,6 +128,50 @@ public final class QueryGuard {
         catch (SQLException ignored) {
             // Keep query running with server-side statement_timeout fallback.
         }
+    }
+
+    /**
+     * Returns {@code true} if {@code throwable} (or any cause / chained {@link SQLException}) represents
+     * a JDBC query timeout or PostgreSQL statement cancellation ({@code SQLState 57014}).
+     */
+    public static boolean isTimeoutException(Throwable throwable) {
+        int depth = 0;
+        for (Throwable current = throwable; current != null && depth < 16; current = current.getCause(), depth++) {
+            if (current instanceof java.sql.SQLTimeoutException) {
+                return true;
+            }
+            if (current instanceof SQLException sqlEx) {
+                if (isTimeoutSqlException(sqlEx)) {
+                    return true;
+                }
+                SQLException next = sqlEx.getNextException();
+                for (int nextDepth = 0; next != null && next != sqlEx && nextDepth < 8; next = next.getNextException(), nextDepth++) {
+                    if (isTimeoutSqlException(next)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isTimeoutSqlException(SQLException sqlEx) {
+        if (sqlEx instanceof java.sql.SQLTimeoutException) {
+            return true;
+        }
+        String state = sqlEx.getSQLState();
+        if ("57014".equals(state) || "HYT00".equals(state) || "HYT01".equals(state)) {
+            return true;
+        }
+        String message = sqlEx.getMessage();
+        if (message != null) {
+            String lower = message.toLowerCase(java.util.Locale.ROOT);
+            return lower.contains("canceling statement due to")
+                    || lower.contains("statement timeout")
+                    || lower.contains("query timeout")
+                    || lower.contains("timed out");
+        }
+        return false;
     }
 
     /**

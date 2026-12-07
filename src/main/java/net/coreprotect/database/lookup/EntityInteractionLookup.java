@@ -21,6 +21,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.LocalizedNames;
@@ -134,17 +135,26 @@ public final class EntityInteractionLookup {
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_ENTITY_INTERACTION, selector, resultUser, target, -1, displayX, displayY, displayZ, displayWorldId, rollbackFormat, false, false);
             }
 
-            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "entity-interaction:" + entitySpawnRowId;
+            InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, currentTime, existingMinTime, true,
+                    (sliceMinTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("entity_interaction", "",
+                            buildEntityInteractionWhere(entitySpawnRowId.intValue(),
+                                    sliceMinTime > 0L ? Long.valueOf(sliceMinTime) : null,
+                                    maxTimeExclusive > 0L ? Long.valueOf(maxTimeExclusive) : null),
+                            capLimit, prefix, type));
+            long count = countResolution.count();
             if (found && count > safeLimit) {
                 int totalPages = InspectorLookup.totalPages(count, safeLimit);
                 result.add(Color.WHITE + "-----");
-                result.add(ChatUtils.getPageNavigation(resolvedCommand, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
+                result.add(ChatUtils.getPageNavigation(resolvedCommand, safePage, totalPages, InspectorLookup.isLowerBoundCount(countResolution)));
             }
             else if (!found) {
                 result.add(pageQuery.end > count && count > 0 ? Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.SECOND) : noData());
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = displayLocation == null ? "0.0.0.0.9." + safeLimit : displayLocation.x + "." + displayLocation.y + "." + displayLocation.z + "." + displayLocation.worldId + ".9." + safeLimit;
             int scopeX = displayLocation == null ? 0 : displayLocation.x;
             int scopeY = displayLocation == null ? 0 : displayLocation.y;
@@ -170,10 +180,17 @@ public final class EntityInteractionLookup {
     }
 
     public static LookupRaw.BoundSql buildEntityInteractionWhere(int entitySpawnRowId, Long minTime) {
+        return buildEntityInteractionWhere(entitySpawnRowId, minTime, null);
+    }
+
+    public static LookupRaw.BoundSql buildEntityInteractionWhere(int entitySpawnRowId, Long minTime, Long maxTimeExclusive) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId);
         if (minTime != null && minTime.longValue() > 0L) {
             where.append(" AND time >= ?").addLong(minTime.longValue());
+        }
+        if (maxTimeExclusive != null && maxTimeExclusive.longValue() > 0L) {
+            where.append(" AND time < ?").addLong(maxTimeExclusive.longValue());
         }
         return where.build();
     }
@@ -271,6 +288,7 @@ public final class EntityInteractionLookup {
 
     private static void clearLookup(CommandSender commandSender, long inspectGeneration) {
         String name = ConfigHandler.sessionIdentity(commandSender);
+        InspectorLookup.clearCountCache(name);
         LookupThrottle.publish(name, () -> {
             if (!ConfigHandler.inspectSessionStore().removeIfCurrent(inspectGeneration, name)) {
                 return;

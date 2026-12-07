@@ -17,6 +17,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
@@ -114,13 +115,20 @@ public class SignMessageLookup {
                 result.add(timeAgo + Color.WHITE + " - " + actorAndSeparator(actorDisplay, row.rolledBack) + "\n" + parsedMessage);
                 PluginChannelListener.getInstance().sendMessageData(commandSender, row.time, resultUser, row.message, true, x, y, z, worldId);
             }
-            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "sign:" + worldId + ":" + x + ":" + y + ":" + z;
+            InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, 0L, true,
+                    (minTime, maxTimeExclusive, capLimit) -> InspectorLookup.buildCountSql("sign", index,
+                            buildSignWhere(worldId, x, y, z, minTime, maxTimeExclusive, type), capLimit, prefix, type));
+            long count = countResolution.count();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
                 if (count > safeLimit) {
                     result.add(Color.WHITE + "-----");
-                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
+                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(countResolution)));
                 }
             }
             else {
@@ -132,7 +140,6 @@ public class SignMessageLookup {
                 }
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = x + "." + y + "." + z + "." + worldId + ".8." + safeLimit;
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
@@ -158,6 +165,10 @@ public class SignMessageLookup {
     }
 
     public static LookupRaw.BoundSql buildSignWhere(int worldId, int x, int y, int z, long minTime, DatabaseType type) {
+        return buildSignWhere(worldId, x, y, z, minTime, 0L, type);
+    }
+
+    public static LookupRaw.BoundSql buildSignWhere(int worldId, int x, int y, int z, long minTime, long maxTimeExclusive, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ? AND x = ? AND z = ? AND y = ? AND ")
                 .addInt(worldId).addInt(x).addInt(z).addInt(y);
@@ -165,6 +176,9 @@ public class SignMessageLookup {
         where.append(" AND ").append(SignLookupText.HAS_VISIBLE_TEXT);
         if (minTime > 0L) {
             where.append(" AND time >= ?").addLong(minTime);
+        }
+        if (maxTimeExclusive > 0L) {
+            where.append(" AND time < ?").addLong(maxTimeExclusive);
         }
         return where.build();
     }

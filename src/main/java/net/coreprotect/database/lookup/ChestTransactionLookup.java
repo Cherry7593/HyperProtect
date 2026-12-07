@@ -197,13 +197,34 @@ public class ChestTransactionLookup {
                 result.add(timeAgo + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbFormat + actorDisplay + Color.WHITE + rbFormat, "x" + row.amount, Color.DARK_AQUA + rbFormat + targetComponent + coordinateInfo + Color.WHITE, selector));
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_CONTAINER, selector, resultUser, target, row.amount, displayX, displayY, displayZ, displayWorldId, rbFormat, true, tag.contains("+"));
             }
-            long count = InspectorLookup.resolveTotalCount(statement, pageQuery, rowsRead, hasMore);
+            final String countBaseTable = baseTable;
+            final String countIndex = index;
+            final int blockX = l.getBlockX();
+            final int blockZ = l.getBlockZ();
+            String targetKey;
+            if (entitySpawnRowId != null) {
+                targetKey = "entity-container:" + entitySpawnRowId;
+            }
+            else {
+                int qx1 = exact ? blockX : x;
+                int qx2 = exact ? blockX : x2;
+                int qz1 = exact ? blockZ : z;
+                int qz2 = exact ? blockZ : z2;
+                targetKey = "container:" + worldId + ":" + qx1 + ":" + y + ":" + qz1 + ":" + qx2 + ":" + qz2;
+            }
+            InspectorLookup.CountResolution countResolution = InspectorLookup.resolveTotalCount(
+                    statement, pageQuery, rowsRead, hasMore, name, targetKey, time, existingMinTime, true,
+                    (minTime, maxTimeExclusive, capLimit) -> buildContainerCountSql(countBaseTable, countIndex,
+                            entitySpawnRowId, minTime > 0L ? Long.valueOf(minTime) : null,
+                            maxTimeExclusive > 0L ? Long.valueOf(maxTimeExclusive) : null,
+                            doubleChestUnion, exact, worldId, blockX, x, x2, y, blockZ, z, z2, capLimit, prefix, type));
+            long count = countResolution.count();
             int totalPages = InspectorLookup.totalPages(count, safeLimit);
 
             if (found) {
                 if (count > safeLimit) {
                     result.add(Color.WHITE + "-----");
-                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(pageQuery, hasMore)));
+                    result.add(ChatUtils.getPageNavigation(command, safePage, totalPages, InspectorLookup.isLowerBoundCount(countResolution)));
                 }
             }
             else {
@@ -251,10 +272,17 @@ public class ChestTransactionLookup {
     }
 
     public static LookupRaw.BoundSql buildEntityContainerWhere(int entitySpawnRowId, Long minTime) {
+        return buildEntityContainerWhere(entitySpawnRowId, minTime, null);
+    }
+
+    public static LookupRaw.BoundSql buildEntityContainerWhere(int entitySpawnRowId, Long minTime, Long maxTimeExclusive) {
         LookupRaw.SqlBuilder entityWhere = new LookupRaw.SqlBuilder();
         entityWhere.append("entity_spawn_rowid = ?").addInt(entitySpawnRowId);
         if (minTime != null && minTime.longValue() > 0L) {
             entityWhere.append(" AND time >= ?").addLong(minTime.longValue());
+        }
+        if (maxTimeExclusive != null && maxTimeExclusive.longValue() > 0L) {
+            entityWhere.append(" AND time < ?").addLong(maxTimeExclusive.longValue());
         }
         return entityWhere.build();
     }
@@ -286,6 +314,11 @@ public class ChestTransactionLookup {
 
     public static LookupRaw.BoundSql buildSpatialWhere(String baseTable, int worldId, int x, int x2, int y,
             int z, int z2, boolean exact, Long minTime, DatabaseType type) {
+        return buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, exact, minTime, null, type);
+    }
+
+    public static LookupRaw.BoundSql buildSpatialWhere(String baseTable, int worldId, int x, int x2, int y,
+            int z, int z2, boolean exact, Long minTime, Long maxTimeExclusive, DatabaseType type) {
         LookupRaw.SqlBuilder where = new LookupRaw.SqlBuilder();
         where.append("wid = ?").addInt(worldId);
         if (exact || x == x2) {
@@ -323,7 +356,32 @@ public class ChestTransactionLookup {
         if (minTime != null && minTime.longValue() > 0L) {
             where.append(" AND time >= ?").addLong(minTime.longValue());
         }
+        if (maxTimeExclusive != null && maxTimeExclusive.longValue() > 0L) {
+            where.append(" AND time < ?").addLong(maxTimeExclusive.longValue());
+        }
         return where.build();
+    }
+
+    public static LookupRaw.BoundSql buildContainerCountSql(String baseTable, String index, Integer entitySpawnRowId,
+            Long minTime, Long maxTimeExclusive, boolean doubleChestUnion, boolean exact, int worldId,
+            int blockX, int x, int x2, int y, int blockZ, int z, int z2, int capLimit,
+            TablePrefix prefix, DatabaseType type) {
+        if (doubleChestUnion) {
+            LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x, x, y, z, z, true, minTime, maxTimeExclusive, type);
+            LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, maxTimeExclusive, type);
+            return InspectorLookup.buildUnionCountSql(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 }, capLimit, prefix, type);
+        }
+        LookupRaw.BoundSql where;
+        if (entitySpawnRowId != null) {
+            where = buildEntityContainerWhere(entitySpawnRowId.intValue(), minTime, maxTimeExclusive);
+        }
+        else if (exact) {
+            where = buildSpatialWhere(baseTable, worldId, blockX, blockX, y, blockZ, blockZ, true, minTime, maxTimeExclusive, type);
+        }
+        else {
+            where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, maxTimeExclusive, type);
+        }
+        return InspectorLookup.buildCountSql(baseTable, index, where, capLimit, prefix, type);
     }
 
     private static InspectorLookup.PreparedPage buildContainerPage(String baseTable, String index, String order,

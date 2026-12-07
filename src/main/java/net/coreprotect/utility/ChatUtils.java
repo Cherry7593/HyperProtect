@@ -88,7 +88,21 @@ public class ChatUtils {
                     pagination.append(Color.WHITE + Color.UNDERLINE + displayPage + Color.RESET + (hasNext ? " " : ""));
                 }
                 if (hasNext) {
-                    pagination.append(Color.GREY + (pages.get(i + 1) == displayPage + 1 ? "| " : "... "));
+                    if (pages.get(i + 1) == displayPage + 1) {
+                        pagination.append(Color.GREY + "| ");
+                    }
+                    else {
+                        String suggestCmd = "/" + command + " l ";
+                        String hover = Color.GREY + (net.coreprotect.language.LocalizedNames.isChineseMode()
+                                ? "点击输入页码: "
+                                : "Click to jump to page: ") + Color.WHITE + suggestCmd + "<page>";
+                        pagination.append(Color.GREY + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_SUGGEST
+                                + "|" + Chat.escapeComponent(suggestCmd)
+                                + "|" + Chat.escapeComponent(hover)
+                                + "|..."
+                                + "|..."
+                                + Chat.COMPONENT_TAG_CLOSE + " ");
+                    }
                 }
             }
             pagination.append(Color.GREY + ")");

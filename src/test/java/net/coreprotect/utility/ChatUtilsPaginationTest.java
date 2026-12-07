@@ -64,6 +64,7 @@ class ChatUtilsPaginationTest {
         assertTrue(page3of7.contains("|/hp l 7|7" + Chat.COMPONENT_TAG_CLOSE));
         String mid250 = ChatUtils.getPageNavigation("hp", 250, 501, true);
         assertEquals("◀ 第 250/501+ 页 ▶ (1 ... 125 ... 249 | 250 | 251 ... 376 ... 501)", Chat.toPlainText(mid250));
+        assertTrue(mid250.contains(Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_SUGGEST + "|/hp l |"));
         assertTrue(mid250.contains("|/hp l 125|125 ") && mid250.contains("|/hp l 376|376 "));
         assertEquals("◀ 第 501/501+ 页 (1 ... 250 ... 499 | 500 | 501)", Chat.toPlainText(ChatUtils.getPageNavigation("hp", 501, 501, true)));
         assertEquals("◀ 第 2500/5001+ 页 ▶ (1 ... 1250 ... 2500 ... 3750 ... 5001)", Chat.toPlainText(ChatUtils.getPageNavigation("hp", 2500, 5001, true)));

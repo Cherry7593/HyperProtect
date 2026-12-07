@@ -179,18 +179,28 @@ public class LookupRaw extends Queue {
         }
 
         public ResultSet executeClosingStatement(Statement callerStatement, boolean rollbackQuery) throws SQLException {
-            int timeoutSeconds = rollbackQuery ? ROLLBACK_QUERY_TIMEOUT_SECONDS : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS;
-            try {
-                int callerTimeout = callerStatement.getQueryTimeout();
-                if (callerTimeout > 0) {
-                    timeoutSeconds = callerTimeout;
-                }
-                else if (rollbackQuery && callerTimeout == 0) {
-                    timeoutSeconds = 0;
-                }
+            return executeClosingStatement(callerStatement, rollbackQuery, -1);
+        }
+
+        public ResultSet executeClosingStatement(Statement callerStatement, boolean rollbackQuery, int timeoutOverrideSeconds) throws SQLException {
+            int timeoutSeconds;
+            if (timeoutOverrideSeconds > 0) {
+                timeoutSeconds = timeoutOverrideSeconds;
             }
-            catch (SQLException ignored) {
-                // Keep default timeout.
+            else {
+                timeoutSeconds = rollbackQuery ? ROLLBACK_QUERY_TIMEOUT_SECONDS : QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS;
+                try {
+                    int callerTimeout = callerStatement.getQueryTimeout();
+                    if (callerTimeout > 0) {
+                        timeoutSeconds = callerTimeout;
+                    }
+                    else if (rollbackQuery && callerTimeout == 0) {
+                        timeoutSeconds = 0;
+                    }
+                }
+                catch (SQLException ignored) {
+                    // Keep default timeout.
+                }
             }
             PreparedStatement ps = prepare(callerStatement.getConnection(), timeoutSeconds, rollbackQuery, rollbackQuery);
             try {
@@ -1378,6 +1388,21 @@ public class LookupRaw extends Queue {
                 QueryOptions.rows(count ? QueryMode.COUNT : QueryMode.ROWS, limitOffset, limitCount, restrictWorld, lookup, entityContainerId, rollbackState, null, explicitWorldId));
     }
 
+    static ResultSet rawCountResultSet(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, long startTime, long endTime, boolean restrictWorld, boolean lookup, Integer entityContainerId,
+            LookupRollbackState rollbackState, int explicitWorldId, int countLimit, int timeoutSeconds,
+            EntitySpawnCache entitySpawnCache) throws SQLException {
+        DatabaseType type = activeDatabaseType();
+        TablePrefix prefix = TablePrefix.current();
+        QueryOptions options = QueryOptions.rows(QueryMode.COUNT, -1, countLimit, restrictWorld, lookup,
+                entityContainerId, rollbackState, null, explicitWorldId, entitySpawnCache);
+        BoundSql bound = buildLookupSql(statement.getConnection(), user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
+                actionList, entityActionFilter, messageFilters, entityContext, location, radius, startTime, endTime, options, prefix, type);
+        return bound.executeClosingStatement(statement, !lookup, timeoutSeconds);
+    }
+
     static ResultSet rawSummaryResultSet(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, EntityLookupContext entityContext, Location location, Integer[] radius, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, Integer entityContainerId, boolean countGroups, LookupRollbackState rollbackState) {
         return rawSummaryResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, entityContext, location, radius, startTime, endTime, limitOffset, limitCount, restrictWorld, entityContainerId, countGroups, rollbackState, 0);
     }
@@ -1641,8 +1666,9 @@ public class LookupRaw extends Queue {
             }
         }
 
+        int countLimit = (count && limitCount > 0) ? Math.min(limitCount, COUNT_CAP + 1) : (COUNT_CAP + 1);
         FilterContext ctx = new FilterContext(
-                prefix, type, lookup, count, summary, restrictWorld, locationWorldId, radius, sourceBounds, location,
+                prefix, type, lookup, count, countLimit, summary, restrictWorld, locationWorldId, radius, sourceBounds, location,
                 actionList, entityActionFilter, standardActionLookup, inventoryQuery, validAction, resolvedActions,
                 itemExcludeActions, usernameLookup, messageLookup, sessionLookup, signLookup, unsupportedLocation,
                 checkUuids, usernameCheckNonGlobal, includedUsernameUuids, excludedUsernameUuids,
@@ -1873,7 +1899,7 @@ public class LookupRaw extends Queue {
         if (count) {
             SqlBuilder bounded = new SqlBuilder();
             bounded.append("SELECT tbl, COUNT(*) AS count FROM (SELECT tbl FROM (").append(assembled)
-                    .append(") AS candidates LIMIT ? ) AS capped GROUP BY tbl").addInt(COUNT_CAP + 1);
+                    .append(") AS candidates LIMIT ? ) AS capped GROUP BY tbl").addInt(ctx.countLimit);
             return prependNearCandidateCte(bounded.build(), ctx);
         }
 
@@ -2062,7 +2088,7 @@ public class LookupRaw extends Queue {
             appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
         }
         if (ctx.count) {
-            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+            target.append(" LIMIT ?").addInt(ctx.countLimit);
         }
         else if (unionLimit > 0L) {
             target.append(driven ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?" : " ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
@@ -2110,7 +2136,7 @@ public class LookupRaw extends Queue {
             appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
         }
         if (ctx.count) {
-            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+            target.append(" LIMIT ?").addInt(ctx.countLimit);
         }
         else if (unionLimit > 0L) {
             target.append(armOrder).addLong(unionLimit);
@@ -2138,7 +2164,7 @@ public class LookupRaw extends Queue {
             appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
         }
         if (ctx.count) {
-            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+            target.append(" LIMIT ?").addInt(ctx.countLimit);
         }
         else if (unionLimit > 0L) {
             target.append(armOrder).addLong(unionLimit);
@@ -2164,7 +2190,7 @@ public class LookupRaw extends Queue {
                     driven ? "rs.event_rowid" : (ctx.multiArmSplitBlock ? "id" : "rowid"), ctx.cursor, ctx.type);
         }
         if (ctx.count) {
-            target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+            target.append(" LIMIT ?").addInt(ctx.countLimit);
         }
         else if (unionLimit > 0L) {
             target.append(driven ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?" : " ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
@@ -2212,7 +2238,7 @@ public class LookupRaw extends Queue {
                 }
             }
             if (ctx.count) {
-                target.append(" LIMIT ?").addInt(COUNT_CAP + 1);
+                target.append(" LIMIT ?").addInt(ctx.countLimit);
             }
             else if (armLimit > 0L) {
                 target.append(armOrder).addLong(armLimit);
@@ -2232,13 +2258,13 @@ public class LookupRaw extends Queue {
         if (ctx.count) target.append('(');
         target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(ctx.blockIndexHint).append("WHERE ");
         appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
-        if (ctx.count) target.append(" LIMIT ?) ").addInt(COUNT_CAP + 1);
+        if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
         target.append(" UNION ALL ");
         if (ctx.count) target.append('(');
         String currentIndex = ctx.type.isMySQL() ? "USE INDEX(PRIMARY) " : "";
         target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(currentIndex).append("WHERE ");
         appendBlockSplitArmWhere(target, ctx, false, forceBlockPlaceForInventory);
-        if (ctx.count) target.append(" LIMIT ?) ").addInt(COUNT_CAP + 1);
+        if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
         target.append(") AS coreprotect_block");
     }
 
@@ -3627,6 +3653,7 @@ public class LookupRaw extends Queue {
         final DatabaseType type;
         final boolean lookup;
         final boolean count;
+        final int countLimit;
         final boolean summary;
         final boolean restrictWorld;
         final int locationWorldId;
@@ -3676,7 +3703,7 @@ public class LookupRaw extends Queue {
         final boolean multiArmSplitBlock;
         final String blockIndexHint;
 
-        FilterContext(TablePrefix prefix, DatabaseType type, boolean lookup, boolean count, boolean summary,
+        FilterContext(TablePrefix prefix, DatabaseType type, boolean lookup, boolean count, int countLimit, boolean summary,
                 boolean restrictWorld, int locationWorldId, Integer[] radius, Integer[] sourceBounds, Location location,
                 List<Integer> actionList, EntityActionFilter entityActionFilter, boolean standardActionLookup,
                 boolean inventoryQuery, boolean validAction, int[] resolvedActions, int[] itemExcludeActions,
@@ -3695,6 +3722,7 @@ public class LookupRaw extends Queue {
             this.type = type;
             this.lookup = lookup;
             this.count = count;
+            this.countLimit = countLimit;
             this.summary = summary;
             this.restrictWorld = restrictWorld;
             this.locationWorldId = locationWorldId;

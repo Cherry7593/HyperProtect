@@ -365,16 +365,16 @@ public class StandardLookupThread implements Runnable {
                         final Long[] countRowData = rowData;
                         final boolean countRestrictWorld = restrict_world;
                         final int countScopedWorldId = scopedWorldId;
-                        DetailTotalResolution resolution = resolveDetailTotal(
+                        DetailTotalResolution resolution = resolveDetailTotalCount(
                                 isPostgres,
                                 cursor != null,
                                 emptyOutOfRange,
                                 pageFloor,
                                 effectiveCachedTotal,
                                 effectiveCachedLowerBound,
-                                () -> Lookup.countLookupRows(statement, player, uuidList, countUsers, blockList, excludedBlocks,
+                                () -> Lookup.countLookupRowsForPagination(statement, player, uuidList, countUsers, blockList, excludedBlocks,
                                         excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext, countLocation, radius,
-                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId, false));
+                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId));
                         rows = resolution.rows();
                         totalRowsLowerBound = resolution.lowerBound();
                         if (isPostgres) {
@@ -1022,6 +1022,20 @@ public class StandardLookupThread implements Runnable {
 
     public static DetailTotalResolution resolveDetailTotal(boolean isPostgres, boolean hasMore, boolean emptyOutOfRange,
             long pageFloor, long cachedTotal, boolean cachedLowerBound, java.util.function.LongSupplier countLookupRowsSupplier) {
+        return resolveDetailTotalCount(isPostgres, hasMore, emptyOutOfRange, pageFloor, cachedTotal, cachedLowerBound, () -> {
+            long counted = countLookupRowsSupplier.getAsLong();
+            if (counted < 0L) {
+                return new Lookup.CountResult(0L, true);
+            }
+            if (counted > LookupRaw.COUNT_CAP) {
+                return new Lookup.CountResult(LookupRaw.COUNT_CAP, true);
+            }
+            return new Lookup.CountResult(counted, false);
+        });
+    }
+
+    public static DetailTotalResolution resolveDetailTotalCount(boolean isPostgres, boolean hasMore, boolean emptyOutOfRange,
+            long pageFloor, long cachedTotal, boolean cachedLowerBound, java.util.function.Supplier<Lookup.CountResult> countSupplier) {
         if (emptyOutOfRange) {
             if (cachedTotal > 0L) {
                 if (isPostgres) {
@@ -1030,34 +1044,43 @@ public class StandardLookupThread implements Runnable {
                 boolean lowerBound = cachedTotal > LookupRaw.COUNT_CAP;
                 return new DetailTotalResolution(lowerBound ? LookupRaw.COUNT_CAP : cachedTotal, lowerBound);
             }
-            long counted = countLookupRowsSupplier.getAsLong();
-            if (counted > LookupRaw.COUNT_CAP) {
-                return new DetailTotalResolution(LookupRaw.COUNT_CAP, true);
+            Lookup.CountResult counted = countSupplier.get();
+            if (counted == null) {
+                return new DetailTotalResolution(0L, false);
             }
-            return new DetailTotalResolution(Math.max(0L, counted), false);
+            if (counted.lowerBound() || counted.rows() > LookupRaw.COUNT_CAP) {
+                long clamped = Math.min(Math.max(0L, counted.rows()), LookupRaw.COUNT_CAP);
+                return new DetailTotalResolution(clamped, clamped > 0L);
+            }
+            return new DetailTotalResolution(Math.max(0L, counted.rows()), false);
         }
         if (!hasMore) {
             return new DetailTotalResolution(pageFloor, false);
         }
         if (isPostgres) {
-            // On PostgreSQL/TimescaleDB, skip eager unbounded Page-1 countLookupRows so hot-chunk
-            // probing is never negated by scanning oldest compressed chunks. Exact totals remain
-            // available via explicit #count or once the final page is reached.
-            if (cachedTotal > 0L && cachedTotal >= pageFloor && !cachedLowerBound) {
+            if (cachedTotal > 0L && !cachedLowerBound && cachedTotal >= pageFloor) {
                 return new DetailTotalResolution(cachedTotal, false);
             }
-            return new DetailTotalResolution(Math.max(pageFloor, cachedTotal), true);
+            if (cachedTotal > 0L && cachedLowerBound) {
+                return new DetailTotalResolution(Math.max(pageFloor, cachedTotal), true);
+            }
         }
-        if (cachedTotal > 0L && cachedTotal >= pageFloor) {
+        else if (cachedTotal > 0L && cachedTotal >= pageFloor) {
             boolean lowerBound = cachedTotal > LookupRaw.COUNT_CAP;
             return new DetailTotalResolution(lowerBound ? Math.max(LookupRaw.COUNT_CAP, pageFloor) : cachedTotal, lowerBound);
         }
-        long counted = countLookupRowsSupplier.getAsLong();
-        if (counted > LookupRaw.COUNT_CAP) {
+        Lookup.CountResult counted = countSupplier.get();
+        if (counted == null) {
+            return new DetailTotalResolution(pageFloor, true);
+        }
+        if (counted.rows() > LookupRaw.COUNT_CAP) {
             return new DetailTotalResolution(Math.max(LookupRaw.COUNT_CAP, pageFloor), true);
         }
-        if (counted >= pageFloor) {
-            return new DetailTotalResolution(counted, false);
+        if (counted.lowerBound()) {
+            return new DetailTotalResolution(Math.max(pageFloor, counted.rows()), true);
+        }
+        if (counted.rows() >= pageFloor) {
+            return new DetailTotalResolution(counted.rows(), false);
         }
         return new DetailTotalResolution(pageFloor, true);
     }

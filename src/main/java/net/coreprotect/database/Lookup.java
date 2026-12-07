@@ -61,7 +61,66 @@ public class Lookup extends Queue {
         return countLookupRows(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId, false);
     }
 
+    public record TimeSlice(long startTime, long endTime) {
+    }
+
+    public record CountResult(long rows, boolean lowerBound) {
+    }
+
+    @FunctionalInterface
+    public interface SliceCountExecutor {
+        long countSlice(TimeSlice slice, int remainingCap, int timeoutSeconds) throws java.sql.SQLException;
+    }
+
     public static long countLookupRows(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location, Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup, Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId, boolean failOnError) {
+        DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
+        if (dbType != null && dbType.isPostgreSQL()) {
+            CountResult result = countLookupRowsPostgres(statement, user, checkUuids, checkUsers, restrictList, excludeList,
+                    excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData,
+                    startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId,
+                    0L, failOnError, false);
+            return result.lowerBound() ? Math.max(result.rows(), (long) LookupRaw.COUNT_CAP + 1L) : result.rows();
+        }
+        return countLookupRowsSingle(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
+                actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime,
+                restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId, failOnError);
+    }
+
+    /**
+     * Resolves a fast capped total count for detail pagination.
+     *
+     * <p>On PostgreSQL/TimescaleDB, probes disjoint time slices from newest chunks outward
+     * ({@code [5m ->] 24h -> 7d -> 30d -> 180d -> full}) stopping immediately as soon as
+     * {@code COUNT_CAP} is exceeded, guarded by a short {@link QueryGuard#PAGINATION_COUNT_DEADLINE_MILLIS}
+     * wall-clock safety deadline so adversarial queries gracefully fall back to a lower bound
+     * instead of stalling Page 1.
+     */
+    public static CountResult countLookupRowsForPagination(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
+            Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId) {
+        DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
+        if (dbType != null && dbType.isPostgreSQL()) {
+            return countLookupRowsPostgres(statement, user, checkUuids, checkUsers, restrictList, excludeList,
+                    excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData,
+                    startTime, endTime, restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId,
+                    QueryGuard.PAGINATION_COUNT_DEADLINE_MILLIS, false, true);
+        }
+        long rows = countLookupRowsSingle(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList,
+                actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime,
+                restrictWorld, lookup, entityContainerId, rollbackState, explicitWorldId, false);
+        if (rows > LookupRaw.COUNT_CAP) {
+            return new CountResult(LookupRaw.COUNT_CAP, true);
+        }
+        return new CountResult(Math.max(0L, rows), false);
+    }
+
+    private static long countLookupRowsSingle(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
+            Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId, boolean failOnError) {
         long rows = 0L;
 
         try (QueryGuard.Permit ignored = QueryGuard.acquire();
@@ -83,6 +142,116 @@ public class Lookup extends Queue {
         }
 
         return rows;
+    }
+
+    private static CountResult countLookupRowsPostgres(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+            List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
+            EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location,
+            Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
+            Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId,
+            long deadlineMillis, boolean failOnError, boolean bestEffort) {
+        DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
+        boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
+                && LookupRaw.useRollbackStateTable(dbType);
+        boolean useStepped = !rollbackStateDriven && !actionList.contains(LookupActions.USERNAME);
+        List<TimeSlice> slices;
+        if (useStepped) {
+            boolean isGlobalUnfiltered = isGlobalUnfilteredProbe(actionList, checkUsers, restrictList, messageFilters,
+                    radius, restrictWorld, explicitWorldId, entityContainerId, rollbackState);
+            long anchor = endTime > 0L ? endTime : (System.currentTimeMillis() / 1000L);
+            slices = steppedCountSlices(startTime, endTime, anchor, isGlobalUnfiltered);
+        }
+        else {
+            slices = List.of(new TimeSlice(startTime, endTime));
+        }
+
+        LookupRaw.EntitySpawnCache entitySpawnCache = new LookupRaw.EntitySpawnCache(startTime, endTime);
+        long[] perTable = rowData != null ? new long[rowData.length] : null;
+
+        try {
+            CountResult result = executeSteppedCount(slices, LookupRaw.COUNT_CAP, deadlineMillis, (slice, remainingCap, timeoutSeconds) -> {
+                long sliceRows = 0L;
+                try (QueryGuard.Permit ignored = QueryGuard.acquire();
+                        ResultSet results = LookupRaw.rawCountResultSet(statement, user, checkUuids, checkUsers,
+                                restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters,
+                                entityContext, location, radius, slice.startTime(), slice.endTime(), restrictWorld, lookup,
+                                entityContainerId, rollbackState, explicitWorldId, remainingCap, timeoutSeconds, entitySpawnCache)) {
+                    if (results == null) {
+                        return 0L;
+                    }
+                    while (results.next()) {
+                        int resultTable = results.getInt("tbl");
+                        long count = results.getLong("count");
+                        if (perTable != null && resultTable >= 0 && resultTable < perTable.length) {
+                            perTable[resultTable] += count;
+                        }
+                        sliceRows += count;
+                    }
+                }
+                return sliceRows;
+            }, bestEffort);
+            if (rowData != null && perTable != null) {
+                for (int i = 0; i < perTable.length; i++) {
+                    if (perTable[i] > 0L) {
+                        rowData[i] = perTable[i];
+                    }
+                }
+            }
+            return result;
+        }
+        catch (Exception e) {
+            handleQueryFailure(e, failOnError);
+            return new CountResult(0L, false);
+        }
+    }
+
+    /**
+     * Executes a capped count across disjoint newest-first time slices, stopping immediately once
+     * {@code cap} is exceeded and enforcing an optional wall-clock safety deadline.
+     */
+    public static CountResult executeSteppedCount(List<TimeSlice> slices, int cap, long deadlineMillis,
+            SliceCountExecutor executor, boolean bestEffort) throws java.sql.SQLException {
+        long deadlineNanos = deadlineMillis > 0L ? (System.nanoTime() + deadlineMillis * 1_000_000L) : 0L;
+        int maxTimeoutSeconds = deadlineMillis > 0L
+                ? (int) Math.max(1L, (deadlineMillis + 999L) / 1_000L)
+                : -1;
+        long total = 0L;
+        for (int i = 0; i < slices.size(); i++) {
+            int timeoutSeconds = -1;
+            if (deadlineNanos > 0L) {
+                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remainingMs <= 0L || (i > 0 && remainingMs < 50L)) {
+                    return new CountResult(Math.min(total, cap), true);
+                }
+                timeoutSeconds = (int) Math.max(1L, Math.min(maxTimeoutSeconds, (remainingMs + 999L) / 1_000L));
+            }
+            int remainingCap = (int) Math.min((long) cap + 1L, ((long) cap + 1L) - total);
+            try {
+                long sliceRows = executor.countSlice(slices.get(i), remainingCap, timeoutSeconds);
+                if (sliceRows > 0L) {
+                    total += sliceRows;
+                }
+                if (total > cap) {
+                    return new CountResult(cap, true);
+                }
+            }
+            catch (QueryGuard.QueryBusyException busy) {
+                if (bestEffort) {
+                    return new CountResult(Math.min(total, cap), true);
+                }
+                throw busy;
+            }
+            catch (java.sql.SQLException sqlEx) {
+                if (bestEffort) {
+                    if (!QueryGuard.isTimeoutException(sqlEx)) {
+                        Database.reportDatabaseFailure(sqlEx);
+                    }
+                    return new CountResult(Math.min(total, cap), true);
+                }
+                throw sqlEx;
+            }
+        }
+        return new CountResult(total, false);
     }
 
     public static long countSummaryRows(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, Set<UUID> loadedEntityUuids, Set<UUID> loadedEntityCandidates, Location location, Integer[] radius, long startTime, long endTime, boolean restrictWorld, Integer entityContainerId) {
@@ -346,6 +515,25 @@ public class Lookup extends Queue {
             }
         }
         return count == starts.length ? starts : java.util.Arrays.copyOf(starts, count);
+    }
+
+    /**
+     * Partitions {@code (startTime, endTime]} (or {@code [startTime, +inf)} for inspectors) into
+     * disjoint, newest-first time slices using {@link #steppedProbeStarts(long, long, boolean)} so
+     * capped counts scan hot uncompressed chunks first with zero duplicate scanning across slices.
+     */
+    public static List<TimeSlice> steppedCountSlices(long startTime, long endTime, long anchorSeconds, boolean includeFiveMinuteTier) {
+        long[] starts = steppedProbeStarts(anchorSeconds, startTime, includeFiveMinuteTier);
+        if (starts.length == 0) {
+            return List.of(new TimeSlice(startTime, endTime));
+        }
+        List<TimeSlice> slices = new ArrayList<>(starts.length + 1);
+        slices.add(new TimeSlice(starts[0], endTime));
+        for (int i = 1; i < starts.length; i++) {
+            slices.add(new TimeSlice(starts[i], starts[i - 1]));
+        }
+        slices.add(new TimeSlice(startTime, starts[starts.length - 1]));
+        return slices;
     }
 
     public static LookupPage detailPage(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,
