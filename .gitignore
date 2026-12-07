@@ -175,6 +175,7 @@ Desktop.ini
 .claude
 AGENTS.md
 CLAUDE.md
+GEMINI.md
 .cursorrules
 .windsurfrules
 .clinerules
@@ -230,3 +231,6 @@ publish/
 
 # Server side files
 server/*
+
+# Local test sources (kept locally, not tracked in remote)
+src/test/
