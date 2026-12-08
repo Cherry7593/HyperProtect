@@ -178,7 +178,7 @@ public class Config {
         DEFAULT_VALUES.put("block-break", "true");
         DEFAULT_VALUES.put("natural-break", "true");
         DEFAULT_VALUES.put("block-movement", "true");
-        DEFAULT_VALUES.put("pistons", "true");
+        DEFAULT_VALUES.put("pistons", "false");
         DEFAULT_VALUES.put("dispensers", "true");
         DEFAULT_VALUES.put("block-burn", "true");
         DEFAULT_VALUES.put("block-ignite", "true");
@@ -231,7 +231,7 @@ public class Config {
         HEADERS.put("block-break", new String[] { "# Log player block breaks" });
         HEADERS.put("natural-break", new String[] { "# Log natural breaks when supporting blocks are removed (required for doors/beds/signs/torches rollback)" });
         HEADERS.put("block-movement", new String[] { "# Log gravity-affected falling blocks (sand/gravel/concrete powder)" });
-        HEADERS.put("pistons", new String[] { "# Log piston block movement" });
+        HEADERS.put("pistons", new String[] { "# Log piston block movement (disabled by default to avoid high-volume machine/flying-machine spam)" });
         HEADERS.put("dispensers", new String[] { "# Log dispenser block and liquid placement/removal" });
         HEADERS.put("block-burn", new String[] { "# Log blocks burned by fire" });
         HEADERS.put("block-ignite", new String[] { "# Log blocks ignited by fire spread" });

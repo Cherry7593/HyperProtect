@@ -65,8 +65,8 @@ block-break: true
 natural-break: true
 # Log gravity-affected falling blocks (sand/gravel/concrete powder)
 block-movement: true
-# Log piston block movement
-pistons: true
+# Log piston block movement (disabled by default to avoid high-volume machine/flying-machine spam)
+pistons: false
 # Log dispenser block and liquid placement/removal
 dispensers: true
 # Log blocks burned by fire
