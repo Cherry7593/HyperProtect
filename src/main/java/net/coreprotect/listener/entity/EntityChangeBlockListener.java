@@ -7,7 +7,6 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
-import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Boat;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Enderman;
@@ -279,8 +278,9 @@ public final class EntityChangeBlockListener implements Listener {
         String user = "#gravity";
         if (originData != null) {
             Location origin = (Location) originData[1];
-            BlockData source = fallingBlock.getBlockData();
-            String lookupUser = source == null ? null : lookupCachedUser(origin.getWorld(), origin.getBlockX(), origin.getBlockY(), origin.getBlockZ(), source.getMaterial());
+            // The landing block belongs to the event region; the falling entity and its origin may not.
+            Object[] source = CacheHandler.getBlockSource(origin.getWorld(), origin.getBlockX(), origin.getBlockY(), origin.getBlockZ());
+            String lookupUser = landingActor(source, newType);
             if (lookupUser != null) {
                 user = lookupUser;
             }
@@ -288,6 +288,21 @@ public final class EntityChangeBlockListener implements Listener {
 
         BlockState before = block.getState();
         Queue.queueBlockPlace(user, before, type, before, newType, -1, 0, event.getBlockData().getAsString());
+    }
+
+    private static String landingActor(Object[] source, Material landed) {
+        if (source == null || source.length < 3 || !(source[1] instanceof String actor) || !(source[2] instanceof Material original)) {
+            return null;
+        }
+        if (original == landed || (isAnvil(original) && isAnvil(landed))) {
+            return actor;
+        }
+        // A falling powder can harden on landing, but never into another colour.
+        return landed.name().endsWith("_CONCRETE") && original.name().equals(landed.name() + "_POWDER") ? actor : null;
+    }
+
+    private static boolean isAnvil(Material type) {
+        return type == Material.ANVIL || type == Material.CHIPPED_ANVIL || type == Material.DAMAGED_ANVIL;
     }
 
     private static String lookupCachedUser(World world, int x, int y, int z, Material expectedType) {
