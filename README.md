@@ -130,7 +130,7 @@ mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ```
 
 - **CI**: Every push and pull request to `main` is verified via [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml).
-- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.5`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
+- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.6`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
 
 ## License
 

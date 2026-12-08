@@ -130,7 +130,7 @@ mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 ```
 
 - **CI**：每次向 `main` 分支提交或发起 PR 都会通过 [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml) 自动编译与测试。
-- **自动发版**：推送版本标签（例如 `v26.12.5`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
+- **自动发版**：推送版本标签（例如 `v26.12.6`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
 
 ## 开源协议
 
