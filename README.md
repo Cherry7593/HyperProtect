@@ -92,7 +92,7 @@ postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
-**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.4:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
+**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.5:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
 
 ## Commands & Inspector
 
@@ -124,7 +124,7 @@ mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ```
 
 - **CI**: Every push and pull request to `main` is verified via [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml).
-- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.4`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
+- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.5`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
 
 ## License
 
