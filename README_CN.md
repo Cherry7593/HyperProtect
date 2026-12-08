@@ -9,6 +9,7 @@
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
   <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
+  <a href="https://qm.qq.com/q/3XXJQfqu2Q"><img src="https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1064723125-12B7F5?logo=tencentqq&logoColor=white" alt="QQ 交流群 1064723125" /></a>
 </p>
 
 <p align="center">
@@ -146,6 +147,14 @@ mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 
 - **CI**：每次向 `main` 分支提交或发起 PR 都会通过 [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml) 自动编译与测试。
 - **自动发版**：推送版本标签（例如 `v26.12.6`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
+
+## 交流群
+
+欢迎加入 **HyperProtect 插件交流群**（反馈问题、交流数据库调优与使用经验）：
+
+[![QQ 交流群](https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1064723125-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white)](https://qm.qq.com/q/3XXJQfqu2Q)
+
+点击上方徽章或链接一键加入：[HyperProtect 插件交流群（1064723125）](https://qm.qq.com/q/3XXJQfqu2Q)
 
 ## 开源协议
 
