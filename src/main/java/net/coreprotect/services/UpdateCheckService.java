@@ -38,13 +38,17 @@ public final class UpdateCheckService {
 
     public static final String MODRINTH_PROJECT_ID = "6QK7S0oH";
     public static final String MODRINTH_PROJECT_URL = "https://modrinth.com/plugin/hyperprotect";
-    public static final String DEFAULT_UPDATE_URL = "https://api.modrinth.com/v2/project/" + MODRINTH_PROJECT_ID + "/version";
+    public static final String GITHUB_RELEASES_URL = "https://github.com/MineSunshineone/HyperProtect/releases/latest";
+    public static final String DEFAULT_UPDATE_URL = "https://api.modrinth.com/v2/project/" + MODRINTH_PROJECT_ID + "/version?include_changelog=false";
+    public static final String DEFAULT_FALLBACK_UPDATE_URL = "https://api.github.com/repos/MineSunshineone/HyperProtect/releases/latest";
     public static final String DEFAULT_EDGE_URL = "";
     static final long REFRESH_INTERVAL_MILLIS = TimeUnit.HOURS.toMillis(1L);
+    static final long FAILURE_RETRY_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(5L);
     private static final long ALERT_DELAY_MILLIS = TimeUnit.SECONDS.toMillis(5L);
     private static final Pattern VERSION_BASE_PATTERN = Pattern.compile("^\\d+(?:\\.\\d+)+$");
 
     static volatile String updateUrl = DEFAULT_UPDATE_URL;
+    static volatile String fallbackUpdateUrl = DEFAULT_FALLBACK_UPDATE_URL;
     static volatile String updateEdgeUrl = DEFAULT_EDGE_URL;
     static volatile long alertDelayMillis = ALERT_DELAY_MILLIS;
 
@@ -53,7 +57,8 @@ public final class UpdateCheckService {
     private static final AtomicLong EPOCH = new AtomicLong(0L);
     private static final AtomicReference<String> latestVersion = new AtomicReference<>();
     private static final AtomicReference<String> latestEdgeVersion = new AtomicReference<>();
-    private static final AtomicLong lastCheckedAt = new AtomicLong(0L);
+    private static final AtomicReference<String> latestDownloadUrl = new AtomicReference<>(MODRINTH_PROJECT_URL);
+    private static final AtomicLong nextCheckEligibleAt = new AtomicLong(0L);
     private static final AtomicReference<InFlightCheck> inFlight = new AtomicReference<>();
     private static final Set<CompletableFuture<Void>> scheduledTasks = ConcurrentHashMap.newKeySet();
     private static final Set<Object> alerted = ConcurrentHashMap.newKeySet();
@@ -67,11 +72,19 @@ public final class UpdateCheckService {
 
     public static void setEndpointsForTesting(String updateVersion, String updateEdgeVersion) {
         updateUrl = updateVersion == null ? DEFAULT_UPDATE_URL : updateVersion;
+        fallbackUpdateUrl = updateVersion == null ? DEFAULT_FALLBACK_UPDATE_URL : "";
+        updateEdgeUrl = updateEdgeVersion == null ? DEFAULT_EDGE_URL : updateEdgeVersion;
+    }
+
+    public static void setEndpointsForTesting(String updateVersion, String fallbackVersion, String updateEdgeVersion) {
+        updateUrl = updateVersion == null ? DEFAULT_UPDATE_URL : updateVersion;
+        fallbackUpdateUrl = fallbackVersion == null ? "" : fallbackVersion;
         updateEdgeUrl = updateEdgeVersion == null ? DEFAULT_EDGE_URL : updateEdgeVersion;
     }
 
     public static void resetEndpoints() {
         updateUrl = DEFAULT_UPDATE_URL;
+        fallbackUpdateUrl = DEFAULT_FALLBACK_UPDATE_URL;
         updateEdgeUrl = DEFAULT_EDGE_URL;
     }
 
@@ -89,7 +102,8 @@ public final class UpdateCheckService {
         if (!previous) {
             latestVersion.set(null);
             latestEdgeVersion.set(null);
-            lastCheckedAt.set(0L);
+            latestDownloadUrl.set(MODRINTH_PROJECT_URL);
+            nextCheckEligibleAt.set(0L);
         }
         cancelInFlight();
         cancelScheduledTasks();
@@ -126,6 +140,10 @@ public final class UpdateCheckService {
 
     public static String latestEdgeVersion() {
         return latestEdgeVersion.get();
+    }
+
+    public static String latestDownloadUrl() {
+        return latestDownloadUrl.get();
     }
 
     public static void runPeriodicCheck(boolean startup, BooleanSupplier aborted) {
@@ -310,7 +328,55 @@ public final class UpdateCheckService {
         if (trimmed.startsWith("[")) {
             return parseModrinthReleaseVersion(trimmed);
         }
+        if (trimmed.startsWith("{")) {
+            return parseGitHubReleaseVersion(trimmed);
+        }
         return normalizePlainVersion(trimmed);
+    }
+
+    private static String parseGitHubReleaseVersion(String jsonObjectBody) {
+        try {
+            JsonElement root = JsonParser.parseString(jsonObjectBody);
+            if (!root.isJsonObject()) {
+                return null;
+            }
+            JsonObject obj = root.getAsJsonObject();
+            JsonElement draftEl = obj.get("draft");
+            if (draftEl != null && !draftEl.isJsonNull() && draftEl.getAsBoolean()) {
+                return null;
+            }
+            JsonElement prereleaseEl = obj.get("prerelease");
+            if (prereleaseEl != null && !prereleaseEl.isJsonNull() && prereleaseEl.getAsBoolean()) {
+                return null;
+            }
+            JsonElement tagEl = obj.get("tag_name");
+            if (tagEl == null || tagEl.isJsonNull()) {
+                return null;
+            }
+            return normalizePlainVersion(tagEl.getAsString());
+        }
+        catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String parseSafeGitHubReleaseUrl(String jsonObjectBody) {
+        try {
+            JsonElement root = JsonParser.parseString(jsonObjectBody);
+            if (!root.isJsonObject()) {
+                return GITHUB_RELEASES_URL;
+            }
+            JsonElement htmlUrlEl = root.getAsJsonObject().get("html_url");
+            if (htmlUrlEl != null && !htmlUrlEl.isJsonNull()) {
+                String url = htmlUrlEl.getAsString().trim();
+                if (url.startsWith("https://github.com/MineSunshineone/HyperProtect/releases/")) {
+                    return url;
+                }
+            }
+        }
+        catch (Exception ignored) {
+        }
+        return GITHUB_RELEASES_URL;
     }
 
     private static String parseModrinthReleaseVersion(String jsonArrayBody) {
@@ -397,8 +463,8 @@ public final class UpdateCheckService {
     }
 
     private static boolean isStale() {
-        long checkedAt = lastCheckedAt.get();
-        return checkedAt == 0L || (System.currentTimeMillis() - checkedAt) >= REFRESH_INTERVAL_MILLIS;
+        long eligibleAt = nextCheckEligibleAt.get();
+        return eligibleAt == 0L || System.currentTimeMillis() >= eligibleAt;
     }
 
     private static CompletableFuture<Void> requestAsyncCheck(long capturedEpoch) {
@@ -448,31 +514,44 @@ public final class UpdateCheckService {
         if (version.isEmpty() || isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
-        String userAgent = "MineSunshineone/HyperProtect/" + version + " (" + MODRINTH_PROJECT_URL + ")";
+        String userAgent = "HyperProtect/" + version + " (+https://github.com/MineSunshineone/HyperProtect)";
 
-        FetchOutcome releaseOutcome = fetchChannelUpdate(updateUrl, userAgent, version, abortCheck);
+        FetchOutcome releaseOutcome = fetchChannelUpdate(updateUrl, userAgent, version, MODRINTH_PROJECT_URL, abortCheck);
         if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
+        if (releaseOutcome.kind == OutcomeKind.TRANSIENT_FAILURE
+                && fallbackUpdateUrl != null && !fallbackUpdateUrl.isBlank()) {
+            releaseOutcome = fetchChannelUpdate(fallbackUpdateUrl, userAgent, version, GITHUB_RELEASES_URL, abortCheck);
+            if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
+                return;
+            }
+        }
 
-        FetchOutcome edgeOutcome = (updateEdgeUrl != null && !updateEdgeUrl.isBlank())
-                ? fetchChannelUpdate(updateEdgeUrl, userAgent, version, abortCheck)
+        boolean edgeConfigured = updateEdgeUrl != null && !updateEdgeUrl.isBlank();
+        FetchOutcome edgeOutcome = edgeConfigured
+                ? fetchChannelUpdate(updateEdgeUrl, userAgent, version, MODRINTH_PROJECT_URL, abortCheck)
                 : FetchOutcome.upToDate();
         if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
             return;
         }
 
         if (releaseOutcome.kind == OutcomeKind.UPDATE_AVAILABLE) {
+            String downloadUrl = releaseOutcome.downloadUrl != null ? releaseOutcome.downloadUrl : GITHUB_RELEASES_URL;
             latestVersion.set(releaseOutcome.version);
+            latestDownloadUrl.set(downloadUrl);
             if (startup) {
                 Chat.console("--------------------");
                 Chat.console(Phrase.build(Phrase.VERSION_NOTICE, releaseOutcome.version));
-                Chat.console("Modrinth: " + MODRINTH_PROJECT_URL);
+                Chat.console(downloadSourceLabel(downloadUrl) + ": " + downloadUrl);
                 Chat.console("--------------------");
             }
         }
         else if (releaseOutcome.kind == OutcomeKind.UP_TO_DATE) {
             latestVersion.set(null);
+            if (releaseOutcome.downloadUrl != null) {
+                latestDownloadUrl.set(releaseOutcome.downloadUrl);
+            }
         }
 
         if (edgeOutcome.kind == OutcomeKind.UPDATE_AVAILABLE) {
@@ -482,12 +561,23 @@ public final class UpdateCheckService {
             latestEdgeVersion.set(null);
         }
 
-        if (releaseOutcome.kind != OutcomeKind.TRANSIENT_FAILURE || edgeOutcome.kind != OutcomeKind.TRANSIENT_FAILURE) {
-            lastCheckedAt.set(System.currentTimeMillis());
+        boolean releaseSucceeded = releaseOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
+        boolean edgeSucceeded = edgeConfigured && edgeOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
+        long now = System.currentTimeMillis();
+        if (releaseSucceeded || edgeSucceeded) {
+            nextCheckEligibleAt.set(now + REFRESH_INTERVAL_MILLIS);
+        }
+        else {
+            nextCheckEligibleAt.set(now + FAILURE_RETRY_INTERVAL_MILLIS);
         }
     }
 
-    private static FetchOutcome fetchChannelUpdate(String endpointUrl, String userAgent, String version, BooleanSupplier abortCheck) {
+    private static FetchOutcome fetchChannelUpdate(
+            String endpointUrl,
+            String userAgent,
+            String version,
+            String defaultDownloadUrl,
+            BooleanSupplier abortCheck) {
         try {
             HttpRequestClient.HttpResult result = HttpRequestClient.execute(
                     endpointUrl,
@@ -495,14 +585,18 @@ public final class UpdateCheckService {
                     userAgent,
                     null,
                     null,
-                    false,
+                    true,
                     abortCheck);
             if (result.status() == HttpURLConnection.HTTP_OK) {
-                String remoteVersion = parseRemoteVersion(result.body());
+                String body = result.body();
+                String remoteVersion = parseRemoteVersion(body);
                 if (remoteVersion != null) {
+                    String resolvedDownloadUrl = (body != null && body.trim().startsWith("{"))
+                            ? parseSafeGitHubReleaseUrl(body)
+                            : defaultDownloadUrl;
                     return VersionUtils.newVersion(version, remoteVersion)
-                            ? FetchOutcome.update(remoteVersion)
-                            : FetchOutcome.upToDate();
+                            ? FetchOutcome.update(remoteVersion, resolvedDownloadUrl)
+                            : FetchOutcome.upToDate(resolvedDownloadUrl);
                 }
             }
         }
@@ -510,6 +604,10 @@ public final class UpdateCheckService {
             // Transient HTTP failures preserve prior version state without ErrorReporter noise
         }
         return FetchOutcome.transientFailure();
+    }
+
+    private static String downloadSourceLabel(String downloadUrl) {
+        return (downloadUrl != null && downloadUrl.contains("modrinth.com")) ? "Modrinth" : "GitHub";
     }
 
     private static void scheduleAlert(CommandSender user, String knownLatest, String knownEdge, boolean communityEdition,
@@ -591,8 +689,12 @@ public final class UpdateCheckService {
                     + Phrase.build(Phrase.UPDATE_HEADER, ConfigHandler.EDITION_NAME)
                     + Color.WHITE + " -----");
             String targetVersion = knownLatest != null ? knownLatest : knownEdge;
-            Chat.sendMessage(user, Color.DARK_AQUA + Phrase.build(Phrase.UPDATE_NOTICE, Color.WHITE, ConfigHandler.EDITION_NAME + " v" + targetVersion));
-            Chat.sendMessage(user, Color.DARK_AQUA + "Modrinth: " + Color.WHITE + MODRINTH_PROJECT_URL);
+            Chat.sendMessage(user, Color.DARK_AQUA + Phrase.build(Phrase.UPDATE_NOTICE, Color.WHITE + ConfigHandler.EDITION_NAME + " v" + targetVersion));
+            String downloadUrl = latestDownloadUrl.get();
+            if (downloadUrl == null || downloadUrl.isBlank()) {
+                downloadUrl = GITHUB_RELEASES_URL;
+            }
+            Chat.sendMessage(user, Color.DARK_AQUA + downloadSourceLabel(downloadUrl) + ": " + Color.WHITE + downloadUrl);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
@@ -633,7 +735,8 @@ public final class UpdateCheckService {
         EPOCH.incrementAndGet();
         latestVersion.set(null);
         latestEdgeVersion.set(null);
-        lastCheckedAt.set(0L);
+        latestDownloadUrl.set(MODRINTH_PROJECT_URL);
+        nextCheckEligibleAt.set(0L);
         cancelInFlight();
         cancelScheduledTasks();
         clearAlerts();
@@ -679,22 +782,28 @@ public final class UpdateCheckService {
     private static final class FetchOutcome {
         private final OutcomeKind kind;
         private final String version;
+        private final String downloadUrl;
 
-        private FetchOutcome(OutcomeKind kind, String version) {
+        private FetchOutcome(OutcomeKind kind, String version, String downloadUrl) {
             this.kind = kind;
             this.version = version;
+            this.downloadUrl = downloadUrl;
         }
 
-        private static FetchOutcome update(String version) {
-            return new FetchOutcome(OutcomeKind.UPDATE_AVAILABLE, version);
+        private static FetchOutcome update(String version, String downloadUrl) {
+            return new FetchOutcome(OutcomeKind.UPDATE_AVAILABLE, version, downloadUrl);
         }
 
         private static FetchOutcome upToDate() {
-            return new FetchOutcome(OutcomeKind.UP_TO_DATE, null);
+            return new FetchOutcome(OutcomeKind.UP_TO_DATE, null, null);
+        }
+
+        private static FetchOutcome upToDate(String downloadUrl) {
+            return new FetchOutcome(OutcomeKind.UP_TO_DATE, null, downloadUrl);
         }
 
         private static FetchOutcome transientFailure() {
-            return new FetchOutcome(OutcomeKind.TRANSIENT_FAILURE, null);
+            return new FetchOutcome(OutcomeKind.TRANSIENT_FAILURE, null, null);
         }
     }
 

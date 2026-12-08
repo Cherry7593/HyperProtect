@@ -166,7 +166,7 @@ public class Config {
         DEFAULT_VALUES.put("postgres-async-commit", "true");
         DEFAULT_VALUES.put("language", "en");
         DEFAULT_VALUES.put("auto-purge", "false");
-        DEFAULT_VALUES.put("check-updates", "false");
+        DEFAULT_VALUES.put("check-updates", "true");
         DEFAULT_VALUES.put("error-reporting", "true");
         DEFAULT_VALUES.put("api-enabled", "true");
         DEFAULT_VALUES.put("verbose", "true");

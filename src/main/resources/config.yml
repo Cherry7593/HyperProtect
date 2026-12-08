@@ -38,7 +38,7 @@ language: en
 # Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)
 auto-purge: false
 # Check for updates on startup
-check-updates: false
+check-updates: true
 # Log detailed exception stack traces locally
 error-reporting: true
 # Enable plugin API (CoreProtectAPI compatible)
