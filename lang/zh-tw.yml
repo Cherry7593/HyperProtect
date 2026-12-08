@@ -223,7 +223,7 @@ MIGRATE_STOP_REQUESTED: "已請求暫停遷移，目前批次寫入完成後將�
 MIGRATE_UNKNOWN_PARAM: "未知參數：{0}"
 MIGRATE_USAGE_HEADER: "HyperProtect 舊版 CoreProtect MySQL 遷移"
 MIGRATE_USAGE_RESET_DESC: "清除斷點從頭開始"
-MIGRATE_USAGE_START_DESC: "從 config.yml 的 mysql-* 來源資料庫串流遷移至目前的 PostgreSQL/TimescaleDB（支援斷點續傳與 NBT 去重）"
+MIGRATE_USAGE_START_DESC: "從 MySQL 匯入獨立暫存表前綴；驗證通過後停服切換"
 MIGRATE_USAGE_STATUS_DESC: "檢視遷移即時進度"
 MIGRATE_USAGE_STOP_DESC: "安全暫停並儲存斷點"
 MISSING_ACTION_USER: "若要使用此行為，請指定玩家。"

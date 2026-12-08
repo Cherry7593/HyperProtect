@@ -222,7 +222,7 @@ MIGRATE_STOP_REQUESTED: "Migration stop requested; the checkpoint will be saved 
 MIGRATE_UNKNOWN_PARAM: "Unknown parameter: {0}"
 MIGRATE_USAGE_HEADER: "HyperProtect Legacy CoreProtect MySQL Migration"
 MIGRATE_USAGE_RESET_DESC: "Clear checkpoint to start over"
-MIGRATE_USAGE_START_DESC: "Stream records from config.yml mysql-* source into PostgreSQL/TimescaleDB (supports resume & NBT deduplication)"
+MIGRATE_USAGE_START_DESC: "Import MySQL records into an isolated staging prefix; validate before offline cutover"
 MIGRATE_USAGE_STATUS_DESC: "View live migration progress"
 MIGRATE_USAGE_STOP_DESC: "Safely pause and save checkpoint"
 MISSING_ACTION_USER: "To use that action, please specify a user."

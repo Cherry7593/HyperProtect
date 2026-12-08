@@ -364,7 +364,7 @@ public final class PurgeFilter {
     }
 
     private static String safePrefix(String prefix) {
-        return prefix == null ? "" : prefix;
+        return prefix == null || prefix.isEmpty() ? "" : TablePrefix.of(prefix).raw();
     }
 
     private static String activeBlockNotExists(String prefix, String blockRef) {

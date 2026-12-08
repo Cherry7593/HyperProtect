@@ -46,7 +46,7 @@ public class Language {
         if (phrase == null || value == null) {
             return;
         }
-        translatedPhrases.put(phrase, formatPhrase(phrase, value));
+        translatedPhrases.put(phrase, formatPhrase(phrase, net.coreprotect.utility.Chat.escapeComponentTags(value)));
     }
 
     private static String formatPhrase(Phrase phrase, String value) {
@@ -283,7 +283,7 @@ public class Language {
         defaults.put(Phrase.MIGRATE_UNKNOWN_PARAM, "Unknown parameter: {0}");
         defaults.put(Phrase.MIGRATE_USAGE_HEADER, "HyperProtect Legacy CoreProtect MySQL Migration");
         defaults.put(Phrase.MIGRATE_USAGE_RESET_DESC, "Clear checkpoint to start over");
-        defaults.put(Phrase.MIGRATE_USAGE_START_DESC, "Stream records from config.yml mysql-* source into PostgreSQL/TimescaleDB (supports resume & NBT deduplication)");
+        defaults.put(Phrase.MIGRATE_USAGE_START_DESC, "Import MySQL records into an isolated staging prefix; validate before offline cutover");
         defaults.put(Phrase.MIGRATE_USAGE_STATUS_DESC, "View live migration progress");
         defaults.put(Phrase.MIGRATE_USAGE_STOP_DESC, "Safely pause and save checkpoint");
         defaults.put(Phrase.MISSING_ACTION_USER, "To use that action, please specify a user.");

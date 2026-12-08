@@ -637,7 +637,7 @@ public class Queue {
         if (location == null || location.getWorld() == null) {
             return false;
         }
-        String sanitized = sanitizeTextForStorage(message, MAX_TEXT_UTF8_BYTES);
+        String sanitized = net.coreprotect.listener.player.PlayerCommandListener.sanitizeAndRedactCommand(message);
         if (sanitized == null || sanitized.isBlank()) {
             return false;
         }

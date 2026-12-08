@@ -943,6 +943,7 @@ public class StandardLookupThread implements Runnable {
     }
 
     static String makeGivableLookupToken(CommandSender viewer, byte[] metadata, int dtype, int amount, Material fallbackMaterial, String sourceInfo) {
+        if (viewer == null || !viewer.hasPermission("coreprotect.give")) return null;
         ItemStack item = ItemUtils.getItemStack(metadata, dtype, amount);
         if (item == null && fallbackMaterial != null && !BlockUtils.isAir(fallbackMaterial) && fallbackMaterial.isItem() && amount > 0) {
             item = new ItemStack(fallbackMaterial, amount);

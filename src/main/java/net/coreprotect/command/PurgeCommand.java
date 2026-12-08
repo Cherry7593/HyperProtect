@@ -227,9 +227,7 @@ public class PurgeCommand {
                     if (!TimeParser.isValidDuration(value)) {
                         return token;
                     }
-                    if (value.indexOf('-') >= 0) {
-                        timeRangeArgument = token;
-                    }
+                    timeRangeArgument = token;
                     break;
                 case "r:":
                 case "radius:":
@@ -256,7 +254,7 @@ public class PurgeCommand {
         }
         if (timeRangeArgument != null) {
             long[] time = TimeParser.parsePurgeTime(args);
-            if (time[0] == time[1] || time[1] >= System.currentTimeMillis() / 1000L) {
+            if (time[0] == time[1] || Math.max(time[0], time[1]) >= System.currentTimeMillis() / 1000L) {
                 return timeRangeArgument;
             }
         }

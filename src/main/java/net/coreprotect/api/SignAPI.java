@@ -72,7 +72,7 @@ public class SignAPI {
         List<String> messageBindings = new ArrayList<>();
         String messageClause = LookupRaw.appendMessageFilters("",
                 selected.getTextStartsWithAny(),
-                selected.getTextStartsWithNone(), "sign", messageBindings, resolvedType);
+                selected.getTextStartsWithNone(), "sign", messageBindings, resolvedType, false);
         sb.append(messageClause);
         for (String binding : messageBindings) {
             sb.addString(binding);

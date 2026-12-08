@@ -84,6 +84,7 @@ public class ShutdownService {
                 InventoryChangeListener.flushPendingTransactionsForShutdown();
 
                 long shutdownTime = System.currentTimeMillis();
+                top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.requestStop();
                 PurgeCommand.cancelForShutdown();
                 waitForMaintenanceCompletion(shutdownTime);
                 ConfigHandler.serverRunning = false;

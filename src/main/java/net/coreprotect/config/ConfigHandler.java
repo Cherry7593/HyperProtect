@@ -1062,6 +1062,9 @@ public class ConfigHandler {
             if (id < 1) {
                 return false;
             }
+            if (kind == ReferenceKind.WORLD && databaseType != null && databaseType.isPostgreSQL() && id > Short.MAX_VALUE) {
+                throw new IllegalStateException("PostgreSQL event world ID capacity exhausted (32767); refusing an unrepresentable mapping");
+            }
             Map<String, Integer> names = values.get();
             Map<Integer, String> identifiers = reversed.get();
             Integer storedId = names.get(value);
@@ -1616,6 +1619,7 @@ public class ConfigHandler {
     }
 
     private static boolean loadDatabase(boolean startup, boolean createIndexes) {
+        if (Consumer.storageClosePending()) return false;
         ConfigHandler.databaseReachable = false;
         Database.closeConnection();
         try {
@@ -1714,6 +1718,9 @@ public class ConfigHandler {
         Properties properties = new Properties();
         properties.setProperty("characterEncoding", "UTF-8");
         properties.setProperty("connectionCollation", "utf8mb4_unicode_ci");
+        properties.setProperty("allowLoadLocalInfile", "false");
+        properties.setProperty("allowUrlInLocalInfile", "false");
+        properties.setProperty("autoDeserialize", "false");
         properties.setProperty("connectTimeout", "10000");
         properties.setProperty("allowPublicKeyRetrieval",
                 Boolean.toString(global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL));
@@ -1770,13 +1777,17 @@ public class ConfigHandler {
         config.setJdbcUrl(mysqlJdbcUrl());
         config.setUsername(ConfigHandler.username);
         config.setPassword(getMysqlPassword());
-        config.setMaximumPoolSize(mysqlHikariMaximumPoolSize());
+        config.setMaximumPoolSize(Math.max(1, mysqlHikariMaximumPoolSize() - mysqlReadPoolSize()));
         config.setConnectionTimeout(10_000L);
         config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
         config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
         config.setDataSourceProperties(mysqlConnectionProperties());
         applyMysqlPerformanceProperties(config);
         return config;
+    }
+
+    private static int mysqlReadPoolSize() {
+        return Math.min(readPoolMaximumSize(), Math.max(0, mysqlHikariMaximumPoolSize() - 1));
     }
 
     public static HikariConfig createMysqlReadOnlyHikariConfig() {
@@ -1788,7 +1799,7 @@ public class ConfigHandler {
         config.setUsername(ConfigHandler.username);
         config.setPassword(getMysqlPassword());
         config.setReadOnly(true);
-        config.setMaximumPoolSize(readPoolMaximumSize());
+        config.setMaximumPoolSize(Math.max(1, mysqlReadPoolSize()));
         config.setConnectionTimeout(10_000L);
         config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
         config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
@@ -2016,7 +2027,7 @@ public class ConfigHandler {
         QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
         if (ConfigHandler.databaseType.isMySQL()) {
             ConfigHandler.hikariDataSource = new HikariDataSource(createMysqlHikariConfig());
-            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createMysqlReadOnlyHikariConfig());
+            ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0 ? null : new HikariDataSource(createMysqlReadOnlyHikariConfig());
             postgresReadOnlyPoolMode = null;
         }
         else {
@@ -2283,6 +2294,8 @@ public class ConfigHandler {
         if (tx == null || currentStagedMaxima == null) {
             return;
         }
+        tx.reservations.forEach((kind, byName) -> byName.entrySet().removeIf(entry ->
+                !entry.getValue().equals(tx.stagedId(identifierStore(kind), entry.getKey()))));
         EnumMap<ReferenceKind, Integer> rolledBack = new EnumMap<>(currentStagedMaxima);
         currentStagedMaxima.clear();
         if (previousStagedMaxima != null) {
@@ -2490,6 +2503,8 @@ public class ConfigHandler {
 
     public static final class ActiveMappingTransaction {
 
+        // Allocation identities, not committed cache entries. Access under ConfigHandler.class only.
+        private final EnumMap<ReferenceKind, Map<String, Integer>> reservations = new EnumMap<>(ReferenceKind.class);
         private final RelationalConsumerWriteBatch batch;
         private final DatabaseMappingCache.TransactionStaging staging;
         private final Connection connection;
@@ -2707,6 +2722,14 @@ public class ConfigHandler {
         }
     }
 
+    private static Integer pendingNameId(IdentifierStore store, String value) {
+        for (ActiveMappingTransaction tx : OPEN_MAPPING_TRANSACTIONS) {
+            Map<String, Integer> byName = tx.reservations.get(store.kind);
+            if (byName != null && byName.containsKey(value)) return byName.get(value);
+        }
+        return null;
+    }
+
     private static int resolveMissingIdentifierId(IdentifierStore store, String value, boolean create) {
         final int id;
         synchronized (ConfigHandler.class) {
@@ -2753,7 +2776,9 @@ public class ConfigHandler {
                 if (!create) {
                     return -1;
                 }
-                int stagedId = activeTx.nextId(store);
+                Integer reserved = pendingNameId(store, value);
+                int stagedId = reserved == null ? activeTx.nextId(store) : reserved;
+                activeTx.observeId(store.kind, stagedId);
                 if (stagedId < 1 || !store.canStore(stagedId, value)) {
                     return -1;
                 }
@@ -2763,6 +2788,7 @@ public class ConfigHandler {
                 catch (Exception exception) {
                     throw new IllegalStateException("Unable to stage " + store.kind.name().toLowerCase(Locale.ROOT) + " identifier for " + value, exception);
                 }
+                activeTx.reservations.computeIfAbsent(store.kind, unused -> new java.util.HashMap<>()).put(value, stagedId);
                 return stagedId;
             }
 
@@ -2785,13 +2811,14 @@ public class ConfigHandler {
                 return -1;
             }
 
-            id = store.currentAllocationBase() + 1;
+            Integer reserved = pendingNameId(store, value);
+            id = reserved == null ? store.currentAllocationBase() + 1 : reserved;
             if (id == -1 || !store.canStore(id, value)) {
                 return -1;
             }
+            if (!queueIdentifier(store.kind, id, value)) return -1;
             store.store(id, value);
         }
-        queueIdentifier(store.kind, id, value);
         return id;
     }
 
@@ -3704,8 +3731,7 @@ public class ConfigHandler {
             EntitySpawnTracking.clearSession();
             UpdateCheckService.reset();
             CommandExecutorPool.shutdown();
-            Consumer.shutdownCleanup();
-            Database.closeConnection();
+            Consumer.closeStorageAfterShutdown();
             ListenerHandler.unregisterNetworking(); // Unregister channels for networking API
         }
         catch (Exception e) {

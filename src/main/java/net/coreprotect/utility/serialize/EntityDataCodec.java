@@ -353,7 +353,7 @@ public final class EntityDataCodec {
     private static void encodeMapBody(BinaryOutput output, Map<?, ?> values, boolean configurationValue, int depth) {
         Map<String, Object> sorted = new TreeMap<>();
         for (Map.Entry<?, ?> entry : values.entrySet()) {
-            String key = BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION);
+            String key = BinaryCodecSupport.sanitizeMetadataText(BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION));
             BinaryCodecSupport.validateUnicode(DESCRIPTION, key);
             if (sorted.containsKey(key)) {
                 throw new IllegalArgumentException("Duplicate entity data map key " + key);
@@ -375,7 +375,7 @@ public final class EntityDataCodec {
         }
 
         private void writeString(String value) {
-            value = BinaryCodecSupport.sanitizePostgresText(value);
+            value = BinaryCodecSupport.sanitizeMetadataText(value);
             BinaryCodecSupport.validateUnicode(DESCRIPTION, value);
             Integer identifier = STRING_IDENTIFIERS.get(value);
             if (identifier != null) {

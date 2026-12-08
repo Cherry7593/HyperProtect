@@ -37,7 +37,7 @@ public class PluginChannelListener {
 
     private static boolean isRegisteredChannelPlayer(CommandSender commandSender) {
         PluginChannelHandshakeListener handshake = PluginChannelHandshakeListener.getInstance();
-        return handshake != null && handshake.isPluginChannelPlayer(commandSender);
+        return handshake != null && handshake.verifyNetworkingPermission(commandSender);
     }
 
     private static String truncateModifiedUtf8(String value, int maxUtfBytes) {

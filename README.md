@@ -135,3 +135,5 @@ mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ## License
 
 HyperProtect is licensed under **The Artistic License 2.0**. See [LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE) for full terms.
+
+**MySQL import safety:** `/hp migrate start` writes to a new isolated `hpi_…_` table prefix, never the live tables. Use a consistent, read-only source backup. Resume with the same source and filters. Resetting the checkpoint starts a new import; it does not delete staging tables. Validate row counts, actor/world mappings, metadata compatibility and a sample rollback before cutover. Stop the server and back up the live database before changing `table-prefix`. This is not a merge: new live activity is not copied to staging. Unknown legacy block/item metadata stops the import rather than marking the staging prefix ready.

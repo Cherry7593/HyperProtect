@@ -252,7 +252,7 @@ public final class EntitySpawnStatement {
             long endTime, int limit, StatementBatches.RowReader read) throws Exception {
         String query = buildChunkRowsQuery(ConfigHandler.prefix, columns, activeOnly, startTime, endTime, limit);
 
-        try (PreparedStatement statement = connection.prepareStatement(query)) {
+        try (PreparedStatement statement = net.coreprotect.database.QueryGuard.prepareRead(connection, query)) {
             statement.setInt(1, WorldUtils.getWorldId(location.getWorld().getName()));
             statement.setDouble(2, (double) chunkStart(radius[1]));
             statement.setDouble(3, (double) (chunkStart(radius[2]) + 16L));

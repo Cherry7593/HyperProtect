@@ -50,8 +50,8 @@ public class UsernameAPI {
             return result;
         }
 
-        try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
+        try (Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection());
+                QueryGuard.Permit ignored = QueryGuard.acquire()) {
             if (connection == null) {
                 return result;
             }

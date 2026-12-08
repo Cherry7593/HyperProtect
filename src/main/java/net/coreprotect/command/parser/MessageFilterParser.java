@@ -247,7 +247,13 @@ public final class MessageFilterParser {
             }
             for (String filter : filters) {
                 int start = filter.startsWith("-") ? 1 : 0;
-                int cpCount = filter.codePointCount(start, filter.length());
+                int end = filter.length();
+                int core = start;
+                if (core < end && filter.charAt(core) == '*') {
+                    while (core < end && filter.charAt(core) == '*') core++;
+                    while (end > core && filter.charAt(end - 1) == '*') end--;
+                }
+                int cpCount = filter.codePointCount(core, end);
                 if (cpCount < MINIMUM_FILTER_CODE_POINTS || (filter.length() - start) > MAX_FILTER_LENGTH) {
                     return true;
                 }

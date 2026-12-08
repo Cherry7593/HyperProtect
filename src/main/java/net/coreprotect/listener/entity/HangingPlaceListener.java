@@ -21,7 +21,7 @@ public final class HangingPlaceListener implements Listener {
     protected void onInspectHangingPlace(HangingPlaceEvent event) {
         Player player = event.getPlayer();
         if (player != null && HangingUtil.isSupportedDecoration(event.getEntity())
-                && Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))) {
+                && Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) && player.hasPermission("coreprotect.inspect")) {
             event.setCancelled(true);
         }
     }

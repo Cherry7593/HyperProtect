@@ -33,6 +33,7 @@ public class PluginChannelHandshakeListener implements PluginMessageListener, Li
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[0-9;?]*[ -/]*[@-~]");
     private final int networkingProtocolVersion = 1;
     private final Set<UUID> pluginChannelPlayers;
+    private final java.util.concurrent.ConcurrentMap<UUID, Long> handshakeTimes = new ConcurrentHashMap<>();
     private static volatile PluginChannelHandshakeListener instance;
 
     public PluginChannelHandshakeListener() {
@@ -74,6 +75,7 @@ public class PluginChannelHandshakeListener implements PluginMessageListener, Li
 
     public void clearPlayers() {
         pluginChannelPlayers.clear();
+        handshakeTimes.clear();
     }
 
     @EventHandler
@@ -82,6 +84,7 @@ public class PluginChannelHandshakeListener implements PluginMessageListener, Li
         UUID uuid = player != null ? player.getUniqueId() : null;
         if (uuid != null) {
             getPluginChannelPlayers().remove(uuid);
+            handshakeTimes.remove(uuid);
         }
     }
 
@@ -103,6 +106,10 @@ public class PluginChannelHandshakeListener implements PluginMessageListener, Li
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_HANDSHAKE_BYTES) {
             return;
         }
+
+        long now = System.nanoTime();
+        Long last = handshakeTimes.putIfAbsent(uuid, now);
+        if (last != null && (now - last < java.util.concurrent.TimeUnit.SECONDS.toNanos(2) || !handshakeTimes.replace(uuid, last, now))) return;
 
         final String modVersion;
         final String modId;

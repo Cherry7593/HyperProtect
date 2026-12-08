@@ -570,14 +570,14 @@ public final class LocalizedNames {
             return "";
         }
         if (actor.charAt(0) != '#') {
-            return actor;
+            return Chat.escapeComponentTags(actor);
         }
         if (!isChineseMode()) {
-            return actor;
+            return Chat.escapeComponentTags(actor);
         }
         String zhName = getActorChineseName(actor);
         if (zhName == null) {
-            return actor;
+            return Chat.escapeComponentTags(actor);
         }
 
         String safeLabel = (commandLabel == null || commandLabel.trim().isEmpty()) ? "hp" : commandLabel.trim();

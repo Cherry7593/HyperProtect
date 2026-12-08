@@ -13,7 +13,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -24,19 +23,14 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.block.BlockState;
 import org.jctools.queues.MpscChunkedArrayQueue;
 
 import net.coreprotect.utility.ErrorReporter;
 
 /**
- * Lock-free bounded MPSC queue backed by JCTools {@link MpscChunkedArrayQueue}
- * with automatic binary disk spill and recovery when the in-memory budget is exceeded.
- *
- * <p>Capacity scales proportionally to {@code Runtime.getRuntime().maxMemory()} with
- * safe min/max clamping (no hardcoded sizes). Under extreme disk-full overload,
- * {@code #} machine events are shed first while real player events and rollback
- * publications are never dropped.
+ * Bounded ingestion queue. Normal records retain FIFO order across memory, disk and
+ * live-object overflow; only explicit priority retries may bypass older events.
+ * Under hard exhaustion machine events are shed and critical publications fail explicitly.
  */
 public final class BoundedDiskSpillQueue {
 
@@ -58,7 +52,6 @@ public final class BoundedDiskSpillQueue {
     private static final byte TAG_BOOL = 4;
     private static final byte TAG_MATERIAL = 5;
     private static final byte TAG_LOCATION = 6;
-    private static final byte TAG_BLOCK_SNAPSHOT = 7;
     private static final byte TAG_PAYLOAD = 8;
     private static final byte TAG_OBJECT_ARRAY = 9;
     private static final byte TAG_UUID = 10;
@@ -70,20 +63,16 @@ public final class BoundedDiskSpillQueue {
         DROPPED_MACHINE_OVERLOAD
     }
 
-    /**
-     * Lightweight detached block snapshot restored when a BlockState record is spilled to disk.
-     */
-    public record SpilledBlockSnapshot(String worldName, int x, int y, int z, Material material, String blockData) {
-        public Location toLocation() {
-            World world = resolveWorld(worldName);
-            return new Location(world, x, y, z);
-        }
-    }
+    // Unsupported live payloads must retain their concrete type until the consumer handles them.
+    private record LiveEntry(long diskFence, ConsumerRecord record) {}
+    private long diskOffers;
+    private final Deque<LiveEntry> overflow = new ArrayDeque<>();
+    private static final int MAX_FRAME = 4 * 1024 * 1024;
+    private static final int MAX_ELEMENTS = 4096;
 
     private final MpscChunkedArrayQueue<ConsumerRecord> mpscQueue;
     private final ConcurrentLinkedDeque<ConsumerRecord> priorityQueue = new ConcurrentLinkedDeque<>();
     private final int maxInMemoryCapacity;
-    private final int recoveryLowWatermark;
 
     private final Path spillDirectory;
     private volatile long maxSpillBytes;
@@ -91,7 +80,6 @@ public final class BoundedDiskSpillQueue {
     private final Deque<SpillSegment> segments = new ArrayDeque<>();
     private SpillSegment activeWriteSegment;
     private SpillReader activeReader;
-    private long nextSegmentId = 1L;
     private long currentSpillBytes = 0L;
 
     private final AtomicLong spilledCount = new AtomicLong();
@@ -110,7 +98,6 @@ public final class BoundedDiskSpillQueue {
         int initialChunk = Math.min(clampedMax / 2, Math.max(8, clampedMax / 16));
         initialChunk = clampPow2(initialChunk, 8, Math.max(8, clampedMax / 2));
         this.maxInMemoryCapacity = clampedMax;
-        this.recoveryLowWatermark = Math.max(4, clampedMax / 2);
         this.mpscQueue = new MpscChunkedArrayQueue<>(initialChunk, clampedMax);
         this.spillDirectory = spillDirectory;
         this.maxSpillBytes = Math.max(0L, maxSpillBytes);
@@ -134,6 +121,8 @@ public final class BoundedDiskSpillQueue {
         return computeCapacityFromBytes(memBytes);
     }
 
+    boolean hasSpillDirectory() { return spillDirectory != null; }
+
     public long maxSpillBytes() {
         return maxSpillBytes;
     }
@@ -143,22 +132,23 @@ public final class BoundedDiskSpillQueue {
     }
 
     /**
-     * Enqueues a record without global locking on the hot path.
+     * Chooses the admission tier atomically with respect to draining.
      *
      * @param record         the consumer record
      * @param priorityFirst  whether this record must bypass normal FIFO order (e.g. rollback retry)
      * @param critical       true for rollback publications or player events that must never be dropped
      */
-    public OfferOutcome offer(ConsumerRecord record, boolean priorityFirst, boolean critical) {
+    public synchronized OfferOutcome offer(ConsumerRecord record, boolean priorityFirst, boolean critical) {
         Objects.requireNonNull(record, "record");
         if (priorityFirst) {
+            checkOverflowBudget();
             priorityQueue.addFirst(record);
             priorityCount.incrementAndGet();
             return OfferOutcome.ENQUEUED_PRIORITY;
         }
 
-        // Fast wait-free MPSC path
-        if (mpscQueue.offer(record)) {
+        // Only use a faster tier when no older records would be overtaken.
+        if (overflow.isEmpty() && spilledCount.get() == 0 && mpscQueue.offer(record)) {
             return OfferOutcome.ENQUEUED_MEMORY;
         }
 
@@ -173,8 +163,9 @@ public final class BoundedDiskSpillQueue {
             return OfferOutcome.DROPPED_MACHINE_OVERLOAD;
         }
 
-        // Critical / player event fallback: retain in priority overflow queue so zero player events are lost
-        priorityQueue.addLast(record);
+        // Live-object and disk-full fallback remains behind all admitted normal records.
+        checkOverflowBudget();
+        overflow.addLast(new LiveEntry(diskOffers, record));
         priorityCount.incrementAndGet();
         return OfferOutcome.ENQUEUED_PRIORITY;
     }
@@ -189,9 +180,23 @@ public final class BoundedDiskSpillQueue {
             return 0;
         }
 
+        var chunk = new java.util.ArrayList<ConsumerRecord>(Math.min(maxBatch, 64));
+        int total = 0;
+        while (total < maxBatch) {
+            int count;
+            synchronized (this) { count = drainChunk(chunk::add, Math.min(64, maxBatch - total)); }
+            for (ConsumerRecord record : chunk) sink.accept(record);
+            total += count;
+            if (count == 0) break;
+            chunk.clear();
+        }
+        return total;
+    }
+
+    private int drainChunk(Consumer<ConsumerRecord> sink, int maxBatch) {
         int drained = 0;
 
-        // 1. Priority / critical overflow queue first
+        // 1. Explicit priority retries first
         while (drained < maxBatch) {
             ConsumerRecord rec = priorityQueue.pollFirst();
             if (rec == null) {
@@ -209,13 +214,28 @@ public final class BoundedDiskSpillQueue {
             drained += fromMpsc;
         }
 
-        // 3. Recover spilled records from disk when in-memory queue is below low watermark
-        if (drained < maxBatch && spilledCount.get() > 0L && mpscQueue.size() < recoveryLowWatermark) {
-            int remaining = maxBatch - drained;
-            drained += drainSpilledFromDisk(sink, remaining);
+        // Each live entry remembers how many disk records preceded it. A live payload
+        // never forces later spillable records to remain in memory.
+        while (drained < maxBatch) {
+            LiveEntry next = overflow.peekFirst();
+            if (spilledCount.get() > 0) {
+                drained += drainSpilledFromDisk(sink, maxBatch - drained, next == null ? Long.MAX_VALUE : next.diskFence());
+            }
+            if (drained == maxBatch || next == null) break;
+            overflow.removeFirst();
+            priorityCount.decrementAndGet();
+            sink.accept(next.record());
+            drained++;
         }
-
         return drained;
+    }
+
+    private void checkOverflowBudget() {
+        if (priorityCount.get() >= maxInMemoryCapacity) {
+            var failure = new IllegalStateException("Audit ingestion overloaded: memory and disk budgets exhausted; record not accepted");
+            ErrorReporter.report(failure, false);
+            throw failure;
+        }
     }
 
     public int inMemorySize() {
@@ -249,13 +269,14 @@ public final class BoundedDiskSpillQueue {
     }
 
     public boolean isEmpty() {
-        return priorityQueue.isEmpty() && mpscQueue.isEmpty() && spilledCount.get() <= 0L;
+        return priorityCount.get() == 0 && mpscQueue.isEmpty() && spilledCount.get() <= 0L;
     }
 
     /**
      * Clears all in-memory records and deletes any disk spill segments.
      */
-    public void clear() {
+    public synchronized void clear() {
+        overflow.clear();
         priorityQueue.clear();
         priorityCount.set(0L);
         mpscQueue.clear();
@@ -268,12 +289,13 @@ public final class BoundedDiskSpillQueue {
             segments.clear();
             currentSpillBytes = 0L;
             spilledCount.set(0L);
+            diskOffers = 0;
         }
     }
 
     private boolean trySpillToDisk(ConsumerRecord record) {
         byte[] encoded = encodeRecord(record);
-        if (encoded == null) {
+        if (encoded == null || encoded.length > MAX_FRAME) {
             return false;
         }
         int frameBytes = 4 + encoded.length;
@@ -288,17 +310,19 @@ public final class BoundedDiskSpillQueue {
                 activeWriteSegment.bytesWritten += frameBytes;
                 activeWriteSegment.recordCount++;
                 currentSpillBytes += frameBytes;
+                diskOffers++;
                 spilledCount.incrementAndGet();
                 return true;
             }
             catch (IOException e) {
                 ErrorReporter.report(e);
+                rotateWriterLocked(); // Never append another frame behind a partial write.
                 return false;
             }
         }
     }
 
-    private int drainSpilledFromDisk(Consumer<ConsumerRecord> sink, int limit) {
+    private int drainSpilledFromDisk(Consumer<ConsumerRecord> sink, int limit, long diskFence) {
         int count = 0;
         synchronized (spillLock) {
             if (activeWriteSegment != null && activeWriteSegment.bytesWritten > 0L) {
@@ -332,32 +356,26 @@ public final class BoundedDiskSpillQueue {
                     }
                 }
 
+                if (activeReader.segment.firstDiskIndex + activeReader.recordsRead >= diskFence) break;
                 try {
                     int len;
                     try {
                         len = activeReader.in.readInt();
                     }
                     catch (EOFException eof) {
-                        finishActiveReaderLocked();
-                        continue;
+                        throw new EOFException("Missing audit spill frame");
                     }
-                    if (len <= 0 || len > 4 * 1024 * 1024) {
-                        finishActiveReaderLocked();
-                        continue;
-                    }
+                    if (len <= 0 || len > MAX_FRAME) throw new IOException("Invalid audit spill frame size");
                     byte[] payload = activeReader.in.readNBytes(len);
-                    if (payload.length < len) {
-                        finishActiveReaderLocked();
-                        continue;
-                    }
+                    if (payload.length < len) throw new EOFException("Truncated audit spill frame");
                     ConsumerRecord decoded = decodeRecord(payload);
                     activeReader.recordsRead++;
                     spilledCount.decrementAndGet();
-                    if (decoded != null) {
-                        recoveredCount.incrementAndGet();
-                        sink.accept(decoded);
-                        count++;
-                    }
+                    if (activeReader.recordsRead >= activeReader.segment.recordCount) finishActiveReaderLocked();
+                    if (decoded == null) throw new IOException("Invalid audit spill payload");
+                    recoveredCount.incrementAndGet();
+                    sink.accept(decoded);
+                    count++;
                 }
                 catch (IOException e) {
                     ErrorReporter.report(e);
@@ -374,12 +392,11 @@ public final class BoundedDiskSpillQueue {
         }
         if (activeWriteSegment == null) {
             Files.createDirectories(spillDirectory);
-            long id = nextSegmentId++;
-            Path file = spillDirectory.resolve(String.format(Locale.ROOT, "spill-%06d.bin", id));
+            Path file = Files.createTempFile(spillDirectory, "spill-", ".bin");
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file), 32768));
             out.writeInt(SPILL_MAGIC);
             out.writeByte(SPILL_VERSION);
-            activeWriteSegment = new SpillSegment(file, out);
+            activeWriteSegment = new SpillSegment(file, out, diskOffers);
         }
     }
 
@@ -402,6 +419,9 @@ public final class BoundedDiskSpillQueue {
         }
         catch (IOException e) {
             ErrorReporter.report(e);
+            spilledCount.addAndGet(-finished.recordCount);
+            currentSpillBytes -= finished.bytesWritten;
+            try { finished.out.close(); } catch (IOException ignored) { }
             deleteQuietly(finished.path);
         }
     }
@@ -423,13 +443,15 @@ public final class BoundedDiskSpillQueue {
 
     private SpillReader openReader(SpillSegment segment) throws IOException {
         DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(segment.path), 32768));
-        int magic = in.readInt();
-        byte version = in.readByte();
-        if (magic != SPILL_MAGIC || version != SPILL_VERSION) {
-            in.close();
-            throw new IOException("Corrupt spill segment header: " + segment.path);
+        try {
+            int magic = in.readInt();
+            if (magic != SPILL_MAGIC || in.readByte() != SPILL_VERSION) throw new IOException("Corrupt spill header");
+            return new SpillReader(segment, in);
         }
-        return new SpillReader(segment, in);
+        catch (IOException failure) {
+            in.close();
+            throw failure;
+        }
     }
 
     private void finishActiveReaderLocked() {
@@ -470,7 +492,16 @@ public final class BoundedDiskSpillQueue {
     static byte[] encodeRecord(ConsumerRecord record) {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
-            DataOutputStream out = new DataOutputStream(baos);
+            DataOutputStream out = new DataOutputStream(new java.io.OutputStream() {
+                @Override public void write(int value) throws IOException {
+                    if (baos.size() >= MAX_FRAME) throw new IOException("Spill frame too large");
+                    baos.write(value);
+                }
+                @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                    if (length > MAX_FRAME - baos.size()) throw new IOException("Spill frame too large");
+                    baos.write(bytes, offset, length);
+                }
+            });
             out.writeLong(record.storageToken().getMostSignificantBits());
             out.writeLong(record.storageToken().getLeastSignificantBits());
             out.writeInt(record.id());
@@ -480,6 +511,7 @@ public final class BoundedDiskSpillQueue {
                 out.writeInt(-1);
             }
             else {
+                if (user.length > MAX_ELEMENTS) return null;
                 out.writeInt(user.length);
                 for (String u : user) {
                     writeNullableString(out, u);
@@ -491,6 +523,7 @@ public final class BoundedDiskSpillQueue {
                 out.writeInt(-1);
             }
             else {
+                if (data.length > MAX_ELEMENTS) return null;
                 out.writeInt(data.length);
                 for (Object elem : data) {
                     if (!writeValue(out, elem, 0)) {
@@ -511,6 +544,7 @@ public final class BoundedDiskSpillQueue {
     }
 
     static ConsumerRecord decodeRecord(byte[] bytes) {
+        if (bytes == null || bytes.length > MAX_FRAME) return null;
         try {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
             long msb = in.readLong();
@@ -518,7 +552,7 @@ public final class BoundedDiskSpillQueue {
             UUID token = new UUID(msb, lsb);
             int id = in.readInt();
 
-            int userLen = in.readInt();
+            int userLen = readArrayLength(in, true);
             String[] user = null;
             if (userLen >= 0) {
                 user = new String[userLen];
@@ -527,7 +561,7 @@ public final class BoundedDiskSpillQueue {
                 }
             }
 
-            int dataLen = in.readInt();
+            int dataLen = readArrayLength(in, true);
             Object[] data = null;
             if (dataLen >= 0) {
                 data = new Object[dataLen];
@@ -537,6 +571,7 @@ public final class BoundedDiskSpillQueue {
             }
 
             Object obj = readValue(in, 0);
+            if (in.available() != 0) return null;
             return new ConsumerRecord(token, id, data, user, obj);
         }
         catch (IOException e) {
@@ -591,37 +626,12 @@ public final class BoundedDiskSpillQueue {
             out.writeInt(loc.getBlockZ());
             return true;
         }
-        if (val instanceof BlockState bs) {
-            out.writeByte(TAG_BLOCK_SNAPSHOT);
-            writeNullableString(out, bs.getWorld() != null ? bs.getWorld().getName() : null);
-            out.writeInt(bs.getX());
-            out.writeInt(bs.getY());
-            out.writeInt(bs.getZ());
-            out.writeUTF(bs.getType().name());
-            String bd = null;
-            try {
-                bd = bs.getBlockData() != null ? bs.getBlockData().getAsString() : null;
-            }
-            catch (Throwable ignored) {
-            }
-            writeNullableString(out, bd);
-            return true;
-        }
-        if (val instanceof SpilledBlockSnapshot snap) {
-            out.writeByte(TAG_BLOCK_SNAPSHOT);
-            writeNullableString(out, snap.worldName());
-            out.writeInt(snap.x());
-            out.writeInt(snap.y());
-            out.writeInt(snap.z());
-            out.writeUTF(snap.material() != null ? snap.material().name() : Material.AIR.name());
-            writeNullableString(out, snap.blockData());
-            return true;
-        }
         if (val instanceof QueuePayload qp) {
             out.writeByte(TAG_PAYLOAD);
             return writeValue(out, QueuePayload.primary(qp), depth + 1) && writeValue(out, QueuePayload.detail(qp), depth + 1);
         }
         if (val instanceof Object[] arr) {
+            if (arr.length > MAX_ELEMENTS) return false;
             out.writeByte(TAG_OBJECT_ARRAY);
             out.writeInt(arr.length);
             for (Object e : arr) {
@@ -661,25 +671,13 @@ public final class BoundedDiskSpillQueue {
                 int z = in.readInt();
                 return new Location(resolveWorld(worldName), x, y, z);
             }
-            case TAG_BLOCK_SNAPSHOT: {
-                String worldName = readNullableString(in);
-                int x = in.readInt();
-                int y = in.readInt();
-                int z = in.readInt();
-                Material mat = Material.getMaterial(in.readUTF());
-                String bd = readNullableString(in);
-                return new SpilledBlockSnapshot(worldName, x, y, z, mat, bd);
-            }
             case TAG_PAYLOAD: {
                 Object primary = readValue(in, depth + 1);
                 Object detail = readValue(in, depth + 1);
                 return new QueuePayload(primary, detail);
             }
             case TAG_OBJECT_ARRAY: {
-                int len = in.readInt();
-                if (len < 0 || len > 4096) {
-                    throw new IOException("Invalid array length: " + len);
-                }
+                int len = readArrayLength(in, false);
                 Object[] arr = new Object[len];
                 for (int i = 0; i < len; i++) {
                     arr[i] = readValue(in, depth + 1);
@@ -689,6 +687,14 @@ public final class BoundedDiskSpillQueue {
             default:
                 throw new IOException("Unknown spill value tag: " + tag);
         }
+    }
+
+    private static int readArrayLength(DataInputStream in, boolean nullable) throws IOException {
+        int length = in.readInt();
+        if (length < (nullable ? -1 : 0) || length > MAX_ELEMENTS || length > in.available()) {
+            throw new IOException("Invalid spill array length");
+        }
+        return length;
     }
 
     private static World resolveWorld(String worldName) {
@@ -718,14 +724,16 @@ public final class BoundedDiskSpillQueue {
     }
 
     private static void writeLengthPrefixedString(DataOutputStream out, String value) throws IOException {
+        if (value.length() > 1024 * 1024) throw new IOException("String exceeds spill budget");
         byte[] utf = value.getBytes(StandardCharsets.UTF_8);
+        if (utf.length > 1024 * 1024) throw new IOException("String exceeds spill budget");
         out.writeInt(utf.length);
         out.write(utf);
     }
 
     private static String readLengthPrefixedString(DataInputStream in) throws IOException {
         int len = in.readInt();
-        if (len < 0 || len > 1024 * 1024) {
+        if (len < 0 || len > 1024 * 1024 || len > in.available()) {
             throw new IOException("Invalid string length: " + len);
         }
         byte[] utf = in.readNBytes(len);
@@ -750,7 +758,10 @@ public final class BoundedDiskSpillQueue {
         long bytesWritten;
         long recordCount;
 
-        SpillSegment(Path path, DataOutputStream out) {
+        final long firstDiskIndex;
+
+        SpillSegment(Path path, DataOutputStream out, long firstDiskIndex) {
+            this.firstDiskIndex = firstDiskIndex;
             this.path = path;
             this.out = out;
         }

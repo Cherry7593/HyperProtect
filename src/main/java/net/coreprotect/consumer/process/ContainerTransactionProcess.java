@@ -25,12 +25,7 @@ class ContainerTransactionProcess {
             return false;
         }
 
-        try {
-            ContainerLogger.logEntity(preparedStmtContainer, batchCount, user, identity, (EntityContainerTransaction) object);
-        }
-        catch (Exception e) {
-            ErrorReporter.report(e);
-        }
+        ContainerLogger.logEntity(preparedStmtContainer, batchCount, user, identity, (EntityContainerTransaction) object);
         return true;
     }
 

@@ -112,7 +112,12 @@ public final class ErrorReporter {
             String summary = formatSummary(throwable, 0, Collections.newSetFromMap(new IdentityHashMap<>()));
             String prefix = "HyperProtect".equals(logger.getName()) ? "" : "[HyperProtect] ";
             if (printStackTrace) {
-                logger.log(Level.WARNING, prefix + summary, throwable);
+                StringBuilder diagnostic = new StringBuilder(prefix).append(summary);
+                StackTraceElement[] frames = throwable.getStackTrace();
+                for (int i = 0; i < Math.min(32, frames.length); i++) {
+                    diagnostic.append("\n    at ").append(normalizeMessage(frames[i].toString()));
+                }
+                logger.log(Level.WARNING, diagnostic.toString());
             }
             else {
                 logger.log(Level.WARNING, prefix + summary);

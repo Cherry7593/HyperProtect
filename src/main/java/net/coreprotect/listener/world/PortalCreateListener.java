@@ -31,6 +31,7 @@ public final class PortalCreateListener extends Queue implements Listener {
 
         String user = resolveActor(event);
         for (BlockState blockState : event.getBlocks()) {
+            if (!WorldUtils.ownsBlock(world, blockState.getX(), blockState.getZ())) continue;
             Material type = blockState.getType();
             BlockState oldBlock = blockState.getBlock().getState();
             if (oldBlock.getType() == type && oldBlock.getBlockData().equals(blockState.getBlockData())) {

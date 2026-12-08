@@ -54,6 +54,7 @@ public final class StructureGrowListener extends Queue implements Listener {
             if ((tree == 1 && Config.getConfig(world).TREE_GROWTH) || (tree == 0 && Config.getConfig(world).MUSHROOM_GROWTH)) {
                 Player player = event.getPlayer();
                 Location location = event.getLocation();
+                if (!net.coreprotect.utility.WorldUtils.ownsBlock(world, location.getBlockX(), location.getBlockZ())) return;
                 BlockState originState = world.getBlockAt(location).getState();
                 if (player != null) {
                     user = player.getName();
@@ -67,6 +68,7 @@ public final class StructureGrowListener extends Queue implements Listener {
 
                 List<BlockState> structureBlocks = new ArrayList<>(blocks.size());
                 for (BlockState changedBlock : blocks) {
+                    if (!net.coreprotect.utility.WorldUtils.ownsBlock(world, changedBlock.getX(), changedBlock.getZ())) continue;
                     BlockState original = changedBlock.getBlock().getState();
                     if (!BlockUtils.isAir(original.getType())) {
                         structureBlocks.add(original);

@@ -66,7 +66,9 @@ public final class PlayerCommandListener implements Listener {
             return trimmed;
         }
         String commandToken = trimmed.substring(0, firstSpace);
-        String bare = commandToken.startsWith("/") ? commandToken.substring(1) : commandToken;
+        int start = 0;
+        while (start < commandToken.length() && commandToken.charAt(start) == '/') start++;
+        String bare = commandToken.substring(start);
         int colonIdx = bare.lastIndexOf(':');
         if (colonIdx >= 0 && colonIdx + 1 < bare.length()) {
             bare = bare.substring(colonIdx + 1);

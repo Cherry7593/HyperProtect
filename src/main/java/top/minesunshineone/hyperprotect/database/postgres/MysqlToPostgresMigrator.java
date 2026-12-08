@@ -127,6 +127,15 @@ public final class MysqlToPostgresMigrator {
     }
 
     public static boolean startAsync(Options options, Consumer<String> progressLogger) {
+        return startAsync(options, progressLogger, false);
+    }
+
+    /** CLI time filters are relative; the absolute cutoff is pinned in the checkpoint. */
+    public static boolean startRelativeWindowAsync(Options options, Consumer<String> progressLogger) {
+        return startAsync(options, progressLogger, true);
+    }
+
+    private static boolean startAsync(Options options, Consumer<String> progressLogger, boolean relativeWindow) {
         if (!RUNNING.compareAndSet(false, true)) {
             return false;
         }
@@ -139,31 +148,44 @@ public final class MysqlToPostgresMigrator {
         completed = false;
         lastError = null;
 
-        Thread worker = new Thread(() -> runMigration(options, progressLogger), "HyperProtect-Migrate");
+        Thread worker = new Thread(() -> runMigration(options, progressLogger, relativeWindow), "HyperProtect-Migrate");
         worker.setDaemon(true);
         worker.start();
         return true;
     }
 
-    private static void runMigration(Options options, Consumer<String> logger) {
-        HikariConfig mysqlCfg = ConfigHandler.createMysqlReadOnlyHikariConfig();
-        mysqlCfg.setPoolName("HyperProtect-Migrate-MySQL");
-        mysqlCfg.setMaximumPoolSize(2);
-        mysqlCfg.setMinimumIdle(1);
-
-        try (HikariDataSource mysqlPool = new HikariDataSource(mysqlCfg);
-                Connection mysql = mysqlPool.getConnection();
-                Connection pg = Database.openMaintenanceConnection(true)) {
-            if (pg == null) {
-                throw new SQLException("Unable to open PostgreSQL maintenance connection for migration");
-            }
-            execute(mysql, pg, ConfigHandler.prefix, ConfigHandler.databaseType.isTimescaleDB(), options, logger);
-            if (!CANCEL_REQUESTED.get()) {
-                completed = true;
+    private static void runMigration(Options options, Consumer<String> logger, boolean relativeWindow) {
+        try {
+            HikariConfig mysqlCfg = ConfigHandler.createMysqlReadOnlyHikariConfig();
+            mysqlCfg.setPoolName("HyperProtect-Migrate-MySQL");
+            mysqlCfg.setMaximumPoolSize(2);
+            mysqlCfg.setMinimumIdle(1);
+            try (HikariDataSource mysqlPool = new HikariDataSource(mysqlCfg);
+                    Connection mysql = mysqlPool.getConnection();
+                    Connection pg = Database.openMaintenanceConnection(true)) {
+                if (pg == null) throw new SQLException("Unable to open PostgreSQL maintenance connection");
+                mysql.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                mysql.setAutoCommit(false);
+                Properties checkpoint = loadCheckpoint(options.checkpointFile());
+                String identity = (relativeWindow ? "window:" : "since:") + ConfigHandler.mysqlJdbcUrl() + "|" + options.sourcePrefix() + "|" + options.filterMode() + "|" + options.minEpochSeconds();
+                for (String required : List.of("world", "user", "material_map", "block")) {
+                    if (!mysqlTableExists(mysql, options.sourcePrefix() + required)) throw new SQLException("Missing required source table: " + required);
+                }
+                long cutoff = relativeWindow && options.minEpochSeconds() > 0 ? Math.max(0, System.currentTimeMillis() / 1000L - options.minEpochSeconds()) : options.minEpochSeconds();
+                String dst = stagingPrefix(pg, options.checkpointFile(), checkpoint, identity, cutoff);
+                if (logger != null) logger.accept("Import staging prefix: " + dst + " (live tables remain unchanged)");
+                var mode = PostgresSchema.initialize(pg, dst, ConfigHandler.databaseType, PostgresSchema.SchemaOptions.defaults(true)).effectiveMode();
+                // The command supplies a relative time window. Freeze the cutoff across resumes.
+                Options frozen = new Options(options.sourcePrefix(), Long.parseLong(checkpoint.getProperty("cutoff")), options.filterMode(), options.batchSize(), options.checkpointFile());
+                execute(mysql, pg, dst, mode.isTimescaleDB(), frozen, logger);
+                if (!CANCEL_REQUESTED.get()) {
+                    try (Statement st = pg.createStatement()) { st.executeUpdate("UPDATE " + dst + "import_guard SET finished=true"); }
+                    completed = true;
+                }
             }
         }
         catch (Throwable t) {
-            lastError = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            lastError = t.getClass().getSimpleName() + ": " + net.coreprotect.utility.ErrorReporter.normalizeMessage(t.getMessage());
             if (logger != null) {
                 logger.accept("Migration failed: " + lastError);
             }
@@ -177,7 +199,7 @@ public final class MysqlToPostgresMigrator {
     /**
      * Package-accessible entry point usable by unit/integration tests directly with JDBC connections.
      */
-    public static void execute(
+    static void execute(
             Connection mysql,
             Connection pg,
             String targetPrefixRaw,
@@ -233,8 +255,8 @@ public final class MysqlToPostgresMigrator {
                 if (logger != null) {
                     ProgressSnapshot snap = snapshot();
                     logger.accept(String.format(Locale.ROOT,
-                            "Migration completed! Migrated %,d rows, skipped %,d filtered rows in %.1fs (avg %,d rows/s). Run /hp reload to refresh caches.",
-                            snap.migratedRows(), snap.skippedRows(), snap.elapsedMillis() / 1000.0, snap.rowsPerSecond()));
+                            "Migration completed! Migrated %,d rows, skipped %,d filtered rows in %.1fs (avg %,d rows/s). Validate staging prefix %s before switching table-prefix on a stopped server.",
+                            snap.migratedRows(), snap.skippedRows(), snap.elapsedMillis() / 1000.0, snap.rowsPerSecond(), dst));
                 }
             }
             else if (logger != null) {
@@ -1216,6 +1238,7 @@ public final class MysqlToPostgresMigrator {
                         xs.add(rs.getInt(5));
                         ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
+                        if ("command".equals(table)) m = net.coreprotect.listener.player.PlayerCommandListener.sanitizeAndRedactCommand(m);
                         msgs.add(m == null ? "" : m);
                     }
                 }
@@ -1361,7 +1384,7 @@ public final class MysqlToPostgresMigrator {
                 st.execute("SELECT setval(pg_get_serial_sequence('" + dst + table + "', 'rowid'), GREATEST(COALESCE((SELECT MAX(rowid) FROM " + dst + table + "), 0), 1), true)");
             }
         }
-        PostgresCopyWriteBatch.sharedHiLo().reset();
+        // Imports use dedicated staging sequences; do not reset the active writer's allocator.
     }
 
     private static Long[] resolveItemMetaIdsBatch(
@@ -1369,8 +1392,12 @@ public final class MysqlToPostgresMigrator {
         boolean anyMeta = false;
         for (byte[] meta : rawMetas) {
             if (meta != null) {
+                if (!net.coreprotect.utility.serialize.ItemMetaCodec.isEncoded(meta)
+                        && !net.coreprotect.utility.serialize.BlockMetaCodec.isEncoded(meta)) {
+                    throw new SQLException("Unsupported legacy metadata in " + currentTable
+                            + "; staging is incomplete. Convert the source format before cutover.");
+                }
                 anyMeta = true;
-                break;
             }
         }
         if (!anyMeta) {
@@ -1472,14 +1499,51 @@ public final class MysqlToPostgresMigrator {
         return lastReportAt;
     }
 
-    private static Properties loadCheckpoint(File file) {
+    public static void ensureImportComplete(Connection pg, String configuredPrefix) throws SQLException {
+        String dst = TablePrefix.of(configuredPrefix).raw();
+        if (!dst.matches("hpi_[0-9a-f]{14}_")) return;
+        try (Statement st = pg.createStatement(); ResultSet rows = st.executeQuery("SELECT finished FROM " + dst + "import_guard")) {
+            if (!rows.next() || !rows.getBoolean(1)) throw new SQLException("Refusing to activate an incomplete staging import");
+        }
+    }
+
+    static String stagingPrefix(Connection pg, File file, Properties cp, String source, long cutoff) throws Exception {
+        if (file == null) throw new IOException("Migration requires a durable checkpoint");
+        String token = cp.getProperty("import.id");
+        boolean fresh = token == null;
+        if (fresh && (file.exists() || !cp.isEmpty())) throw new IOException("Unbound legacy checkpoint; reset it before starting an isolated import");
+        if (fresh) token = java.util.UUID.randomUUID().toString();
+        String dst = "hpi_" + java.util.UUID.fromString(token).toString().replace("-", "").substring(0, 14) + "_";
+        if (dst.equals(ConfigHandler.prefix)) throw new SQLException("Cannot import into the active table prefix");
+        if (fresh) {
+            try (PreparedStatement query = pg.prepareStatement("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND starts_with(relname::text, ?) LIMIT 1")) {
+                query.setString(1, dst);
+                try (ResultSet rows = query.executeQuery()) { if (rows.next()) throw new SQLException("Staging prefix already in use"); }
+            }
+            try (Statement st = pg.createStatement()) { st.execute("CREATE TABLE " + dst + "import_guard (token uuid PRIMARY KEY, finished boolean NOT NULL DEFAULT false)"); }
+            try (PreparedStatement insert = pg.prepareStatement("INSERT INTO " + dst + "import_guard(token) VALUES (?::uuid)")) {
+                insert.setString(1, token);
+                insert.executeUpdate();
+            }
+            cp.setProperty("import.id", token);
+            cp.setProperty("source", source);
+            cp.setProperty("cutoff", Long.toString(cutoff));
+            persistCheckpoint(cp, file);
+        }
+        else {
+            if (!source.equals(cp.getProperty("source"))) throw new IOException("Checkpoint source or filters changed; start a separate import");
+            try (PreparedStatement check = pg.prepareStatement("SELECT 1 FROM " + dst + "import_guard WHERE token=?::uuid AND NOT finished")) {
+                check.setString(1, token);
+                try (ResultSet rows = check.executeQuery()) { if (!rows.next()) throw new SQLException("Unknown or already completed import"); }
+            }
+        }
+        return dst;
+    }
+
+    private static Properties loadCheckpoint(File file) throws IOException {
         Properties props = new Properties();
         if (file != null && file.isFile()) {
-            try (FileInputStream in = new FileInputStream(file)) {
-                props.load(in);
-            }
-            catch (IOException ignored) {
-            }
+            try (FileInputStream in = new FileInputStream(file)) { props.load(in); }
         }
         return props;
     }
@@ -1502,16 +1566,23 @@ public final class MysqlToPostgresMigrator {
         if (file == null) {
             return;
         }
+        persistCheckpoint(cp, file);
+    }
+
+    private static void persistCheckpoint(Properties cp, File file) {
+        java.nio.file.Path path = file.toPath().toAbsolutePath();
         try {
-            File parent = file.getParentFile();
-            if (parent != null) {
-                parent.mkdirs();
+            java.nio.file.Files.createDirectories(path.getParent());
+            var tmp = java.nio.file.Files.createTempFile(path.getParent(), "import-", ".tmp");
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp.toFile())) {
+                    cp.store(out, "HyperProtect isolated import");
+                    out.getFD().sync();
+                }
+                java.nio.file.Files.move(tmp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                cp.store(out, "HyperProtect MySQL -> PostgreSQL migration checkpoint");
-            }
+            finally { java.nio.file.Files.deleteIfExists(tmp); }
         }
-        catch (IOException ignored) {
-        }
+        catch (IOException failure) { throw new java.io.UncheckedIOException("Cannot persist import checkpoint", failure); }
     }
 }

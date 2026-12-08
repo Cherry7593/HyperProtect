@@ -75,6 +75,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private final String prefix;
     private final PostgresHiLoSequence hiLo;
     private final RelationalConsumerWriteBatch delegate;
+    private SQLException deferredFlushFailure;
     private final int flushThreshold;
     private final int copyMinRows;
 
@@ -127,6 +128,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     @Override
     public void begin() throws Exception {
         clearBuffers();
+        deferredFlushFailure = null;
         delegate.begin();
         inTransaction = true;
     }
@@ -165,7 +167,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public Throwable getDeferredFlushFailure() {
-        return delegate.getDeferredFlushFailure();
+        return deferredFlushFailure != null ? deferredFlushFailure : delegate.getDeferredFlushFailure();
     }
 
     @Override
@@ -177,7 +179,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void executeAtomically(String name, Database.SavepointOperation operation) throws Exception {
-        flushAllHighVolumeBuffers();
+        flushDeferred(this::flushAllHighVolumeBuffers);
         try {
             delegate.executeAtomically(name, () -> {
                 operation.execute();
@@ -224,7 +226,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         if (blockBuffer.size() >= flushThreshold) {
-            flushBlocks();
+            flushDeferred(this::flushBlocks);
         }
     }
 
@@ -256,7 +258,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         // rowId is allocated client-side via Hi-Lo and no FK or same-tx SELECT requires premature
         // visibility before commit; preserve full binary COPY batches and per-flush savepoints.
         if (blockBuffer.size() >= flushThreshold) {
-            flushBlocks();
+            flushDeferred(this::flushBlocks);
         }
     }
 
@@ -274,7 +276,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         int id = skullIds.removeFirst();
         skullBuffer.add(new SkullRow(id, Integer.toUnsignedLong(time), new DeduplicationStore.SkullProfile(
                 BinaryCodecSupport.sanitizePostgresText(owner), cleanSkin == null ? null : cleanSkin.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
-        if (skullBuffer.size() >= flushThreshold) flushSkulls();
+        if (skullBuffer.size() >= flushThreshold) flushDeferred(this::flushSkulls);
         return id;
     }
 
@@ -285,7 +287,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (containerBuffer.size() >= flushThreshold) {
-            flushContainers();
+            flushDeferred(this::flushContainers);
         }
     }
 
@@ -296,7 +298,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                 rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (entityContainerBuffer.size() >= flushThreshold) {
-            flushEntityContainers();
+            flushDeferred(this::flushEntityContainers);
         }
     }
 
@@ -307,7 +309,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, smallint(action), smallint(rolledBack)));
         if (itemBuffer.size() >= flushThreshold) {
-            flushItems();
+            flushDeferred(this::flushItems);
         }
     }
 
@@ -387,6 +389,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         clearBuffers();
         inTransaction = false;
         delegate.close();
+    }
+
+    @FunctionalInterface
+    private interface Flush { void run() throws SQLException; }
+
+    private void flushDeferred(Flush flush) throws SQLException {
+        try { flush.run(); }
+        catch (SQLException failure) { deferredFlushFailure = failure; throw failure; }
     }
 
     public void flushAllHighVolumeBuffers() throws SQLException {
@@ -490,7 +500,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                 throw failure;
             }
             if (rows.size() == 1) {
-                LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
+                LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + net.coreprotect.utility.ErrorReporter.normalizeMessage(failure.getMessage()));
                 return;
             }
         }
@@ -526,7 +536,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
                     throw failure;
                 }
                 if (rows.size() == 1) {
-                    LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + failure.getMessage());
+                    LOGGER.warning("Isolated and skipped poison row in " + prefix + tableName + ": " + net.coreprotect.utility.ErrorReporter.normalizeMessage(failure.getMessage()));
                     return;
                 }
             }

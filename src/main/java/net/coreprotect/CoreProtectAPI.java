@@ -1260,6 +1260,7 @@ public class CoreProtectAPI extends Queue {
                 QueryGuard.applyDefaultTimeout(statement);
                 if (lookup == 1) {
                     // L1: Enforce safe default API row cap (10,000) even when useLimit=false to prevent OOM.
+                    if (useLimit && offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS) return result;
                     int effectiveOffset = useLimit ? Math.max(0, offset) : 0;
                     int effectiveRowCount = useLimit
                             ? Math.min(Math.max(1, rowCount), QueryGuard.DEFAULT_API_MAX_ROWS)

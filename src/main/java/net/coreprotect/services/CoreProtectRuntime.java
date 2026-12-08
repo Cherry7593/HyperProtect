@@ -1079,13 +1079,7 @@ public final class CoreProtectRuntime {
             if (operationGate.maintenanceClaimed || operationGate.isMaintenanceDrainingLocked()) {
                 return new ClaimOutcome(null, OperationStartResult.RELOAD_RUNNING);
             }
-            if (ownerKey != null) {
-                if (operationGate.activeRollbackOwners.contains(ownerKey)
-                        || (syncLegacyGlobals && ConfigHandler.activeRollbacks.containsKey(ownerKey))) {
-                    return new ClaimOutcome(null, OperationStartResult.ROLLBACK_RUNNING);
-                }
-            }
-            else if (operationGate.activeRollbackOperations > 0
+            if (operationGate.activeRollbackOperations > 0 || operationGate.pendingRollbackPublications > 0
                     || (syncLegacyGlobals && !ConfigHandler.activeRollbacks.isEmpty())) {
                 return new ClaimOutcome(null, OperationStartResult.ROLLBACK_RUNNING);
             }
@@ -1517,7 +1511,7 @@ public final class CoreProtectRuntime {
             if (operationGate.maintenanceClaimed || operationGate.isMaintenanceDrainingLocked()) {
                 return maintenanceContentionCode(operationGate.activeMaintenanceKind);
             }
-            if (ownerKey != null && operationGate.activeRollbackOwners.contains(ownerKey)) {
+            if (operationGate.activeRollbackOperations > 0 || operationGate.pendingRollbackPublications > 0) {
                 return OperationStartResult.ROLLBACK_RUNNING;
             }
             operationGate.activeRollbackOperations++;
@@ -1544,7 +1538,7 @@ public final class CoreProtectRuntime {
             if (operationGate.maintenanceClaimed || operationGate.isMaintenanceDrainingLocked()) {
                 return new ClaimOutcome(null, maintenanceContentionCode(operationGate.activeMaintenanceKind));
             }
-            if (ownerKey != null && operationGate.activeRollbackOwners.contains(ownerKey)) {
+            if (operationGate.activeRollbackOperations > 0 || operationGate.pendingRollbackPublications > 0) {
                 return new ClaimOutcome(null, OperationStartResult.ROLLBACK_RUNNING);
             }
             OperationClaim claim = new OperationClaim(OperationKind.ROLLBACK, null, ownerKey);

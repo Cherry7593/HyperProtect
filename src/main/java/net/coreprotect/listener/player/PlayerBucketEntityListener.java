@@ -17,7 +17,7 @@ public final class PlayerBucketEntityListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     protected void onInspectBucketEntity(PlayerBucketEntityEvent event) {
-        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(event.getPlayer().getName()))) {
+        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(event.getPlayer().getName())) && PlayerInteractListener.hasInspectPermission(event.getPlayer())) {
             event.setCancelled(true);
         }
     }

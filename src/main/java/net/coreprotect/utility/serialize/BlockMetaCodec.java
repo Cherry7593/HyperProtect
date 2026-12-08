@@ -310,11 +310,11 @@ public final class BlockMetaCodec {
     }
 
     private static void encodeBanner(BinaryOutput output, List<Object> metadata) {
-        output.write(colorIdentifier(((DyeColor) metadata.get(0)).name()));
+        output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier(((DyeColor) metadata.get(0)).name())));
         output.writeLength(metadata.size() - 1);
         for (int index = 1; index < metadata.size(); index++) {
             Map<?, ?> pattern = (Map<?, ?>) metadata.get(index);
-            output.write(colorIdentifier((String) pattern.get("color")));
+            output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier((String) pattern.get("color"))));
             output.writeString((String) pattern.get("pattern"));
             Map<Object, Object> extensions = withoutKeys(pattern, "color", "pattern");
             output.write(extensions.isEmpty() ? 0 : 1);
@@ -396,11 +396,11 @@ public final class BlockMetaCodec {
         }
         else if (value instanceof DyeColor) {
             output.write(DYE_COLOR);
-            output.write(colorIdentifier(((DyeColor) value).name()));
+            output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier(((DyeColor) value).name())));
         }
         else if (value instanceof FireworkEffect.Type) {
             output.write(FIREWORK_TYPE);
-            output.write(fireworkIdentifier(((FireworkEffect.Type) value).name()));
+            output.write(BinaryCodecSupport.requireIdentifier(fireworkIdentifier(((FireworkEffect.Type) value).name())));
         }
         else if (value instanceof NamespacedKey) {
             output.write(STRING);
@@ -531,7 +531,7 @@ public final class BlockMetaCodec {
     private static void encodeStringMapBody(BinaryOutput output, Map<?, ?> values, int depth) {
         Map<String, Object> sorted = new TreeMap<>();
         for (Map.Entry<?, ?> entry : values.entrySet()) {
-            String key = BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION);
+            String key = BinaryCodecSupport.sanitizeMetadataText(BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION));
             BinaryCodecSupport.validateUnicode(DESCRIPTION, key);
             if (sorted.containsKey(key)) {
                 throw new IllegalArgumentException("Duplicate block metadata map key " + key);
@@ -685,7 +685,7 @@ public final class BlockMetaCodec {
         }
 
         private void writeString(String value) {
-            value = BinaryCodecSupport.sanitizePostgresText(value);
+            value = BinaryCodecSupport.sanitizeMetadataText(value);
             BinaryCodecSupport.validateUnicode(DESCRIPTION, value);
             Integer dictionaryIdentifier = STRING_IDENTIFIERS.get(value);
             if (dictionaryIdentifier != null) {

@@ -1587,7 +1587,7 @@ public final class PostgresSchema {
     }
 
     private static boolean indexExistsInCurrentSchema(Connection connection, String indexName) {
-        String safeName = validatePrefix(indexName).toLowerCase(Locale.ROOT);
+        String safeName = catalogName(indexName).toLowerCase(Locale.ROOT);
         String sql = "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = '" + safeName + "' LIMIT 1";
         Savepoint savepoint = null;
         try {
@@ -1621,7 +1621,7 @@ public final class PostgresSchema {
         if (isExtensionInstalled(connection, extensionName)) {
             return true;
         }
-        String safeName = validatePrefix(extensionName).toLowerCase(Locale.ROOT);
+        String safeName = catalogName(extensionName).toLowerCase(Locale.ROOT);
         Savepoint savepoint = null;
         boolean available = false;
         try {
@@ -1659,7 +1659,7 @@ public final class PostgresSchema {
     }
 
     static boolean isExtensionInstalled(Connection connection, String extensionName) {
-        String safeName = validatePrefix(extensionName).toLowerCase(Locale.ROOT);
+        String safeName = catalogName(extensionName).toLowerCase(Locale.ROOT);
         String sql = "SELECT 1 FROM pg_extension WHERE extname = '" + safeName + "' LIMIT 1";
         Savepoint savepoint = null;
         try {
@@ -1982,10 +1982,8 @@ public final class PostgresSchema {
         // 4. Upgrade existing non-covering _grid_idx -> covering (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)
         if (options.createIndexes() && !applied.contains(MIGRATION_GRID_COVERING_IDX)) {
             boolean allGridAligned = true;
-            String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
             for (String table : LARGE_EVENT_TABLES) {
                 String fullTable = safePrefix + table;
-                String fullTableLower = lowerPrefix + table;
                 String indexName = safePrefix + table + "_grid_idx";
                 String createDdl = buildGridCoveringIndexDdl(safePrefix, table);
                 IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
@@ -2003,7 +2001,7 @@ public final class PostgresSchema {
                         }
                     }
                 }
-                else if (effectiveMode.isTimescaleDB() && compressedHypertables.contains(fullTableLower)) {
+                else {
                     allGridAligned = false;
                 }
             }
@@ -2015,10 +2013,8 @@ public final class PostgresSchema {
         // 5. Fix dead pg_trgm GIN index on LOWER(message) -> USING gin (message gin_trgm_ops)
         if (options.createIndexes() && trgmOpClass != null && !applied.contains(MIGRATION_TRGM_MESSAGE_IDX)) {
             boolean allTrgmAligned = true;
-            String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
             for (String table : List.of("chat", "command")) {
                 String fullTable = safePrefix + table;
-                String fullTableLower = lowerPrefix + table;
                 String indexName = safePrefix + table + "_msg_trgm_idx";
                 String createDdl = buildTrgmMessageIndexDdl(safePrefix, table, trgmOpClass);
                 IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
@@ -2036,7 +2032,7 @@ public final class PostgresSchema {
                         }
                     }
                 }
-                else if (effectiveMode.isTimescaleDB() && compressedHypertables.contains(fullTableLower)) {
+                else {
                     allTrgmAligned = false;
                 }
             }
@@ -2245,7 +2241,7 @@ public final class PostgresSchema {
             Statement statement,
             String safePrefix,
             String migrationName) throws SQLException {
-        String safeMigration = validatePrefix(migrationName);
+        String safeMigration = catalogName(migrationName);
         String sql = "INSERT INTO " + safePrefix + "schema_migrations (name) VALUES ('" + safeMigration + "') ON CONFLICT DO NOTHING";
         return optionalDdl(connection, statement, sql);
     }
@@ -2271,7 +2267,7 @@ public final class PostgresSchema {
     }
 
     private static IndexDefinitionLookup queryIndexDefinition(Connection connection, String indexName) {
-        String safeName = validatePrefix(indexName).toLowerCase(Locale.ROOT);
+        String safeName = catalogName(indexName).toLowerCase(Locale.ROOT);
         String sql = "SELECT pg_get_indexdef(idx.oid) FROM pg_class idx "
                 + "JOIN pg_namespace n ON n.oid = idx.relnamespace "
                 + "WHERE n.nspname = current_schema() AND idx.relkind IN ('i', 'I') AND idx.relname = '" + safeName + "' LIMIT 1";
@@ -2337,7 +2333,7 @@ public final class PostgresSchema {
                 while (rs != null && rs.next()) {
                     String name = rs.getString(1);
                     if (name != null && !name.isBlank()) {
-                        children.add(validatePrefix(name.trim()));
+                        children.add(catalogName(name.trim()));
                     }
                 }
             }
@@ -2490,17 +2486,15 @@ public final class PostgresSchema {
         return lower.contains("would overlap partition") || lower.contains("overlap");
     }
 
+    private static String catalogName(String value) {
+        if (value == null || !value.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("Invalid catalog identifier");
+        return value;
+    }
+
     static String validatePrefix(String prefix) {
         if (prefix == null || prefix.isEmpty()) {
             return "";
         }
-        for (int i = 0; i < prefix.length(); i++) {
-            char c = prefix.charAt(i);
-            boolean valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-            if (!valid) {
-                throw new IllegalArgumentException("Invalid table prefix for PostgreSQL schema: " + prefix);
-            }
-        }
-        return prefix;
+        return net.coreprotect.database.TablePrefix.of(prefix).raw();
     }
 }

@@ -19,21 +19,19 @@ public final class ArmorStandManipulateListener implements Listener {
 
     private final ContainerInspector inspector = new ContainerInspector();
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    protected void inspectArmorStand(PlayerArmorStandManipulateEvent event) {
+        Player player = event.getPlayer();
+        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) && PlayerInteractListener.hasInspectPermission(player)) {
+            event.setCancelled(true);
+            if (BlockGroup.CONTAINERS.contains(Material.ARMOR_STAND)) inspector.performHangingLookup(player, event.getRightClicked().getLocation());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     protected void onPlayerArmorStandManipulateEvent(PlayerArmorStandManipulateEvent event) {
         Player player = event.getPlayer();
         final ArmorStand armorStand = event.getRightClicked();
-
-        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))) {
-            event.setCancelled(true);
-            if (BlockGroup.CONTAINERS.contains(Material.ARMOR_STAND) && PlayerInteractListener.hasInspectPermission(player)) {
-                inspector.performHangingLookup(player, armorStand.getLocation());
-            }
-        }
-        if (event.isCancelled()) {
-            return;
-        }
-
         // Fix B10: armor-stand manipulation writes to co_container, so require both ITEM_TRANSACTIONS and CONTAINER_TRANSACTIONS
         Config worldConfig = Config.getConfig(player.getWorld());
         if (!worldConfig.ITEM_TRANSACTIONS || !worldConfig.CONTAINER_TRANSACTIONS) {

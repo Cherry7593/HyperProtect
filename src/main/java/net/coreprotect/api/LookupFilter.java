@@ -187,8 +187,8 @@ final class LookupFilter {
         }
 
         LookupOptions selected = options == null ? LookupOptions.builder().build() : options;
-        try (QueryGuard.Permit ignored = QueryGuard.acquire();
-                Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
+        try (Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection());
+                QueryGuard.Permit ignored = QueryGuard.acquire()) {
             if (connection != null) {
                 LookupFilter filter = fromOptions(connection, selected);
                 if (!filter.hasInvalidUser() && !filter.hasInvalidLocation()) {

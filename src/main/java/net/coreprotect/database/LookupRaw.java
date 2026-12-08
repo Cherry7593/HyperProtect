@@ -1288,7 +1288,7 @@ public class LookupRaw extends Queue {
         }
 
         DatabaseType type = activeDatabaseType();
-        boolean streamRollback = !lookup && type != null && type.isPostgreSQL();
+        boolean streamUnbounded = type != null && type.isPostgreSQL() && (!lookup || (limitOffset < 0 && limitCount < 0));
         try (QueryGuard.Permit ignored = QueryGuard.acquire()) {
             TablePrefix prefix = TablePrefix.current();
             RolledBackTimeBounds rbBounds = resolveRolledBackTimeBoundsIfNeeded(
@@ -1335,10 +1335,10 @@ public class LookupRaw extends Queue {
             }
             boolean rollbackSelect = !options.lookup
                     || (options.limitOffset == -1 && options.limitCount == -1 && options.mode == QueryMode.ROWS);
-            try (QueryGuard.StreamingScope streamingScope = streamRollback
+            try (QueryGuard.StreamingScope streamingScope = streamUnbounded
                     ? QueryGuard.beginStreamingRead(statement.getConnection())
                     : null) {
-                try (ResultSet results = plan.primarySql.executeClosingStatement(statement, rollbackSelect)) {
+                try (ResultSet results = plan.primarySql.executeClosingStatement(statement, rollbackSelect, lookup && rollbackSelect ? QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS : -1)) {
                     if (results == null) {
                         return null;
                     }
@@ -4576,17 +4576,21 @@ public class LookupRaw extends Queue {
     }
 
     public static String appendMessageFilters(String baseQuery, List<String> included, List<String> excluded, String table, List<String> bindings, DatabaseType type) {
+        return appendMessageFilters(baseQuery, included, excluded, table, bindings, type, true);
+    }
+
+    public static String appendMessageFilters(String baseQuery, List<String> included, List<String> excluded, String table, List<String> bindings, DatabaseType type, boolean wildcards) {
         DatabaseType resolvedType = type != null ? type : activeDatabaseType();
         List<String> safeIncluded = included == null ? Collections.emptyList() : included;
         List<String> safeExcluded = excluded == null ? Collections.emptyList() : excluded;
         boolean sign = "sign".equals(table);
         String query = sign
-                ? appendSignMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType)
-                : appendMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType);
-        return appendMessageExclusions(query, safeExcluded, sign, bindings, resolvedType);
+                ? appendSignMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType, wildcards)
+                : appendMessagePrefixes(baseQuery, safeIncluded, bindings, resolvedType, wildcards);
+        return appendMessageExclusions(query, safeExcluded, sign, bindings, resolvedType, wildcards);
     }
 
-    private static String appendMessagePrefixes(String baseQuery, List<String> messageFilters, List<String> bindings, DatabaseType type) {
+    private static String appendMessagePrefixes(String baseQuery, List<String> messageFilters, List<String> bindings, DatabaseType type, boolean wildcards) {
         if (messageFilters.isEmpty()) {
             return baseQuery;
         }
@@ -4596,7 +4600,7 @@ public class LookupRaw extends Queue {
                 query.append(" OR ");
             }
             String filter = messageFilters.get(index) == null ? "" : messageFilters.get(index);
-            boolean substring = isSubstringWildcardFilter(filter);
+            boolean substring = wildcards && isSubstringWildcardFilter(filter);
             String pattern = toLikePattern(filter, substring);
             if (type.isPostgreSQL()) {
                 if (!substring && filter.length() <= MESSAGE_PREFIX_INDEX_LENGTH) {
@@ -4615,7 +4619,7 @@ public class LookupRaw extends Queue {
         return query.append(')').toString();
     }
 
-    private static String appendSignMessagePrefixes(String baseQuery, List<String> messageFilters, List<String> bindings, DatabaseType type) {
+    private static String appendSignMessagePrefixes(String baseQuery, List<String> messageFilters, List<String> bindings, DatabaseType type, boolean wildcards) {
         if (messageFilters.isEmpty()) {
             return baseQuery;
         }
@@ -4632,7 +4636,7 @@ public class LookupRaw extends Queue {
             query.append(")))");
 
             String filter = messageFilters.get(filterIndex) == null ? "" : messageFilters.get(filterIndex);
-            String message = toLikePattern(filter, isSubstringWildcardFilter(filter));
+            String message = toLikePattern(filter, wildcards && isSubstringWildcardFilter(filter));
             for (int line = 1; line <= 8; line++) {
                 bindings.add(message);
             }
@@ -4640,7 +4644,7 @@ public class LookupRaw extends Queue {
         return query.append(')').toString();
     }
 
-    private static String appendMessageExclusions(String baseQuery, List<String> excluded, boolean sign, List<String> bindings, DatabaseType type) {
+    private static String appendMessageExclusions(String baseQuery, List<String> excluded, boolean sign, List<String> bindings, DatabaseType type, boolean wildcards) {
         if (excluded.isEmpty()) {
             return baseQuery;
         }
@@ -4648,7 +4652,7 @@ public class LookupRaw extends Queue {
         StringBuilder query = new StringBuilder(baseQuery);
         for (String rawFilter : excluded) {
             String filter = rawFilter == null ? "" : rawFilter;
-            boolean substring = isSubstringWildcardFilter(filter);
+            boolean substring = wildcards && isSubstringWildcardFilter(filter);
             String pattern = toLikePattern(filter, substring);
             if (sign) {
                 query.append(" AND ((").append(SignLookupText.frontFace("face")).append(" AND (");

@@ -59,9 +59,16 @@ public final class StandardLookupRequest {
         public final List<Integer> actions;
         public final EntityActionFilter entityActions;
         public final List<String> messages;
+        public final boolean implicitNearBlocks;
 
         public Filters(List<String> users, List<Object> includedBlocks, Map<Object, Boolean> excludedBlocks, List<String> excludedUsers,
                 List<Integer> actions, EntityActionFilter entityActions, List<String> messages) {
+            this(users, includedBlocks, excludedBlocks, excludedUsers, actions, entityActions, messages, false);
+        }
+
+        public Filters(List<String> users, List<Object> includedBlocks, Map<Object, Boolean> excludedBlocks, List<String> excludedUsers,
+                List<Integer> actions, EntityActionFilter entityActions, List<String> messages, boolean implicitNearBlocks) {
+            this.implicitNearBlocks = implicitNearBlocks;
             this.users = List.copyOf(users);
             this.includedBlocks = List.copyOf(includedBlocks);
             this.excludedBlocks = Map.copyOf(excludedBlocks);

@@ -51,6 +51,8 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     private static volatile Thread consumerThread = null;
+    private static volatile Thread deferredStorageClose;
+    private static Thread finishedConsumer;
     private static final Object pauseMonitor = new Object();
     private static boolean operationPaused = false;
     private static Thread operationPauseOwner = null;
@@ -139,11 +141,11 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                 spillDir = plugin.getDataFolder().toPath().resolve("spill");
             }
             else {
-                spillDir = Path.of(System.getProperty("java.io.tmpdir"), "hyperprotect-spill");
+                spillDir = null;
             }
         }
         catch (Throwable ignored) {
-            spillDir = Path.of(System.getProperty("java.io.tmpdir"), "hyperprotect-spill");
+            spillDir = null;
         }
         MemoryConfig memory = memoryConfig == null ? MemoryConfig.active() : memoryConfig;
         return new BoundedDiskSpillQueue(memory.queueCapacity(), spillDir, memory.diskSpillBytes());
@@ -156,7 +158,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         BoundedDiskSpillQueue current = ingestQueue;
         if (current != null) {
             current.setMaxSpillBytes(memoryConfig.diskSpillBytes());
-            if (!isRunning() && current.totalPendingCount() == 0L && current.maxInMemoryCapacity() != memoryConfig.queueCapacity()) {
+            if (!isRunning() && current.totalPendingCount() == 0L && (current.maxInMemoryCapacity() != memoryConfig.queueCapacity() || !current.hasSpillDirectory())) {
                 current.clear();
                 ingestQueue = createIngestQueue(memoryConfig);
             }
@@ -178,6 +180,30 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         if (queue != null) {
             queue.clear();
         }
+    }
+
+    /** Called after shutdown has closed admission and stopped the drain. Never close a pool under a live JDBC write. */
+    public static void closeStorageAfterShutdown() {
+        Thread worker = consumerThread;
+        if (worker != null && worker.isAlive() && worker != Thread.currentThread()) {
+            worker.interrupt();
+            try { worker.join(2000L); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        }
+        synchronized (Consumer.class) {
+            if (worker != null && worker.isAlive() && worker != finishedConsumer) {
+                deferredStorageClose = worker;
+                return;
+            }
+            closeStoppedStorage();
+        }
+    }
+
+    public static boolean storageClosePending() { return deferredStorageClose != null; }
+
+    private static void closeStoppedStorage() {
+        try { if (ingestQueue != null) ingestQueue.clear(); }
+        finally { Database.closeConnection(); }
     }
 
     static void setIngestQueue(BoundedDiskSpillQueue queue) {
@@ -217,6 +243,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         catch (RuntimeException | Error failure) {
             if (rollbackPublication) {
                 completeRollbackPublications(1);
+                haltPersistence(); // Do not admit another rollback against an unmarked world change.
             }
             throw failure;
         }
@@ -1034,7 +1061,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             if (ConfigHandler.purgeRunning || backgroundPurgeRunning) {
                 return OperationStartResult.PURGE_RUNNING;
             }
-            if (ConfigHandler.activeRollbacks.containsKey(user)) {
+            if (!ConfigHandler.activeRollbacks.isEmpty() || pendingRollbackPublications > 0) {
                 return OperationStartResult.ROLLBACK_RUNNING;
             }
             CoreProtectRuntime.ClaimOutcome runtimeOutcome = CoreProtectRuntime.active().claimLegacyRollback(user, requiresPersistence);
@@ -1591,6 +1618,13 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     entry.completeExceptionally(failure);
                 }
             }
+            synchronized (Consumer.class) {
+                finishedConsumer = Thread.currentThread();
+                if (deferredStorageClose == finishedConsumer) {
+                    try { closeStoppedStorage(); }
+                    finally { deferredStorageClose = null; }
+                }
+            }
         }
     }
 
@@ -1613,7 +1647,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         }
     }
 
-    public static void startConsumer() {
+    public static synchronized void startConsumer() {
         if (!isRunning()) {
             synchronized (rollbackQueueAdmissionLock) {
                 consumerStopped = false;

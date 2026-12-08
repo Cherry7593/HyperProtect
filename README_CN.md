@@ -135,3 +135,5 @@ mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 ## 开源协议
 
 HyperProtect 采用 **The Artistic License 2.0** 开源协议，完整条款请参阅 [LICENSE](LICENSE)。
+
+**MySQL 导入安全：** `/hp migrate start` 只写入新的 `hpi_…_` 暂存表前缀，不合并到在线表。请使用一致的只读源库备份，以相同来源和过滤条件续传。重置断点会开始新的导入，不会删除暂存表。切换前请核对行数、用户与世界映射、元数据兼容性并抽样验证回滚；停服备份后再更改 `table-prefix`。导入期间产生的在线记录不会自动合并。遇到无法识别的旧版方块或物品元数据，导入会停止，不会将暂存表标记为可切换。

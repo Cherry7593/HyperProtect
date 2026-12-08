@@ -18,7 +18,7 @@ public final class PlayerBucketEmptyListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     protected void inspectBucketEmpty(PlayerBucketEmptyEvent event) {
-        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(event.getPlayer().getName()))) {
+        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(event.getPlayer().getName())) && PlayerInteractListener.hasInspectPermission(event.getPlayer())) {
             event.setCancelled(true);
         }
     }

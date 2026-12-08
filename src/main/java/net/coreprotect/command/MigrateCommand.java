@@ -127,7 +127,7 @@ public final class MigrateCommand {
                 }
             }
             else if (lower.startsWith("t:") || lower.startsWith("time:")) {
-                long[] range = TimeParser.parseTime(new String[] { raw });
+                long[] range = TimeParser.parseTime(new String[] { "migrate", raw });
                 if (range == null || range.length == 0 || range[0] <= 0L) {
                     Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
                             + Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw));
@@ -158,7 +158,7 @@ public final class MigrateCommand {
         }
 
         Options options = new Options(sourcePrefix, minEpochSeconds, filterMode, 5_000, checkpointFile());
-        boolean started = MysqlToPostgresMigrator.startAsync(options, msg ->
+        boolean started = MysqlToPostgresMigrator.startRelativeWindowAsync(options, msg ->
                 Chat.console(msg));
         if (!started) {
             Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
@@ -166,7 +166,7 @@ public final class MigrateCommand {
             return;
         }
         String rangeText = minEpochSeconds > 0L
-                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(minEpochSeconds))
+                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(Math.max(0, System.currentTimeMillis() / 1000L - minEpochSeconds)))
                 : Phrase.build(Phrase.MIGRATE_RANGE_ALL);
         String filterText = filterMode == FilterMode.CLEAN
                 ? Phrase.build(Phrase.MIGRATE_FILTER_CLEAN)

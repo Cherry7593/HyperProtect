@@ -17,6 +17,8 @@ public final class HttpRequestClient {
     public static final int HTTP_TIMEOUT_MILLIS = 5000;
     public static final int MAX_HTTP_REDIRECTS = 5;
 
+    static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
     private HttpRequestClient() {
         throw new IllegalStateException("Utility class");
     }
@@ -114,13 +116,20 @@ public final class HttpRequestClient {
                         requestMethod = "GET";
                         requestBody = null;
                     }
+                    URL target = nextUri.toURL();
+                    if (requestBody != null && (!currentScheme.equals(nextScheme) || !url.getHost().equalsIgnoreCase(target.getHost())
+                            || effectivePort(url) != effectivePort(target))) {
+                        throw new IOException("Refusing cross-origin request body redirect");
+                    }
                     currentUrl = nextUri.toString();
                     continue;
                 }
 
                 String body = null;
                 if (status == HttpURLConnection.HTTP_OK) {
-                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
+                    if (readFullBody && connection.getContentLengthLong() > MAX_RESPONSE_BYTES) throw new IOException("HTTP response too large");
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                            limitedStream(connection.getInputStream(), abortCheck), StandardCharsets.UTF_8))) {
                         if (readFullBody) {
                             StringBuilder responseBuilder = new StringBuilder();
                             String line;
@@ -147,6 +156,32 @@ public final class HttpRequestClient {
             }
         }
         throw new IOException("Too many redirects");
+    }
+
+    private static int effectivePort(URL url) {
+        return url.getPort() >= 0 ? url.getPort() : url.getDefaultPort();
+    }
+
+    static java.io.InputStream limitedStream(java.io.InputStream source, BooleanSupplier aborted) {
+        return new java.io.FilterInputStream(source) {
+            private int remaining = MAX_RESPONSE_BYTES;
+            @Override public int read(byte[] bytes, int off, int len) throws IOException {
+                if (isAborted(aborted)) throw new ClosedByInterruptException();
+                int n = super.read(bytes, off, Math.min(len, remaining + 1));
+                if (n > remaining) throw new IOException("HTTP response too large");
+                if (n > 0) remaining -= n;
+                return n;
+            }
+            @Override public int read() throws IOException {
+                if (isAborted(aborted)) throw new ClosedByInterruptException();
+                int b = super.read();
+                if (b >= 0) {
+                    if (remaining == 0) throw new IOException("HTTP response too large");
+                    remaining--;
+                }
+                return b;
+            }
+        };
     }
 
     private static boolean isAborted(BooleanSupplier abortCheck) {

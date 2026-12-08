@@ -299,7 +299,12 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         int previousStagedReferenceCount = stagedReferences.size();
         EnumMap<ReferenceKind, Integer> previousStagedMaxima = new EnumMap<>(stagedMaxima);
         try {
-            Database.executeSavepoint(transactionStatement, name, operation);
+            Database.executeSavepoint(transactionStatement, name, () -> {
+                operation.execute();
+                if (!Database.isTransactionRollbackOnly()) {
+                    for (int index = 0; index < batchStatements.length; index++) flushPendingBatch(index);
+                }
+            });
         }
         catch (Exception exception) {
             if (!Database.isTransactionRollbackOnly()) {

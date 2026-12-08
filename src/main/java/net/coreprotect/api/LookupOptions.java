@@ -260,6 +260,7 @@ public final class LookupOptions {
             if ((offset < 0 || count < 0) && (offset != -1 || count != -1)) {
                 throw new IllegalArgumentException("Limit requires a non-negative offset and count or (-1, -1)");
             }
+            if (offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS) throw new IllegalArgumentException("API lookup offset exceeds limit");
             this.limitOffset = offset;
             this.limitCount = count;
             return this;

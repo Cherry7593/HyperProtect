@@ -26,6 +26,7 @@ public class CommandLogger {
                 return;
             }
 
+            message = net.coreprotect.listener.player.PlayerCommandListener.sanitizeAndRedactCommand(message);
             CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.PLAYER_COMMAND, LookupActions.COMMAND, null, null, message);
             if (event == null || ConfigHandler.isCommandBlacklisted(event.getUser(), message)) {
                 return;

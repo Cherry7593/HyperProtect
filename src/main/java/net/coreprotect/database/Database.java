@@ -933,6 +933,20 @@ public class Database extends Queue {
             throw new SQLException("Unknown write statement: " + type);
         }
         String sql = template.replace("%sprefix%", tables.raw()).replace("%user%", dialect.getUserColumn());
+        // A listener can publish the same immutable reservation while the writer is staging it.
+        // Only an identical mapping is idempotent; never silently remap an existing PG ID.
+        String column = switch (type) { case WORLD -> "world"; case MATERIAL -> "material"; case ART -> "art"; case ENTITY_MAP -> "entity"; default -> null; };
+        if (column != null) {
+            String table = tables.raw() + (type == WORLD ? "world" : column + "_map");
+            if (dialect.isPostgreSQL()) {
+                sql += " ON CONFLICT (id) DO UPDATE SET " + column + "=CASE WHEN " + table + "." + column
+                        + "=excluded." + column + " THEN excluded." + column + " ELSE NULL END";
+            }
+            else {
+                sql = "INSERT INTO " + table + " (id," + column + ") SELECT v.i,v.s FROM (SELECT ? AS i, ? AS s) v "
+                        + "WHERE NOT EXISTS (SELECT 1 FROM " + table + " WHERE id=v.i AND BINARY " + column + "=BINARY v.s)";
+            }
+        }
         return prepareStatement(connection, sql, keys, dialect);
     }
 
@@ -1244,6 +1258,7 @@ public class Database extends Queue {
                 throw new SQLException("Unable to connect to PostgreSQL while initializing the schema");
             }
             PostgresSchema.SchemaOptions options = PostgresSchema.SchemaOptions.defaults(createIndexes);
+            top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.ensureImportComplete(connection, prefix);
             PostgresSchema.InitializationResult result = PostgresSchema.initialize(connection, prefix, databaseType, options, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();

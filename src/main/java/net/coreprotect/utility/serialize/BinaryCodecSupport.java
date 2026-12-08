@@ -39,6 +39,7 @@ public final class BinaryCodecSupport {
     }
 
     public static final int MAX_ENCODED_LENGTH = 256 * 1024;
+    static final int MAX_RAW_LENGTH = 2 * 1024 * 1024;
     public static final int MAX_CONTAINER_LENGTH = 4096;
     public static final int MAX_DEPTH = 16;
     public static final int LZ4_COMPRESS_THRESHOLD = 128;
@@ -310,6 +311,24 @@ public final class BinaryCodecSupport {
         return size;
     }
 
+    static int requireIdentifier(int id) {
+        if (id < 0) throw new IllegalArgumentException("Unsupported metadata enum value");
+        return id;
+    }
+
+    static String sanitizeMetadataText(String raw) {
+        String text = sanitizePostgresText(raw);
+        StringBuilder repaired = null;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!Character.isSurrogate(c)) continue;
+            if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) { i++; continue; }
+            if (repaired == null) repaired = new StringBuilder(text);
+            repaired.setCharAt(i, '\uFFFD');
+        }
+        return repaired == null ? text : repaired.toString();
+    }
+
     static void validateUnicode(String description, String value) {
         for (int index = 0; index < value.length(); index++) {
             char character = value.charAt(index);
@@ -389,8 +408,8 @@ public final class BinaryCodecSupport {
         if (payload == null) {
             return null;
         }
-        if (payload.length > MAX_ENCODED_LENGTH) {
-            throw new IllegalArgumentException("Payload exceeds maximum encoded length of " + MAX_ENCODED_LENGTH + " bytes");
+        if (payload.length > MAX_RAW_LENGTH) {
+            throw new IllegalArgumentException("Payload exceeds maximum raw length of " + MAX_RAW_LENGTH + " bytes");
         }
         if (payload.length > LZ4_COMPRESS_THRESHOLD) {
             byte[] compressed = tryLz4Envelope(payload);
@@ -398,6 +417,7 @@ public final class BinaryCodecSupport {
                 return compressed;
             }
         }
+        if (payload.length >= MAX_ENCODED_LENGTH) throw new IllegalArgumentException("Metadata exceeds stored byte budget");
         byte[] wrapped = new byte[payload.length + 1];
         wrapped[0] = HEADER_UNCOMPRESSED;
         System.arraycopy(payload, 0, wrapped, 1, payload.length);
@@ -413,8 +433,8 @@ public final class BinaryCodecSupport {
         if (payload == null) {
             return null;
         }
-        if (payload.length > MAX_ENCODED_LENGTH) {
-            throw new IllegalArgumentException("Payload exceeds maximum encoded length of " + MAX_ENCODED_LENGTH + " bytes");
+        if (payload.length > MAX_RAW_LENGTH) {
+            throw new IllegalArgumentException("Payload exceeds maximum raw length of " + MAX_RAW_LENGTH + " bytes");
         }
         if (payload.length > LZ4_COMPRESS_THRESHOLD) {
             byte[] compressed = tryLz4Envelope(payload);
@@ -422,6 +442,7 @@ public final class BinaryCodecSupport {
                 return compressed;
             }
         }
+        if (payload.length > MAX_ENCODED_LENGTH) throw new IllegalArgumentException("Metadata exceeds stored byte budget");
         return payload;
     }
 
@@ -484,7 +505,7 @@ public final class BinaryCodecSupport {
             }
             shift += 7;
         }
-        if (!done || uncompressedLengthLong <= 0 || uncompressedLengthLong > MAX_ENCODED_LENGTH) {
+        if (!done || uncompressedLengthLong <= 0 || uncompressedLengthLong > MAX_RAW_LENGTH) {
             throw new IllegalArgumentException("Invalid or oversized LZ4 uncompressed length: " + uncompressedLengthLong);
         }
         if (unsignedVarSize(uncompressedLengthLong) != bytesRead) {
@@ -601,7 +622,7 @@ public final class BinaryCodecSupport {
         }
 
         final void writeByteLength(int value) {
-            if (value < 0 || value > MAX_ENCODED_LENGTH) {
+            if (value < 0 || value > MAX_RAW_LENGTH) {
                 throw new IllegalArgumentException(description + " binary value exceeds the maximum size");
             }
             writeVarUnsigned(value);
@@ -620,12 +641,12 @@ public final class BinaryCodecSupport {
         }
 
         private void requireCapacity(int additional) {
-            if (additional < 0 || size > MAX_ENCODED_LENGTH - additional) {
+            if (additional < 0 || size > MAX_RAW_LENGTH - additional) {
                 throw new IllegalArgumentException(description + " exceeds the maximum encoded size");
             }
             int required = size + additional;
             if (required > data.length) {
-                data = Arrays.copyOf(data, Math.max(required, Math.min(MAX_ENCODED_LENGTH, data.length << 1)));
+                data = Arrays.copyOf(data, Math.max(required, Math.min(MAX_RAW_LENGTH, data.length << 1)));
             }
         }
     }
@@ -720,7 +741,7 @@ public final class BinaryCodecSupport {
 
         final int readByteLength() {
             long value = readVarUnsigned();
-            if (value < 0 || value > MAX_ENCODED_LENGTH) {
+            if (value < 0 || value > MAX_RAW_LENGTH) {
                 throw new IllegalArgumentException(description + " binary value exceeds the maximum size");
             }
             return (int) value;

@@ -299,11 +299,11 @@ public final class ItemMetaCodec {
         }
         else if (value instanceof DyeColor) {
             output.write(DYE_COLOR);
-            output.write(colorIdentifier(((DyeColor) value).name()));
+            output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier(((DyeColor) value).name())));
         }
         else if (value instanceof FireworkEffect.Type) {
             output.write(FIREWORK_TYPE);
-            output.write(fireworkIdentifier(((FireworkEffect.Type) value).name()));
+            output.write(BinaryCodecSupport.requireIdentifier(fireworkIdentifier(((FireworkEffect.Type) value).name())));
         }
         else if (value instanceof NamespacedKey) {
             output.write(STRING);
@@ -426,7 +426,7 @@ public final class ItemMetaCodec {
     private static void encodeStringMapBody(BinaryOutput output, Map<?, ?> values, int depth) {
         Map<String, Object> sorted = new TreeMap<>();
         for (Map.Entry<?, ?> entry : values.entrySet()) {
-            String key = BinaryCodecSupport.sanitizePostgresText(BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION));
+            String key = BinaryCodecSupport.sanitizeMetadataText(BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION));
             BinaryCodecSupport.validateUnicode(DESCRIPTION, key);
             if (sorted.containsKey(key)) {
                 throw new IllegalArgumentException("Duplicate item metadata map key " + key);
@@ -478,7 +478,7 @@ public final class ItemMetaCodec {
         }
 
         private void writeString(String value) {
-            value = BinaryCodecSupport.sanitizePostgresText(value);
+            value = BinaryCodecSupport.sanitizeMetadataText(value);
             BinaryCodecSupport.validateUnicode(DESCRIPTION, value);
             Integer dictionaryIdentifier = STRING_IDENTIFIERS.get(value);
             if (dictionaryIdentifier != null) {
