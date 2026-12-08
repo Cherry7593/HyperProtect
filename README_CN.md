@@ -69,10 +69,14 @@
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4**
 - **Java 运行环境**：**Java 21+**
-- **数据库**：**PostgreSQL 17 + TimescaleDB**（推荐）、**PostgreSQL 17** 或 **MySQL 8+**
+- **数据库**：**PostgreSQL 17 + TimescaleDB + `pg_trgm`**（**强烈推荐，默认模式**）、**PostgreSQL 17** 或 **MySQL 8+**
+
+> **强烈推荐**：为了让所有服主获得最极致的存储压缩率（Hypercore 列存压缩）与查询/模糊搜索性能，**强烈推荐在 PostgreSQL 服务端安装 `timescaledb` 与 `pg_trgm` 扩展**。TimescaleDB 为 PostgreSQL 服务端原生扩展，需由服主先在数据库宿主机上安装并重启 PostgreSQL：
+> - [Timescale 文档 | 在 Windows 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
+> - [Timescale 文档 | 在 Linux 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
 1. 从 [Modrinth](https://modrinth.com/plugin/hyperprotect) 或 [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) 下载最新 JAR 放入 `plugins/`。
-2. 首次启动生成 `plugins/HyperProtect/config.yml`，按需填写数据库连接（详见 [config.yml](src/main/resources/config.yml) 与 [docs/config.md](docs/config.md)）：
+2. 首次启动生成 `plugins/HyperProtect/config.yml`（默认 `database-type: timescaledb`），按需填写数据库连接（详见 [config.yml](src/main/resources/config.yml) 与 [docs/config.md](docs/config.md)）：
 
 ```yaml
 # timescaledb | postgresql | mysql
@@ -86,16 +90,27 @@ postgresql-username: hyperprotect
 postgresql-password: "" # 或通过环境变量 HYPERPROTECT_PG_PASSWORD 注入
 ```
 
-3. **数据库扩展自动开启（无需手动建表/建索引）**：
-   - 首次启动时，插件会自动尝试开启 `timescaledb`（当 `database-type: timescaledb` 且目标库尚未建立原生分区表时）以及 `pg_trgm`（加速聊天/命令模糊搜索）。
+3. **数据库扩展自动开启与降级提醒（无需手动建表/建索引）**：
+   - 首次启动时，插件会自动尝试执行 `CREATE EXTENSION IF NOT EXISTS timescaledb`（当 `database-type: timescaledb` 且目标库尚未建立原生分区表时）与 `CREATE EXTENSION IF NOT EXISTS pg_trgm`（加速聊天/命令模糊搜索）。
+   - 如果服务端尚未安装 `timescaledb`、未加入 `shared_preload_libraries`、账号无权限启用扩展，或**目标库已存在原生 PG17 分区表**（例如此前选了 `timescaledb` 但当时未装扩展，已自动回退并建成原生 PG17 分区表），插件会**自动回退/保持在原生 PostgreSQL 17 分区模式**以保证正常开服，并在启动日志与 `/hp status` 中按当前语言给出明显提醒。
    - 如果你的数据库账号是**非超级用户（最小权限账号）**，只需在首次启动前由管理员手动执行一次即可：
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS timescaledb;
-CREATE EXTENSION IF NOT EXISTS pg_trgm; -- 可选：加速聊天/命令关键词检索
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
-4. **可选的低峰期索引维护**：
+   - 若暂不安装 TimescaleDB，也可将 `config.yml` 中的 `database-type` 设为 `postgresql` 使用原生 PostgreSQL 17 分区模式。
+
+4. **如果你是单 PostgreSQL 17（自查与无损迁移至 TimescaleDB）**：
+   - 执行 `/hp status` 可直接确认实际运行的引擎（`PostgreSQL 17 + TimescaleDB` 或 `PostgreSQL 17 (原生分区)`）；若此前选了 `timescaledb` 但当时未装扩展，可能已自动回退并建成了原生 PG17 分区表。
+   - 完整自查 SQL（含预期返回）与三步无损迁移指南请见 **[PG17 → TimescaleDB 迁移文档](scripts/README_CN.md)**；当然，留好 `pg_dump` 后你也可以直接复制这句丢给你的 AI Agent：
+
+```text
+Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleDB following https://github.com/MineSunshineone/HyperProtect/blob/main/scripts/README_CN.md
+```
+
+5. **可选的低峰期索引维护**：
    - 默认启动和重载不会对已压缩的超表执行重型索引升级。跳过这些优化不会影响审计数据或正常使用。请勿删除 `<prefix>schema_migrations`。
    - 在维护窗口设置 `timescaledb-index-maintenance: true` 后执行 `/hp reload` 或重启。后台任务检查当前数据库、schema 和表前缀的缺失及旧版索引。索引操作可能阻塞写入：等锁超时 5 秒，单条语句超时 60 秒。检查日志后将开关改回 `false` 并重载，避免后续重复启动维护。
    - 要求 TimescaleDB ≥ 2.18 且已确认锁容量充足。检查或升级失败时，排除原因后在维护窗口再次重载；已有原生 PG17 分区的数据库仍保持原生模式。

@@ -2,7 +2,7 @@
 
 # === Database ===
 # Database engine: timescaledb | postgresql | mysql
-database-type: postgresql
+database-type: timescaledb
 # Database table prefix
 table-prefix: hp_
 # Maximum database connection pool size

@@ -147,7 +147,7 @@ public class Config {
     public int LOOKUP_ROWS;
 
     static {
-        DEFAULT_VALUES.put("database-type", "postgresql");
+        DEFAULT_VALUES.put("database-type", "timescaledb");
         DEFAULT_VALUES.put("table-prefix", "hp_");
         DEFAULT_VALUES.put("mysql-host", "127.0.0.1");
         DEFAULT_VALUES.put("mysql-port", "3306");
@@ -934,8 +934,8 @@ public class Config {
             }
 
             String defaultValue = entry.getValue();
-            if (key.equals("database-type") && !writeHeader && this.getBoolean("use-mysql")) {
-                defaultValue = "mysql";
+            if (key.equals("database-type") && !writeHeader) {
+                defaultValue = this.getBoolean("use-mysql") ? "mysql" : "postgresql";
             }
 
             String[] header = HEADERS.get(key);

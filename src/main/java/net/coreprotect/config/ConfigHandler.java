@@ -204,6 +204,7 @@ public class ConfigHandler {
     public static HikariDataSource hikariDataSource = null;
     public static HikariDataSource readOnlyHikariDataSource = null;
     private static volatile DatabaseType postgresReadOnlyPoolMode = null;
+    public static volatile PostgresSchema.InitializationResult postgresInitResult = null;
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
     public static final boolean isFolia = VersionUtils.isFolia();
@@ -1977,6 +1978,7 @@ public class ConfigHandler {
 
     public static void clearReadOnlyPoolMode() {
         postgresReadOnlyPoolMode = null;
+        postgresInitResult = null;
     }
 
     /**
@@ -2029,6 +2031,7 @@ public class ConfigHandler {
             ConfigHandler.hikariDataSource = new HikariDataSource(createMysqlHikariConfig());
             ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0 ? null : new HikariDataSource(createMysqlReadOnlyHikariConfig());
             postgresReadOnlyPoolMode = null;
+            postgresInitResult = null;
         }
         else {
             ConfigHandler.hikariDataSource = new HikariDataSource(createPostgresHikariConfig());

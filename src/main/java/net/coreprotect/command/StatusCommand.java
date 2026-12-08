@@ -21,6 +21,7 @@ import net.coreprotect.consumer.BoundedDiskSpillQueue;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.process.Process;
 import net.coreprotect.database.DatabaseType;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
@@ -73,7 +74,8 @@ public class StatusCommand {
             long autoPurgeRows,
             int cpuCores,
             long usedHeapBytes,
-            long maxHeapBytes) {
+            long maxHeapBytes,
+            PostgresSchema.InitializationResult postgresInit) {
     }
 
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
@@ -221,7 +223,8 @@ public class StatusCommand {
                 ConfigHandler.autoPurgeRowsPurged.get(),
                 runtime.availableProcessors(),
                 runtime.totalMemory() - runtime.freeMemory(),
-                runtime.maxMemory());
+                runtime.maxMemory(),
+                ConfigHandler.postgresInitResult);
     }
 
     static List<String> renderStatusLines(StatusSnapshot s) {
@@ -235,6 +238,18 @@ public class StatusCommand {
 
         // 1. Database backend & health
         lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
+        PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        if (s.databaseType() == DatabaseType.POSTGRESQL && pgInit != null && pgInit.fellBackFromTimescale()) {
+            if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {
+                lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING));
+            }
+            else if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.TIMESCALEDB_UNAVAILABLE) {
+                lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING));
+            }
+        }
+        if (s.databaseType() == DatabaseType.POSTGRESQL_TIMESCALEDB && pgInit != null && !pgInit.trgmExtensionAvailable()) {
+            lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_TRGM_MISSING_HINT));
+        }
 
         // 2. Write queue, watermark & spill
         if (!s.consumerRunning()) {
@@ -311,10 +326,39 @@ public class StatusCommand {
 
     private static String formatDatabaseDisplay(StatusSnapshot s) {
         String base;
+        PostgresSchema.InitializationResult pgInit = s.postgresInit();
         if (s.databaseType() != null) {
             base = switch (s.databaseType()) {
-                case POSTGRESQL_TIMESCALEDB -> "PostgreSQL 17 + TimescaleDB";
-                case POSTGRESQL -> "PostgreSQL 17";
+                case POSTGRESQL_TIMESCALEDB -> {
+                    String tsVer = (pgInit != null && pgInit.timescaleVersion() != null)
+                            ? " " + pgInit.timescaleVersion()
+                            : "";
+                    String trgmTag = pgInit == null ? ""
+                            : " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
+                                    + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.YELLOW + "✗")
+                                    + Color.DARK_GREY + "]";
+                    yield "PostgreSQL 17 + TimescaleDB" + tsVer + trgmTag;
+                }
+                case POSTGRESQL -> {
+                    String nativeTag = (pgInit != null && pgInit.fellBackFromTimescale() ? Color.YELLOW : Color.GREY)
+                            + " (" + Phrase.build(Phrase.STATUS_DB_NATIVE_TAG) + ")";
+                    String extTag;
+                    if (pgInit == null) {
+                        extTag = "";
+                    }
+                    else if (pgInit.fellBackFromTimescale()) {
+                        extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "timescaledb " + Color.YELLOW + "✗"
+                                + Color.DARK_GREY + " | " + Color.GREY + "pg_trgm "
+                                + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.YELLOW + "✗")
+                                + Color.DARK_GREY + "]";
+                    }
+                    else {
+                        extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
+                                + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.GREY + "✗")
+                                + Color.DARK_GREY + "]";
+                    }
+                    yield "PostgreSQL 17" + nativeTag + extTag;
+                }
                 case MYSQL -> "MySQL";
             };
         }

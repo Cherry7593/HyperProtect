@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
 import net.coreprotect.database.DatabaseType;
+import net.coreprotect.language.Phrase;
 
 /**
  * Complete PostgreSQL 17 and PostgreSQL 17 + TimescaleDB DDL schema builder, version-gated initializer,
@@ -29,9 +30,10 @@ import net.coreprotect.database.DatabaseType;
  *       with 24h partitions for {@code block}, 3d partitions for {@code container}/{@code item},
  *       and 7d partitions for lower-volume event tables ({@code entity_container}, {@code chat}, {@code command},
  *       {@code session}, {@code sign}, {@code entity_interaction}).</li>
- *   <li>{@link DatabaseType#POSTGRESQL_TIMESCALEDB}: Automatically verifies the {@code timescaledb} extension
- *       and parses its SemVer {@code extversion} (gracefully degrading with a clear warning to native PG 17
- *       partitioning if unavailable), configures hypertables with {@code by_range('time', chunkSeconds)},
+ *   <li>{@link DatabaseType#POSTGRESQL_TIMESCALEDB}: Automatically attempts best-effort enablement of
+ *       {@code timescaledb} (parsing SemVer {@code extversion}) and {@code pg_trgm}, gracefully falling back
+ *       with localized warnings to native PG 17 partitioning if {@code timescaledb} is unavailable or native
+ *       PG 17 partitioned tables already exist, configures hypertables with {@code by_range('time', chunkSeconds)},
  *       128×128 spatial grid segmentation ({@code grid_x = x >> 7}, {@code grid_z = z >> 7}),
  *       version-gated chunk skipping (&ge; 2.17.1), Hypercore columnstore {@code sparse_index} (&ge; 2.22.0,
  *       with composite multi-column bloom on &ge; 2.26.0), and automatic compression policies.</li>
@@ -252,12 +254,53 @@ public final class PostgresSchema {
         }
     }
 
+    public enum FallbackReason {
+        NONE,
+        EXISTING_NATIVE_PARTITIONS,
+        TIMESCALEDB_UNAVAILABLE
+    }
+
     public record InitializationResult(
             DatabaseType requestedMode,
             DatabaseType effectiveMode,
             boolean timescaleExtensionAvailable,
             boolean hypercoreSecondaryIndexSupported,
-            int statementsExecuted) {
+            int statementsExecuted,
+            TimescaleVersion timescaleVersion,
+            boolean trgmExtensionAvailable,
+            FallbackReason fallbackReason) {
+
+        public InitializationResult(
+                DatabaseType requestedMode,
+                DatabaseType effectiveMode,
+                boolean timescaleExtensionAvailable,
+                boolean hypercoreSecondaryIndexSupported,
+                int statementsExecuted) {
+            this(requestedMode, effectiveMode, timescaleExtensionAvailable, hypercoreSecondaryIndexSupported,
+                    statementsExecuted, null, false,
+                    (requestedMode == DatabaseType.POSTGRESQL_TIMESCALEDB && effectiveMode == DatabaseType.POSTGRESQL)
+                            ? FallbackReason.TIMESCALEDB_UNAVAILABLE
+                            : FallbackReason.NONE);
+        }
+
+        public InitializationResult(
+                DatabaseType requestedMode,
+                DatabaseType effectiveMode,
+                boolean timescaleExtensionAvailable,
+                boolean hypercoreSecondaryIndexSupported,
+                int statementsExecuted,
+                TimescaleVersion timescaleVersion,
+                boolean trgmExtensionAvailable) {
+            this(requestedMode, effectiveMode, timescaleExtensionAvailable, hypercoreSecondaryIndexSupported,
+                    statementsExecuted, timescaleVersion, trgmExtensionAvailable,
+                    (requestedMode == DatabaseType.POSTGRESQL_TIMESCALEDB && effectiveMode == DatabaseType.POSTGRESQL)
+                            ? FallbackReason.EXISTING_NATIVE_PARTITIONS
+                            : FallbackReason.NONE);
+        }
+
+        public boolean fellBackFromTimescale() {
+            return fallbackReason != null && fallbackReason != FallbackReason.NONE;
+        }
     }
 
     private PostgresSchema() {
@@ -284,12 +327,13 @@ public final class PostgresSchema {
         boolean timescaleAvailable = false;
         TimescaleVersion timescaleVersion = null;
         DatabaseType effectiveMode = requestedMode;
+        FallbackReason fallbackReason = FallbackReason.NONE;
 
         if (requestedMode.isTimescaleDB()) {
             if (hasExistingNativePartitionedEventTables(connection, safePrefix)) {
-                LOGGER.warning("Detected existing native PostgreSQL 17 declaratively partitioned event tables for prefix '"
-                        + safePrefix + "'. Keeping native PostgreSQL 17 partitioning mode because TimescaleDB cannot "
-                        + "convert declaratively partitioned tables in place; migrate to a fresh TimescaleDB database/schema if desired.");
+                fallbackReason = FallbackReason.EXISTING_NATIVE_PARTITIONS;
+                LOGGER.warning(Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING)
+                        + " [prefix=" + safePrefix + "; scripts/migrate-pg17-to-timescaledb-step1-prepare.sql & step2-copy.sql; /hp status]");
                 effectiveMode = DatabaseType.POSTGRESQL;
             }
             else {
@@ -297,8 +341,11 @@ public final class PostgresSchema {
                 timescaleAvailable = probe.available();
                 timescaleVersion = probe.version();
                 if (!timescaleAvailable) {
-                    LOGGER.warning("TimescaleDB extension is not installed or unavailable on this PostgreSQL server. "
-                            + "Gracefully falling back to native PostgreSQL 17 declarative time partitioning.");
+                    fallbackReason = FallbackReason.TIMESCALEDB_UNAVAILABLE;
+                    LOGGER.warning(Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING)
+                            + " Windows: https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/ | "
+                            + "Linux: https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/ | "
+                            + "SQL: CREATE EXTENSION IF NOT EXISTS timescaledb; CREATE EXTENSION IF NOT EXISTS pg_trgm;");
                     effectiveMode = DatabaseType.POSTGRESQL;
                 }
                 else if (timescaleVersion != null) {
@@ -368,10 +415,10 @@ public final class PostgresSchema {
                 executed += upgradeLegacySmallIntYColumns(connection, statement, safePrefix, effectiveMode, compressedHypertables);
             }
 
-            if (options.createIndexes() && ensureOptionalExtension(connection, statement, "pg_trgm")) {
+            if (options.createIndexes() && trgmOpClass == null && ensureOptionalExtension(connection, statement, "pg_trgm")) {
                 trgmOpClass = trgmOperatorClass(connection);
             }
-            if (trgmOpClass != null) {
+            if (options.createIndexes() && trgmOpClass != null) {
                 for (String trgmDdl : buildOptionalTrgmIndexStatements(safePrefix, trgmOpClass)) {
                     if (existingRelations != null && !existingRelations.isEmpty()) {
                         String existingTarget = parseCreateIfNotExistsTargetName(trgmDdl);
@@ -450,7 +497,20 @@ public final class PostgresSchema {
 
         PostgresMaintenance.checkStartupTuningDiagnostics(connection, effectiveMode);
 
-        return new InitializationResult(requestedMode, effectiveMode, timescaleAvailable, hypercoreSupported, executed);
+        boolean trgmAvailable = trgmOpClass != null;
+        if (options.createIndexes() && requestedMode.isTimescaleDB() && !trgmAvailable) {
+            LOGGER.warning(Phrase.build(Phrase.STATUS_PG_TRGM_MISSING_HINT));
+        }
+
+        return new InitializationResult(
+                requestedMode,
+                effectiveMode,
+                timescaleAvailable,
+                hypercoreSupported,
+                executed,
+                timescaleVersion,
+                trgmAvailable,
+                fallbackReason);
     }
 
     private record TimescaleExtensionProbe(boolean available, TimescaleVersion version) {
@@ -554,6 +614,7 @@ public final class PostgresSchema {
             if (!optionalDdl(connection, statement, "CREATE EXTENSION IF NOT EXISTS timescaledb")) {
                 return new TimescaleExtensionProbe(false, null);
             }
+            LOGGER.info("Automatically enabled PostgreSQL extension 'timescaledb'.");
             return new TimescaleExtensionProbe(true, detectTimescaleVersion(connection));
         }
         catch (SQLException exception) {

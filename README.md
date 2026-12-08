@@ -69,10 +69,14 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.4**
 - **Java**: **Java 21+** runtime
-- **Database**: **PostgreSQL 17 + TimescaleDB** (recommended), **PostgreSQL 17**, or **MySQL 8+**
+- **Database**: **PostgreSQL 17 + TimescaleDB + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 17**, or **MySQL 8+**
+
+> **Strongly Recommended**: Install both the **`timescaledb`** and **`pg_trgm`** PostgreSQL extensions for maximum storage compression (Hypercore columnstore) and query/text-search performance. Because TimescaleDB is a native PostgreSQL server extension, install it on your PostgreSQL host first and restart PostgreSQL:
+> - [Timescale Docs | Install TimescaleDB on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
+> - [Timescale Docs | Install TimescaleDB on Linux](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
 1. Download the latest JAR from [Modrinth](https://modrinth.com/plugin/hyperprotect) or [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) and place it in `plugins/`.
-2. Start the server once to generate `plugins/HyperProtect/config.yml`, then configure your database (see [config.yml](https://github.com/MineSunshineone/HyperProtect/blob/main/src/main/resources/config.yml) and [docs/config.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md)):
+2. Start the server once to generate `plugins/HyperProtect/config.yml` (defaults to `database-type: timescaledb`), then configure your database (see [config.yml](https://github.com/MineSunshineone/HyperProtect/blob/main/src/main/resources/config.yml) and [docs/config.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md)):
 
 ```yaml
 # timescaledb | postgresql | mysql
@@ -86,16 +90,27 @@ postgresql-username: hyperprotect
 postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 ```
 
-3. **Automatic Extension Setup (Zero Manual DDL)**:
-   - On startup, HyperProtect automatically attempts to enable `timescaledb` (when `database-type: timescaledb` is configured and tables are not already natively partitioned) and `pg_trgm` (for fast chat/command substring lookups).
-   - If you use a **least-privilege (non-superuser)** database role, simply run the following once as a database admin before first startup:
+3. **Automatic Extension Setup & Fallback Alerts (Zero Manual DDL)**:
+   - On startup, HyperProtect automatically attempts `CREATE EXTENSION IF NOT EXISTS timescaledb` (when `database-type: timescaledb` is configured and tables are not already natively partitioned) and `CREATE EXTENSION IF NOT EXISTS pg_trgm` (for fast chat/command substring lookups).
+   - If `timescaledb` is not installed on the PostgreSQL server, not preloaded in `shared_preload_libraries`, cannot be enabled due to role privileges, or **native PG17 partitioned tables already exist** (for example, `timescaledb` was previously selected before installing the extension, causing an automatic fallback that created native PG17 partitions), HyperProtect **gracefully falls back to / stays in native PostgreSQL 17 partitioning** so your server still starts, and logs localized warnings on startup and in `/hp status`.
+   - If you use a **least-privilege (non-superuser)** database role, run the following once as a database admin before first startup:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS timescaledb;
-CREATE EXTENSION IF NOT EXISTS pg_trgm; -- optional: accelerates chat/command text search
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
-4. **Optional off-peak index maintenance**:
+   - If you intentionally want plain PostgreSQL 17 without TimescaleDB, set `database-type: postgresql` in `config.yml`.
+
+4. **If You Are on Plain PostgreSQL 17 (Self-Check & Lossless Migration to TimescaleDB)**:
+   - Run `/hp status` to verify your active engine (`PostgreSQL 17 + TimescaleDB` vs. `PostgreSQL 17 (Native)`); if `timescaledb` was previously selected before installing the extension, tables may have fallen back to native PG17 partitions.
+   - See the **[PG17 → TimescaleDB Migration Guide](https://github.com/MineSunshineone/HyperProtect/blob/main/scripts/README.md)** for SQL self-checks (with expected output) and the 3-step lossless migration scripts — or take a `pg_dump` and hand this straight to your AI agent:
+
+```text
+Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleDB following https://github.com/MineSunshineone/HyperProtect/blob/main/scripts/README.md
+```
+
+5. **Optional off-peak index maintenance**:
    - Startup and reload leave heavy indexes on already compressed hypertables unchanged by default. Skipping these upgrades does not change the audit data or prevent normal use. Do not delete `<prefix>schema_migrations`.
    - During a maintenance window set `timescaledb-index-maintenance: true` and run `/hp reload` (or restart). The worker checks the **active** database/schema/prefix for missing and legacy indexes. Index DDL may block writes; the lock timeout is 5 seconds and the per-statement timeout is 60 seconds. Inspect warnings, then set the option back to `false` and reload to prevent future runs.
    - Requires TimescaleDB ≥ 2.18 and verified, sufficient lock capacity. If a check or build fails, correct the cause and repeat during a maintenance window; an existing native PG17 partition layout stays native.

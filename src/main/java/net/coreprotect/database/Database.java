@@ -1260,6 +1260,9 @@ public class Database extends Queue {
             PostgresSchema.SchemaOptions options = PostgresSchema.SchemaOptions.defaults(createIndexes);
             top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.ensureImportComplete(connection, prefix);
             PostgresSchema.InitializationResult result = PostgresSchema.initialize(connection, prefix, databaseType, options, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
+            if (forceConnection == null) {
+                ConfigHandler.postgresInitResult = result;
+            }
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();
             }

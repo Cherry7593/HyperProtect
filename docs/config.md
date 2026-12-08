@@ -4,7 +4,7 @@ The CoreProtect configuration file can be found within the CoreProtect folder, a
 
 ## Database Storage
 
-HyperProtect supports `postgresql` (the bundled default), `timescaledb`, and `mysql`. The latter two need a reachable TimescaleDB-enabled PostgreSQL server or MySQL server respectively. There is no embedded database. See the repository README and bundled `config.yml` for connection options.
+HyperProtect supports `timescaledb` (the bundled default for new installations), `postgresql`, and `mysql`. In `timescaledb` mode, HyperProtect automatically attempts to enable `timescaledb` and `pg_trgm` on startup; if `timescaledb` is unavailable or native PG17 partitioned tables already exist (including from an earlier fallback before installing the extension), it gracefully falls back to native PostgreSQL 17 partitioning and displays localized reminders on startup and in `/hp status`. There is no embedded database. See the repository README and bundled `config.yml` for connection options and PG17-to-TimescaleDB migration scripts.
 
 Start with an empty database/schema. HyperProtect creates its current tables using the configured prefix (`hp_` by default) and 32-bit audit type IDs. Changing the backend, database, schema or prefix selects a different dataset; it does not migrate history.
 
