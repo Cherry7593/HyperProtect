@@ -26,6 +26,7 @@ import net.coreprotect.config.MemoryConfig;
 import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
+import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 
 /**
@@ -373,6 +374,7 @@ public class CacheHandler implements Runnable {
                         long now = System.currentTimeMillis();
                         PlayerDropItemListener.clearExpiredAttributions(now);
                         PlayerInteractListener.clearExpiredInspectorEvents(now);
+                        EntitySpawnTracking.checkpointTrackedEntitySections();
                     }
 
                     if (tick % 15 == 0) {

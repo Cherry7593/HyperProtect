@@ -82,24 +82,38 @@ public final class EntityInteractionLookup {
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
+            pageQuery = InspectorLookup.preparePage("entity_interaction", "",
+                    buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
+                    columns, order, true, safePage, safeLimit);
             if (type.isPostgreSQL()) {
-                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(currentTime, existingMinTime, false)) {
-                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
-                            buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),
-                            columns, order, true, safePage, safeLimit);
-                    FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
-                    if (probeResult.hasMore) {
-                        pageQuery = probePage;
-                        fetchedRows = probeResult.rows;
-                        hasMore = true;
-                        break;
+                if (safePage == 1) {
+                    InspectorLookup.SlicePage<InteractionRow> slicePage = InspectorLookup.fetchDisjointPageOne(
+                            currentTime, existingMinTime, safeLimit, (minT, maxExcl, remaining) -> {
+                                Long sliceMin = minT > 0L ? Long.valueOf(minT) : minTime;
+                                Long sliceMax = maxExcl > 0L ? Long.valueOf(maxExcl) : null;
+                                InspectorLookup.PreparedPage sliceQuery = InspectorLookup.preparePage("entity_interaction", "",
+                                        buildEntityInteractionWhere(entitySpawnRowId.intValue(), sliceMin, sliceMax),
+                                        columns, order, true, 1, remaining);
+                                FetchResult sliceRes = fetchInteractionRows(statement, sliceQuery, remaining);
+                                return new InspectorLookup.SlicePage<>(sliceRes.rows, sliceRes.hasMore);
+                            });
+                    fetchedRows = slicePage.rows();
+                    hasMore = slicePage.hasMore();
+                }
+                else {
+                    for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(currentTime, existingMinTime, false)) {
+                        InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("entity_interaction", "",
+                                buildEntityInteractionWhere(entitySpawnRowId.intValue(), Long.valueOf(probeTime)),
+                                columns, order, true, safePage, safeLimit);
+                        FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
+                        if (probeResult.hasMore) {
+                            pageQuery = probePage;
+                            fetchedRows = probeResult.rows;
+                            hasMore = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (pageQuery == null) {
-                pageQuery = InspectorLookup.preparePage("entity_interaction", "",
-                        buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
-                        columns, order, true, safePage, safeLimit);
             }
 
             if (fetchedRows == null) {

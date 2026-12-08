@@ -51,6 +51,20 @@ final class ContainerCapture {
         this.snapshotOwner = group + "#capture";
     }
 
+    static boolean isDuplicatePending(String user, Material type, Location location, Player owner) {
+        if (user == null || location == null || location.getWorld() == null) {
+            return false;
+        }
+        String group = HopperTransactionUtils.getViewerGroupId(user, type, location);
+        ContainerCapture previous = PENDING.get(group);
+        if (previous == null || previous.owner != owner || !previous.user.equals(user)
+                || previous.type != type || previous.extraAdded != null) {
+            return false;
+        }
+        String blockId = type == Material.ENDER_CHEST ? HopperTransactionUtils.getLoggingIdSuffix(location) : group;
+        return previous.blockId.equals(blockId);
+    }
+
     static boolean begin(String user, Material type, Location location, Inventory inventory, ItemStack[] before, Player owner) {
         return begin(user, type, location, inventory, before, owner, null, ConfigHandler.isFolia);
     }

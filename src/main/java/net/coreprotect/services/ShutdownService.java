@@ -90,6 +90,7 @@ public class ShutdownService {
                 if (runtime != null) {
                     runtime.runtimeFlags().setServerRunning(false);
                 }
+                Consumer.signalPriorityDataAvailable();
                 long nextAlertTime = System.currentTimeMillis() + ALERT_INTERVAL_MS;
 
                 if (wasActive && !Consumer.isPersistenceHalted()) {

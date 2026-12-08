@@ -5,10 +5,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.plugin.Plugin;
@@ -25,7 +27,9 @@ public final class RollbackSectionLoader implements AutoCloseable {
     private final Plugin plugin;
     private final boolean folia;
     private final Set<Pin> ownedPins = ConcurrentHashMap.newKeySet();
-    private final Map<ChunkPinKey, Pin> prefetchPins = new ConcurrentHashMap<>();
+    // Each reservation belongs to one prefetch generation. A release completes it with NOOP
+    // or closes its published pin; a late load can never take over a replacement reservation.
+    private final Map<ChunkPinKey, CompletableFuture<Pin>> prefetches = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public RollbackSectionLoader(Plugin plugin) {
@@ -65,38 +69,91 @@ public final class RollbackSectionLoader implements AutoCloseable {
             return Pin.NOOP;
         }
         ChunkPinKey key = new ChunkPinKey(world, chunkX, chunkZ);
-        Pin pin = prefetchPins.computeIfAbsent(key, ignored -> pin(world, chunkX, chunkZ));
+        CompletableFuture<Pin> reservation = new CompletableFuture<>();
+        CompletableFuture<Pin> existing = prefetches.putIfAbsent(key, reservation);
+        if (existing != null) {
+            return existing.getNow(Pin.NOOP);
+        }
         if (closed.get()) {
-            prefetchPins.remove(key, pin);
-            pin.close();
+            abandonPrefetch(key, reservation);
             return Pin.NOOP;
         }
-        if (PaperAdapter.ADAPTER != null) {
-            try {
-                PaperAdapter.ADAPTER.prefetchChunk(world, chunkX, chunkZ);
+        try {
+            if (!world.isChunkLoaded(chunkX, chunkZ) && PaperAdapter.ADAPTER != null) {
+                CompletableFuture<Chunk> load = null;
+                try {
+                    load = PaperAdapter.ADAPTER.prefetchChunkAsync(world, chunkX, chunkZ);
+                }
+                catch (RuntimeException | LinkageError ignored) {
+                    // Older adapters may not support async loading; fall back to pinning below.
+                }
+                if (load != null) {
+                    load.whenComplete((chunk, error) -> {
+                        if (error != null || chunk == null) {
+                            abandonPrefetch(key, reservation);
+                        }
+                        else {
+                            publishPrefetch(key, reservation, world, chunkX, chunkZ);
+                        }
+                    });
+                    return reservation.getNow(Pin.NOOP);
+                }
             }
-            catch (RuntimeException | LinkageError ignored) {
-                // Best-effort async chunk prefetch; synchronous chunk load remains fallback.
-            }
+            return publishPrefetch(key, reservation, world, chunkX, chunkZ);
         }
-        return pin;
+        catch (RuntimeException | Error e) {
+            abandonPrefetch(key, reservation);
+            throw e;
+        }
+    }
+
+    private Pin publishPrefetch(ChunkPinKey key, CompletableFuture<Pin> reservation, World world, int chunkX, int chunkZ) {
+        if (reservation.isDone()) {
+            return Pin.NOOP;
+        }
+        try {
+            Pin loaded = pin(world, chunkX, chunkZ);
+            if (reservation.complete(loaded)) {
+                return loaded;
+            }
+            loaded.close(); // releasePrefetch or close won the race.
+            return Pin.NOOP;
+        }
+        catch (RuntimeException | Error e) {
+            abandonPrefetch(key, reservation);
+            throw e;
+        }
+    }
+
+    private void abandonPrefetch(ChunkPinKey key, CompletableFuture<Pin> reservation) {
+        prefetches.remove(key, reservation);
+        releaseReservation(reservation);
+    }
+
+    private static void releaseReservation(CompletableFuture<Pin> reservation) {
+        if (reservation != null && !reservation.complete(Pin.NOOP)) {
+            reservation.getNow(Pin.NOOP).close();
+        }
+    }
+
+    public boolean isPrefetchInFlight(World world, int chunkX, int chunkZ) {
+        if (world == null || world.isChunkLoaded(chunkX, chunkZ)) {
+            return false;
+        }
+        CompletableFuture<Pin> reservation = prefetches.get(new ChunkPinKey(world, chunkX, chunkZ));
+        return reservation != null && !reservation.isDone();
     }
 
     public void releasePrefetch(World world, int chunkX, int chunkZ) {
-        if (world == null) {
-            return;
-        }
-        ChunkPinKey key = new ChunkPinKey(world, chunkX, chunkZ);
-        Pin pin = prefetchPins.remove(key);
-        if (pin != null) {
-            pin.close();
+        if (world != null) {
+            releaseReservation(prefetches.remove(new ChunkPinKey(world, chunkX, chunkZ)));
         }
     }
 
     @Override
     public void close() {
         closed.set(true);
-        prefetchPins.clear();
+        prefetches.forEach(this::abandonPrefetch);
         for (Pin pin : new ArrayList<>(ownedPins)) {
             pin.close();
         }
@@ -142,7 +199,12 @@ public final class RollbackSectionLoader implements AutoCloseable {
             return;
         }
         if (folia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
-            scheduleRegionTicketTask(world, chunkX, chunkZ, () -> safeAddTicket(world, chunkX, chunkZ));
+            scheduleRegionTicketTask(world, chunkX, chunkZ, () -> {
+                // Release/close may run on the owning thread before this scheduled add.
+                if (activePinCount(world, chunkX, chunkZ) > 0) {
+                    safeAddTicket(world, chunkX, chunkZ);
+                }
+            });
             return;
         }
         safeAddTicket(world, chunkX, chunkZ);

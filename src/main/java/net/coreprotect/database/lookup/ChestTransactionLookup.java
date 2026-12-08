@@ -125,26 +125,52 @@ public class ChestTransactionLookup {
             List<ChestRow> fetchedRows = null;
             boolean hasMore = false;
 
+            pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                    entitySpawnRowId, entityMinTime, null, doubleChestUnion, exact,
+                    worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
+                    safePage, safeLimit, prefix, type);
             if (type.isPostgreSQL()) {
-                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, existingMinTime, false)) {
-                    InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
-                            entitySpawnRowId, Long.valueOf(probeTime), doubleChestUnion, exact,
-                            worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
-                            safePage, safeLimit, prefix, type);
-                    FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
-                    if (probeResult.hasMore) {
-                        pageQuery = probePage;
-                        fetchedRows = probeResult.rows;
-                        hasMore = true;
-                        break;
+                if (safePage == 1) {
+                    String finalBaseTable = baseTable;
+                    String finalIndex = index;
+                    String finalOrder = order;
+                    String finalColumns = columns;
+                    boolean finalResolveItemMeta = resolveItemMeta;
+                    boolean finalExact = exact;
+                    Long finalEntityMinTime = entityMinTime;
+                    int finalX = x;
+                    int finalX2 = x2;
+                    int finalZ = z;
+                    int finalZ2 = z2;
+                    InspectorLookup.SlicePage<ChestRow> slicePage = InspectorLookup.fetchDisjointPageOne(
+                            time, existingMinTime, safeLimit, (minT, maxExcl, remaining) -> {
+                                Long sliceMin = minT > 0L ? Long.valueOf(minT) : finalEntityMinTime;
+                                Long sliceMax = maxExcl > 0L ? Long.valueOf(maxExcl) : null;
+                                InspectorLookup.PreparedPage sliceQuery = buildContainerPage(finalBaseTable, finalIndex, finalOrder, finalColumns, finalResolveItemMeta,
+                                        entitySpawnRowId, sliceMin, sliceMax, doubleChestUnion, finalExact,
+                                        worldId, l.getBlockX(), finalX, finalX2, y, l.getBlockZ(), finalZ, finalZ2,
+                                        1, remaining, prefix, type);
+                                FetchResult sliceRes = fetchChestRows(statement, sliceQuery, remaining);
+                                return new InspectorLookup.SlicePage<>(sliceRes.rows, sliceRes.hasMore);
+                            });
+                    fetchedRows = slicePage.rows();
+                    hasMore = slicePage.hasMore();
+                }
+                else {
+                    for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, existingMinTime, false)) {
+                        InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
+                                entitySpawnRowId, Long.valueOf(probeTime), null, doubleChestUnion, exact,
+                                worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
+                                safePage, safeLimit, prefix, type);
+                        FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
+                        if (probeResult.hasMore) {
+                            pageQuery = probePage;
+                            fetchedRows = probeResult.rows;
+                            hasMore = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (pageQuery == null) {
-                pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
-                        entitySpawnRowId, entityMinTime, doubleChestUnion, exact,
-                        worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
-                        safePage, safeLimit, prefix, type);
             }
 
             if (fetchedRows == null) {
@@ -299,8 +325,14 @@ public class ChestTransactionLookup {
     public static InspectorLookup.PreparedPage buildDoubleChestPage(String baseTable, int worldId,
             int x1, int x2, int y, int z1, int z2, Long minTime, String columns, String order,
             int page, int limit, TablePrefix prefix, DatabaseType type) {
-        LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x1, x1, y, z1, z1, true, minTime, type);
-        LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, type);
+        return buildDoubleChestPage(baseTable, worldId, x1, x2, y, z1, z2, minTime, null, columns, order, page, limit, prefix, type);
+    }
+
+    public static InspectorLookup.PreparedPage buildDoubleChestPage(String baseTable, int worldId,
+            int x1, int x2, int y, int z1, int z2, Long minTime, Long maxTimeExclusive, String columns, String order,
+            int page, int limit, TablePrefix prefix, DatabaseType type) {
+        LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x1, x1, y, z1, z1, true, minTime, maxTimeExclusive, type);
+        LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, maxTimeExclusive, type);
         return InspectorLookup.buildUnionPage(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 },
                 columns, order, true, type != null && type.isPostgreSQL(), page, limit, prefix, type);
     }
@@ -396,21 +428,21 @@ public class ChestTransactionLookup {
     }
 
     private static InspectorLookup.PreparedPage buildContainerPage(String baseTable, String index, String order,
-            String columns, boolean resolveItemMeta, Integer entitySpawnRowId, Long minTime,
+            String columns, boolean resolveItemMeta, Integer entitySpawnRowId, Long minTime, Long maxTimeExclusive,
             boolean doubleChestUnion, boolean exact, int worldId, int blockX, int x, int x2, int y,
             int blockZ, int z, int z2, int safePage, int safeLimit, TablePrefix prefix, DatabaseType type) {
         if (doubleChestUnion) {
-            return buildDoubleChestPage(baseTable, worldId, x, x2, y, z, z2, minTime, columns, order, safePage, safeLimit, prefix, type);
+            return buildDoubleChestPage(baseTable, worldId, x, x2, y, z, z2, minTime, maxTimeExclusive, columns, order, safePage, safeLimit, prefix, type);
         }
         LookupRaw.BoundSql where;
         if (entitySpawnRowId != null) {
-            where = buildEntityContainerWhere(entitySpawnRowId.intValue(), minTime);
+            where = buildEntityContainerWhere(entitySpawnRowId.intValue(), minTime, maxTimeExclusive);
         }
         else if (exact) {
-            where = buildSpatialWhere(baseTable, worldId, blockX, blockX, y, blockZ, blockZ, true, minTime, type);
+            where = buildSpatialWhere(baseTable, worldId, blockX, blockX, y, blockZ, blockZ, true, minTime, maxTimeExclusive, type);
         }
         else {
-            where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, type);
+            where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, maxTimeExclusive, type);
         }
         return InspectorLookup.buildPage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit, prefix, type);
     }

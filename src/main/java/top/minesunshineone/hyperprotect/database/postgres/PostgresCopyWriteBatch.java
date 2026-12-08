@@ -87,6 +87,10 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private record SkullRow(int rowId, long time, DeduplicationStore.SkullProfile profile) {}
     private final java.util.ArrayDeque<Integer> skullIds = new java.util.ArrayDeque<>();
     private final List<SkullRow> skullBuffer = new ArrayList<>();
+    private final String blockSequenceName;
+    private final String containerSequenceName;
+    private final String entityContainerSequenceName;
+    private final String itemSequenceName;
     private boolean inTransaction = false;
     private int savepointCounter = 0;
 
@@ -104,6 +108,10 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         this.connection = Objects.requireNonNull(connection, "connection");
         TablePrefix tables = TablePrefix.of(prefix);
         this.prefix = tables.raw();
+        this.blockSequenceName = PostgresHiLoSequence.sequenceName(this.prefix, "block");
+        this.containerSequenceName = PostgresHiLoSequence.sequenceName(this.prefix, "container");
+        this.entityContainerSequenceName = PostgresHiLoSequence.sequenceName(this.prefix, "entity_container");
+        this.itemSequenceName = PostgresHiLoSequence.sequenceName(this.prefix, "item");
         this.dictionary = Database.deduplicationStore().new WriteDictionary(connection, this.prefix);
         this.databaseType = Objects.requireNonNull(databaseType, "databaseType");
         this.hiLo = Objects.requireNonNull(hiLo, "hiLo");
@@ -211,7 +219,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addBlock(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
-        long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
+        long rowId = hiLo.nextId(connection, blockSequenceName);
         blockBuffer.add(new BlockRow(
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
@@ -234,7 +242,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public long allocateBlockRowId() throws Exception {
-        return hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "block"));
+        return hiLo.nextId(connection, blockSequenceName);
     }
 
     @Override
@@ -272,7 +280,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
-        long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "container"));
+        long rowId = hiLo.nextId(connection, containerSequenceName);
         containerBuffer.add(new ContainerRow(
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
@@ -283,7 +291,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addEntityContainer(int batchCount, int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
-        long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "entity_container"));
+        long rowId = hiLo.nextId(connection, entityContainerSequenceName);
         entityContainerBuffer.add(new EntityContainerRow(
                 rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
@@ -294,7 +302,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void addItem(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, byte[] data, int amount, int action, int rolledBack) throws Exception {
-        long rowId = hiLo.nextId(connection, PostgresHiLoSequence.sequenceName(prefix, "item"));
+        long rowId = hiLo.nextId(connection, itemSequenceName);
         itemBuffer.add(new ItemRow(
                 rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, smallint(action), smallint(rolledBack)));

@@ -44,7 +44,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 - **Binary `COPY` Batch Pipeline**: A lock-free MPSC queue (with bounded disk spill) batches events into PostgreSQL **Binary `COPY`** / `UNNEST` writes with Hi-Lo ID pre-allocation, eliminating per-row `INSERT` overhead and server tick spikes.
 - **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (12h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
 - **Deferred Joins & Base-Table Reads**: Lookup and inspector queries read base hypertables directly and defer `hp_item_meta_map` / `hp_rollback_state` joins to only the final page rows; `#rolledback` and container/sign restores reverse-drive directly from the tiny `hp_rollback_state` table.
-- **Millisecond Online Purges**: `/hp purge` drops expired chunks via TimescaleDB `drop_chunks` (per-chunk active-entity safe) or PG17 `DETACH PARTITION CONCURRENTLY`, replacing hours of table-locking `DELETE` scans.
+- **Millisecond Online Purges**: `/hp purge` drops expired chunks via TimescaleDB `drop_chunks` (per-chunk active-entity safe) or an atomic PostgreSQL 17 partition detach and drop, replacing hours of table-locking `DELETE` scans.
 
 ### Why It Saves Storage
 
@@ -63,7 +63,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 | **Write Pipeline** | Batched `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs |
 | **Rollback Writes** | In-place `UPDATE` on event rows | Append-only events + `hp_rollback_state` | Append-only events + `hp_rollback_state` (zero chunk rewrites) |
 | **NBT & Skull Storage** | Duplicated per row | LZ4 + SHA-256 deduplication dictionaries | LZ4 + SHA-256 deduplication dictionaries |
-| **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Instant `DETACH PARTITION CONCURRENTLY` | Instant per-chunk `drop_chunks` |
+| **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Atomic partition detach and drop | Instant per-chunk `drop_chunks` |
 
 ## Requirements & Quick Start
 
@@ -86,13 +86,19 @@ postgresql-username: hyperprotect
 postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 ```
 
-3. For **TimescaleDB**, enable the extension on your target database before first startup:
+3. **Automatic Extension Setup (Zero Manual DDL)**:
+   - On startup, HyperProtect automatically attempts to enable `timescaledb` (when `database-type: timescaledb` is configured and tables are not already natively partitioned) and `pg_trgm` (for fast chat/command substring lookups).
+   - If you use a **least-privilege (non-superuser)** database role, simply run the following once as a database admin before first startup:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE EXTENSION IF NOT EXISTS pg_trgm; -- optional: accelerates chat/command text search
 ```
 
-**Upgrading an existing PostgreSQL or TimescaleDB database to 26.12.5:** Schedule the first startup in a maintenance window. It scans the event tables once to recover legacy rollback flags and rebuilds managed event indexes that lack the row ID sort key when index creation is enabled. Do not delete the `<prefix>schema_migrations` ledger: replaying the backfill can undo later restores. On hypertables with compressed chunks, the old indexes remain usable; the startup log prints the rebuild SQL to run during maintenance.
+4. **Optional off-peak index maintenance**:
+   - Startup and reload leave heavy indexes on already compressed hypertables unchanged by default. Skipping these upgrades does not change the audit data or prevent normal use. Do not delete `<prefix>schema_migrations`.
+   - During a maintenance window set `timescaledb-index-maintenance: true` and run `/hp reload` (or restart). The worker checks the **active** database/schema/prefix for missing and legacy indexes. Index DDL may block writes; the lock timeout is 5 seconds and the per-statement timeout is 60 seconds. Inspect warnings, then set the option back to `false` and reload to prevent future runs.
+   - Requires TimescaleDB ≥ 2.18 and verified, sufficient lock capacity. If a check or build fails, correct the cause and repeat during a maintenance window; an existing native PG17 partition layout stays native.
 
 ## Commands & Inspector
 

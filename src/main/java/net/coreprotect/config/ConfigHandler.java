@@ -78,6 +78,7 @@ import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.RelationalConsumerWriteBatch;
 import net.coreprotect.database.RelationalDatabaseLock;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import net.coreprotect.database.statement.UserStatement;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
@@ -2218,6 +2219,14 @@ public class ConfigHandler {
         return stack != null && !stack.isEmpty();
     }
 
+    public static boolean hasStagedBlockDataOrMaterialInActiveTransaction() {
+        ActiveMappingTransaction activeTx = currentMappingTransaction();
+        if (activeTx == null) {
+            return false;
+        }
+        return activeTx.hasStagedBlockDataOrMaterial();
+    }
+
     public static synchronized ActiveMappingTransaction pushMappingTransaction(
             RelationalConsumerWriteBatch batch,
             DatabaseMappingCache.TransactionStaging staging,
@@ -2565,6 +2574,12 @@ public class ConfigHandler {
         private void stageData(String table, String dataHash, int id, String value) {
             staging.putData(ConfigHandler.prefix, table, dataHash, id, value);
             stagedEntries.add(new StagedMappingEntry(ReferenceKind.BLOCK_DATA, id, value));
+        }
+
+        private boolean hasStagedBlockDataOrMaterial() {
+            return !stagedEntries.isEmpty()
+                    || stagedMaxima.containsKey(ReferenceKind.BLOCK_DATA)
+                    || stagedMaxima.containsKey(ReferenceKind.MATERIAL);
         }
     }
 
@@ -3123,6 +3138,7 @@ public class ConfigHandler {
     public static boolean performInitialization(boolean startup) {
         boolean databaseCutoverStarted = false;
         ServerStateSnapshot snapshot;
+        ReloadSnapshot preReloadSnapshot = (!startup) ? captureReloadSnapshot() : null;
         try {
             boolean automaticRecovery = !startup && CoreProtectRuntime.isAutomaticRecoveryInitializationActive();
             if (automaticRecovery) {
@@ -3141,13 +3157,34 @@ public class ConfigHandler {
                 applyLoadedConfig();
             }
 
-            databaseCutoverStarted = true;
-            if (!startup) {
-                CoreProtectRuntime.active().markReloadDatabaseCutover();
+            // C10: On /hp reload, if database connection/pool/prefix/engine settings are unchanged
+            // and existing HikariCP pools + advisory lock are healthy, reuse pools and skip ~190-RTT
+            // schema initialization.
+            boolean canReuseDatabase = !startup && !automaticRecovery
+                    && preReloadSnapshot != null
+                    && preReloadSnapshot.sameDatabaseConnection(captureReloadSnapshot())
+                    && canReuseHealthyDatabasePools();
+            if (canReuseDatabase) {
+                if (databaseType.isTimescaleDB()) {
+                    // Pool identity excludes compression policy. Reconcile idempotently even on retry
+                    // after a failed reload, when the in-memory config already has the new value.
+                    try (Connection connection = Database.getConnection(true, 0)) {
+                        if (connection == null) {
+                            throw new SQLException("Cannot reconcile TimescaleDB compression policy during reload");
+                        }
+                        PostgresSchema.refreshHotWindow(connection, prefix, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
+                    }
+                }
             }
-            if (!loadDatabase(startup, true)) {
-                cleanupFailedInitialization(startup);
-                return false;
+            else {
+                databaseCutoverStarted = true;
+                if (!startup) {
+                    CoreProtectRuntime.active().markReloadDatabaseCutover();
+                }
+                if (!loadDatabase(startup, true)) {
+                    cleanupFailedInitialization(startup);
+                    return false;
+                }
             }
 
             if (startup) {
@@ -3453,6 +3490,7 @@ public class ConfigHandler {
         private final String postgresUsername;
         private final String postgresPassword;
         private final String postgresSslMode;
+        private final boolean postgresAsyncCommit;
         private final int maximumPoolSize;
         private final String tablePrefix;
         private final boolean databaseLockEnabled;
@@ -3463,6 +3501,18 @@ public class ConfigHandler {
                 String postgresHost, int postgresPort, String postgresDatabase, String postgresSchema,
                 String postgresUsername, String postgresPassword, String postgresSslMode,
                 int maximumPoolSize, String tablePrefix, boolean databaseLockEnabled) {
+            this(databaseType, mysqlHost, mysqlPort, mysqlDatabase, mysqlUsername, mysqlPassword,
+                    mysqlUseSsl, mysqlAllowPublicKeyRetrieval, postgresHost, postgresPort, postgresDatabase,
+                    postgresSchema, postgresUsername, postgresPassword, postgresSslMode,
+                    ConfigHandler.postgresAsyncCommit, maximumPoolSize, tablePrefix, databaseLockEnabled);
+        }
+
+        public ReloadSnapshot(DatabaseType databaseType,
+                String mysqlHost, int mysqlPort, String mysqlDatabase, String mysqlUsername, String mysqlPassword,
+                boolean mysqlUseSsl, boolean mysqlAllowPublicKeyRetrieval,
+                String postgresHost, int postgresPort, String postgresDatabase, String postgresSchema,
+                String postgresUsername, String postgresPassword, String postgresSslMode,
+                boolean postgresAsyncCommit, int maximumPoolSize, String tablePrefix, boolean databaseLockEnabled) {
             this.databaseType = databaseType;
             this.mysqlHost = mysqlHost;
             this.mysqlPort = mysqlPort;
@@ -3478,9 +3528,35 @@ public class ConfigHandler {
             this.postgresUsername = postgresUsername;
             this.postgresPassword = postgresPassword;
             this.postgresSslMode = postgresSslMode;
+            this.postgresAsyncCommit = postgresAsyncCommit;
             this.maximumPoolSize = maximumPoolSize;
             this.tablePrefix = tablePrefix;
             this.databaseLockEnabled = databaseLockEnabled;
+        }
+
+        public boolean sameDatabaseConnection(ReloadSnapshot other) {
+            if (other == null) {
+                return false;
+            }
+            return databaseType == other.databaseType
+                    && Objects.equals(mysqlHost, other.mysqlHost)
+                    && mysqlPort == other.mysqlPort
+                    && Objects.equals(mysqlDatabase, other.mysqlDatabase)
+                    && Objects.equals(mysqlUsername, other.mysqlUsername)
+                    && Objects.equals(mysqlPassword, other.mysqlPassword)
+                    && mysqlUseSsl == other.mysqlUseSsl
+                    && mysqlAllowPublicKeyRetrieval == other.mysqlAllowPublicKeyRetrieval
+                    && Objects.equals(postgresHost, other.postgresHost)
+                    && postgresPort == other.postgresPort
+                    && Objects.equals(postgresDatabase, other.postgresDatabase)
+                    && Objects.equals(postgresSchema, other.postgresSchema)
+                    && Objects.equals(postgresUsername, other.postgresUsername)
+                    && Objects.equals(postgresPassword, other.postgresPassword)
+                    && Objects.equals(postgresSslMode, other.postgresSslMode)
+                    && postgresAsyncCommit == other.postgresAsyncCommit
+                    && maximumPoolSize == other.maximumPoolSize
+                    && Objects.equals(tablePrefix, other.tablePrefix)
+                    && databaseLockEnabled == other.databaseLockEnabled;
         }
 
         public DatabaseType databaseType() {
@@ -3556,6 +3632,26 @@ public class ConfigHandler {
         }
     }
 
+    private static boolean canReuseHealthyDatabasePools() {
+        if (!ConfigHandler.databaseReachable || ConfigHandler.databaseType == null) {
+            return false;
+        }
+        HikariDataSource writePool = ConfigHandler.hikariDataSource;
+        HikariDataSource readPool = ConfigHandler.readOnlyHikariDataSource;
+        if (writePool == null || writePool.isClosed() || readPool == null || readPool.isClosed()) {
+            return false;
+        }
+        try {
+            if (Database.hasIncompleteMigrationMarker() || Database.isRelationalLockLost()) {
+                return false;
+            }
+        }
+        catch (SQLException ignored) {
+            return false;
+        }
+        return true;
+    }
+
     public static ReloadSnapshot captureReloadSnapshot() {
         Config global = Config.getGlobal();
         return new ReloadSnapshot(
@@ -3574,6 +3670,7 @@ public class ConfigHandler {
                 ConfigHandler.postgresUsername,
                 ConfigHandler.postgresPassword,
                 ConfigHandler.postgresSslMode,
+                ConfigHandler.postgresAsyncCommit,
                 ConfigHandler.maximumPoolSize,
                 ConfigHandler.prefix,
                 global == null || global.DATABASE_LOCK);

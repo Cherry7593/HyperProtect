@@ -1968,6 +1968,7 @@ public final class CoreProtectRuntime {
             resumePersistence = true;
             Consumer.endDatabaseReload(true);
             endedReload = true;
+            Database.scheduleDeferredPostgresUpgradesIfNeeded();
             if (beforeCompletionOutput != null) {
                 beforeCompletionOutput.run();
             }
@@ -2006,6 +2007,7 @@ public final class CoreProtectRuntime {
             return ReloadOutcome.busy(mapStartResultPhrase(startResult));
         }
 
+        ReloadOutcome outcome;
         try (OperationClaim claim = claimOutcome.claim()) {
             reloadExecutionLock.lock();
             try {
@@ -2027,11 +2029,9 @@ public final class CoreProtectRuntime {
                     return executeBackendReload(claim, backend, previousSnapshot, forceReopen, expectedFenceGeneration, automaticRecovery);
                 }
 
-                if (forceReopen) {
-                    return forceDatabaseReopenWithLegacyConfig(claim, previousSnapshot, expectedFenceGeneration, automaticRecovery);
-                }
-
-                return executeLegacyReload(claim, sender);
+                outcome = forceReopen
+                        ? forceDatabaseReopenWithLegacyConfig(claim, previousSnapshot, expectedFenceGeneration, automaticRecovery)
+                        : executeLegacyReload(claim, sender);
             }
             finally {
                 reloadExecutionLock.unlock();
@@ -2046,6 +2046,11 @@ public final class CoreProtectRuntime {
             }
             return ReloadOutcome.failure(Phrase.RELOAD_FAILED, e);
         }
+        if (outcome.result() == ReloadResult.SUCCESS && syncLegacyGlobals) {
+            // The claim and write lock are released: the worker can now open the activated target.
+            Database.scheduleDeferredPostgresUpgradesIfNeeded();
+        }
+        return outcome;
     }
 
     private ReloadOutcome executeLegacyReload(OperationClaim claim, CommandSender sender) {

@@ -5,14 +5,18 @@ import java.util.UUID;
 
 public final class ConsumerRecord implements BatchEntry {
 
-    private final UUID storageToken;
+    private volatile UUID storageToken;
     private final int id;
     private final Object[] data;
     private final String[] user;
     private final Object object;
 
     public ConsumerRecord(int id, Object[] data, String[] user, Object object) {
-        this(UUID.randomUUID(), id, data, user, object);
+        this.storageToken = null;
+        this.id = id;
+        this.data = data;
+        this.user = user;
+        this.object = object;
     }
 
     public ConsumerRecord(UUID storageToken, int id, Object[] data, String[] user, Object object) {
@@ -23,9 +27,22 @@ public final class ConsumerRecord implements BatchEntry {
         this.object = object;
     }
 
+    private ConsumerRecord(UUID storageToken, int id, Object[] data, String[] user, Object object, boolean allowNullToken) {
+        this.storageToken = allowNullToken ? storageToken : Objects.requireNonNull(storageToken, "storageToken");
+        this.id = id;
+        this.data = data;
+        this.user = user;
+        this.object = object;
+    }
+
     @Override
     public UUID storageToken() {
-        return storageToken;
+        UUID token = this.storageToken;
+        if (token == null) {
+            token = UUID.randomUUID();
+            this.storageToken = token;
+        }
+        return token;
     }
 
     public int id() {
@@ -67,6 +84,6 @@ public final class ConsumerRecord implements BatchEntry {
         if (Objects.equals(object, nextObject)) {
             return this;
         }
-        return new ConsumerRecord(storageToken, id, data, user, nextObject);
+        return new ConsumerRecord(storageToken, id, data, user, nextObject, true);
     }
 }

@@ -530,6 +530,9 @@ public final class MysqlToPostgresMigrator {
                 read.setLong(1, lastId);
                 read.setInt(2, batchSize);
                 int count = 0;
+                List<Integer> skullRowIds = new ArrayList<>(batchSize);
+                List<Long> skullTimes = new ArrayList<>(batchSize);
+                List<DeduplicationStore.SkullProfile> skullProfiles = new ArrayList<>(batchSize);
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         int id = rs.getInt(1);
@@ -537,15 +540,22 @@ public final class MysqlToPostgresMigrator {
                         String owner = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
                         String skinStr = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
                         byte[] skinRaw = skinStr == null || skinStr.isEmpty() ? null : skinStr.getBytes(StandardCharsets.UTF_8);
-                        int profileId = dedup.resolveSkullProfileId(pg, dst, owner, skinRaw);
-                        write.setInt(1, id);
-                        write.setLong(2, rs.getLong(2));
-                        write.setInt(3, profileId);
-                        write.addBatch();
+                        skullRowIds.add(id);
+                        skullTimes.add(rs.getLong(2));
+                        skullProfiles.add(new DeduplicationStore.SkullProfile(owner, skinRaw));
                         count++;
                     }
                 }
                 if (count == 0) break;
+                DeduplicationStore.WriteDictionary dict = dedup.new WriteDictionary(pg, dst);
+                Integer[] profileIds = dict.profileIds(skullProfiles.toArray(DeduplicationStore.SkullProfile[]::new));
+                dict.finished(true);
+                for (int i = 0; i < count; i++) {
+                    write.setInt(1, skullRowIds.get(i));
+                    write.setLong(2, skullTimes.get(i));
+                    write.setInt(3, profileIds[i]);
+                    write.addBatch();
+                }
                 write.executeBatch();
                 MIGRATED_ROWS.addAndGet(count);
                 saveCheckpoint(cp, cpFile, "skull", lastId);
@@ -589,7 +599,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
-                List<Long> metaIds = new ArrayList<>(options.batchSize());
+                List<byte[]> rawMetas = new ArrayList<>(options.batchSize());
                 List<byte[]> blockDatas = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
                 List<Long> rbRowIds = new ArrayList<>();
@@ -613,7 +623,6 @@ public final class MysqlToPostgresMigrator {
                         if (time < minT) minT = time;
                         if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(10);
-                        Long metaId = (meta == null || meta.length == 0) ? null : dedup.resolveItemMetaId(pg, dst, meta);
 
                         rowIds.add(rowId);
                         times.add(time);
@@ -624,7 +633,7 @@ public final class MysqlToPostgresMigrator {
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
-                        metaIds.add(metaId);
+                        rawMetas.add((meta == null || meta.length == 0) ? null : meta);
                         blockDatas.add(rs.getBytes(11));
                         actions.add(rs.getShort(12));
                         collectRollbackState(rowId, time, rs.getShort(13), rbRowIds, rbTimes, rbStates);
@@ -632,6 +641,7 @@ public final class MysqlToPostgresMigrator {
                 }
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
+                    Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
                     ensureNativePartitions(pg, dst, "block", isTimescale, minT, maxT);
                     bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
@@ -642,7 +652,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 10, "bigint", metaIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, 10, "bigint", metaIds);
                     bindUnnest(pg, write, 11, "bytea", blockDatas.toArray(byte[][]::new));
                     bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
                     write.executeUpdate();
@@ -691,7 +701,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
-                List<Long> metaIds = new ArrayList<>(options.batchSize());
+                List<byte[]> rawMetas = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
                 List<Long> rbRowIds = new ArrayList<>();
                 List<Long> rbTimes = new ArrayList<>();
@@ -714,7 +724,6 @@ public final class MysqlToPostgresMigrator {
                         if (time < minT) minT = time;
                         if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(11);
-                        Long metaId = (meta == null || meta.length == 0) ? null : dedup.resolveItemMetaId(pg, dst, meta);
 
                         rowIds.add(rowId);
                         times.add(time);
@@ -726,13 +735,14 @@ public final class MysqlToPostgresMigrator {
                         types.add(rs.getInt(8));
                         datas.add(rs.getInt(9));
                         amounts.add(rs.getInt(10));
-                        metaIds.add(metaId);
+                        rawMetas.add((meta == null || meta.length == 0) ? null : meta);
                         actions.add(rs.getShort(12));
                         collectRollbackState(rowId, time, rs.getShort(13), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
+                    Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
                     ensureNativePartitions(pg, dst, "container", isTimescale, minT, maxT);
                     bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
@@ -744,7 +754,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
                     bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 11, "bigint", metaIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, 11, "bigint", metaIds);
                     bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
                     write.executeUpdate();
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_CONTAINER, rbRowIds, rbTimes, rbStates);
@@ -793,7 +803,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> types = new ArrayList<>(options.batchSize());
                 List<Integer> datas = new ArrayList<>(options.batchSize());
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
-                List<Long> metaIds = new ArrayList<>(options.batchSize());
+                List<byte[]> rawMetas = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
                 List<Long> rbRowIds = new ArrayList<>();
                 List<Long> rbTimes = new ArrayList<>();
@@ -816,7 +826,6 @@ public final class MysqlToPostgresMigrator {
                         if (time < minT) minT = time;
                         if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(12);
-                        Long metaId = (meta == null || meta.length == 0) ? null : dedup.resolveItemMetaId(pg, dst, meta);
 
                         rowIds.add(rowId);
                         times.add(time);
@@ -829,13 +838,14 @@ public final class MysqlToPostgresMigrator {
                         types.add(rs.getInt(9));
                         datas.add(rs.getInt(10));
                         amounts.add(rs.getInt(11));
-                        metaIds.add(metaId);
+                        rawMetas.add((meta == null || meta.length == 0) ? null : meta);
                         actions.add(rs.getShort(13));
                         collectRollbackState(rowId, time, rs.getShort(14), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
+                    Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
                     ensureNativePartitions(pg, dst, "entity_container", isTimescale, minT, maxT);
                     bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
@@ -848,7 +858,7 @@ public final class MysqlToPostgresMigrator {
                     bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
                     bindUnnest(pg, write, 10, "int4", datas.toArray(Integer[]::new));
                     bindUnnest(pg, write, 11, "int4", amounts.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 12, "bigint", metaIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, 12, "bigint", metaIds);
                     bindUnnest(pg, write, 13, "int2", actions.toArray(Short[]::new));
                     write.executeUpdate();
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ENTITY_CONTAINER, rbRowIds, rbTimes, rbStates);
@@ -894,7 +904,7 @@ public final class MysqlToPostgresMigrator {
                 List<Integer> ys = new ArrayList<>(options.batchSize());
                 List<Integer> zs = new ArrayList<>(options.batchSize());
                 List<Integer> types = new ArrayList<>(options.batchSize());
-                List<Long> metaIds = new ArrayList<>(options.batchSize());
+                List<byte[]> rawMetas = new ArrayList<>(options.batchSize());
                 List<Integer> amounts = new ArrayList<>(options.batchSize());
                 List<Short> actions = new ArrayList<>(options.batchSize());
                 List<Long> rbRowIds = new ArrayList<>();
@@ -918,7 +928,6 @@ public final class MysqlToPostgresMigrator {
                         if (time < minT) minT = time;
                         if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(9);
-                        Long metaId = (meta == null || meta.length == 0) ? null : dedup.resolveItemMetaId(pg, dst, meta);
 
                         rowIds.add(rowId);
                         times.add(time);
@@ -928,7 +937,7 @@ public final class MysqlToPostgresMigrator {
                         ys.add(rs.getInt(6));
                         zs.add(rs.getInt(7));
                         types.add(rs.getInt(8));
-                        metaIds.add(metaId);
+                        rawMetas.add((meta == null || meta.length == 0) ? null : meta);
                         amounts.add(rs.getInt(10));
                         actions.add(rs.getShort(11));
                         collectRollbackState(rowId, time, rs.getShort(12), rbRowIds, rbTimes, rbStates);
@@ -936,6 +945,7 @@ public final class MysqlToPostgresMigrator {
                 }
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
+                    Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
                     ensureNativePartitions(pg, dst, "item", isTimescale, minT, maxT);
                     bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
                     bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
@@ -945,7 +955,7 @@ public final class MysqlToPostgresMigrator {
                     bindYUnnest(pg, write, 6, dst, "item", ys);
                     bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
                     bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 9, "bigint", metaIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, 9, "bigint", metaIds);
                     bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
                     bindUnnest(pg, write, 11, "int2", actions.toArray(Short[]::new));
                     write.executeUpdate();
@@ -1352,6 +1362,24 @@ public final class MysqlToPostgresMigrator {
             }
         }
         PostgresCopyWriteBatch.sharedHiLo().reset();
+    }
+
+    private static Long[] resolveItemMetaIdsBatch(
+            Connection pg, String dst, DeduplicationStore dedup, List<byte[]> rawMetas) throws SQLException {
+        boolean anyMeta = false;
+        for (byte[] meta : rawMetas) {
+            if (meta != null) {
+                anyMeta = true;
+                break;
+            }
+        }
+        if (!anyMeta) {
+            return new Long[rawMetas.size()];
+        }
+        DeduplicationStore.WriteDictionary dict = dedup.new WriteDictionary(pg, dst);
+        Long[] resolved = dict.itemIds(rawMetas.toArray(byte[][]::new));
+        dict.finished(true);
+        return resolved;
     }
 
     static void ensureNativePartitions(Connection pg, String dst, String table, boolean isTimescale, long minEpoch, long maxEpoch) throws SQLException {

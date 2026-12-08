@@ -66,6 +66,9 @@ import net.coreprotect.utility.WorldUtils;
 public class Rollback extends RollbackUtil {
 
     static final long FOLIA_SLICE_BUDGET_NANOS = 6_000_000L;
+    // Share the ceiling across simultaneous rollback commands as well as buckets of one command.
+    private static final Map<Thread, FoliaRegionTickBudget> FOLIA_TICK_BUDGETS =
+            Collections.synchronizedMap(new java.util.WeakHashMap<>());
     private static final long ROLLBACK_BATCH_BUDGET_BASELINE_NANOS = 12_000_000L;
     public static final long ROLLBACK_BATCH_BUDGET_FLOOR_NANOS = 6_000_000L;
     private static final long ROLLBACK_BATCH_BUDGET_CEILING_NANOS = 50_000_000L;
@@ -563,6 +566,8 @@ public class Rollback extends RollbackUtil {
         }
 
         List<CompletableFuture<Boolean>> regionFutures = new ArrayList<>(regionBuckets.size());
+        // C5: Share a single 6ms per-tick budget across all buckets executing on the same Folia region thread
+        // (Folia dynamically merges nearby active 32x32 regions, so per-bucket budgets can otherwise stack to N * 6ms).
         for (List<FoliaChunkWork> bucketWork : regionBuckets.values()) {
             FoliaRollbackBatchState bucketState = new FoliaRollbackBatchState(bucketWork, totalChunks, completedChunks);
             CompletableFuture<Boolean> regionFuture = new CompletableFuture<>();
@@ -594,27 +599,51 @@ public class Rollback extends RollbackUtil {
                 return;
             }
             try {
-                // Global average tick time is not a budget for the region executing this slice.
-                long batchBudget = FOLIA_SLICE_BUDGET_NANOS;
-                long batchStart = System.nanoTime();
-                long deadline = batchStart + batchBudget;
-                do {
-                    FoliaChunkWork work = batchState.peek();
-                    RollbackProcessor.ChunkSliceResult sliceResult = processChunkWorldSlice(work.chunkX, work.chunkZ, work.chunkKey, work.worldId, work.blockList, work.itemList, rollbackType, preview, userString, user, work.world, inventoryRollback, blockDataCache, entitySpawnContext, sectionLoader, diagnostics, deadline);
-                    if (sliceResult == RollbackProcessor.ChunkSliceResult.FAILED) {
-                        completion.complete(false);
-                        return;
-                    }
-                    if (sliceResult == RollbackProcessor.ChunkSliceResult.YIELDED) {
-                        break;
-                    }
-                    batchState.next();
-                    if (work.lastWorldForChunk) {
-                        int count = batchState.sharedChunkCount.incrementAndGet();
-                        completeChunk(count, batchState.totalChunks, verbose, user, preview, actionList);
-                    }
+                // C5: Share the 6ms per-tick ceiling across all buckets running on this Folia region thread.
+                long now = System.nanoTime();
+                FoliaRegionTickBudget regionBudget = FOLIA_TICK_BUDGETS.computeIfAbsent(
+                        Thread.currentThread(), ignored -> new FoliaRegionTickBudget());
+                // Folia implements Bukkit.getCurrentTick() using the current region's tick counter.
+                long remainingBudget = regionBudget.remainingBudgetNanos(Bukkit.getCurrentTick(), firstWork.world, firstWork.chunkX, firstWork.chunkZ, FOLIA_SLICE_BUDGET_NANOS);
+                if (remainingBudget <= 0L) {
+                    scheduleFoliaRegionChain(batchState, completion, worldBatch, sectionLoader, rollbackType, preview, userString, user, inventoryRollback, verbose, actionList, blockDataCache, entitySpawnContext, diagnostics, 1);
+                    return;
                 }
-                while (canContinueFoliaBatch(batchState, batchStart, batchBudget, worldBatch));
+                long batchStart = now;
+                long deadline = batchStart + remainingBudget;
+                try {
+                    prefetchUpcomingFoliaChunks(batchState, inventoryRollback, sectionLoader, deadline);
+                    do {
+                        FoliaChunkWork work = batchState.peek();
+                        if (!inventoryRollback && sectionLoader != null
+                                && sectionLoader.isPrefetchInFlight(work.world, work.chunkX, work.chunkZ)
+                                && batchState.chunkWaitTicks < MAX_ASYNC_CHUNK_WAIT_TICKS) {
+                            batchState.chunkWaitTicks++;
+                            break;
+                        }
+                        batchState.chunkWaitTicks = 0;
+                        RollbackProcessor.ChunkSliceResult sliceResult = processChunkWorldSlice(work.chunkX, work.chunkZ, work.chunkKey, work.worldId, work.blockList, work.itemList, rollbackType, preview, userString, user, work.world, inventoryRollback, blockDataCache, entitySpawnContext, sectionLoader, diagnostics, deadline);
+                        if (sliceResult == RollbackProcessor.ChunkSliceResult.FAILED) {
+                            completion.complete(false);
+                            return;
+                        }
+                        if (sliceResult == RollbackProcessor.ChunkSliceResult.YIELDED) {
+                            break;
+                        }
+                        if (sectionLoader != null) {
+                            sectionLoader.releasePrefetch(work.world, work.chunkX, work.chunkZ);
+                        }
+                        batchState.next();
+                        if (work.lastWorldForChunk) {
+                            int count = batchState.sharedChunkCount.incrementAndGet();
+                            completeChunk(count, batchState.totalChunks, verbose, user, preview, actionList);
+                        }
+                    }
+                    while (canContinueFoliaBatch(batchState, batchStart, remainingBudget, worldBatch));
+                }
+                finally {
+                    regionBudget.recordSpent(System.nanoTime() - batchStart);
+                }
 
                 if (entitySpawnContext.isCancelled() || (worldBatch != null && !worldBatch.canRun())) {
                     completion.complete(false);
@@ -702,9 +731,18 @@ public class Rollback extends RollbackUtil {
                 long batchBudget = adaptiveBatchBudgetNanos();
                 long batchStart = System.nanoTime();
                 long deadline = batchStart + batchBudget;
+                boolean waitingOnAsyncChunk = false;
                 do {
-                    prefetchUpcomingChunks(batchState, worldMap, dataList, itemDataList, entitySpawnContext, inventoryRollback, sectionLoader);
+                    prefetchUpcomingChunks(batchState, worldMap, dataList, itemDataList, entitySpawnContext, inventoryRollback, sectionLoader, deadline);
                     Entry<Long, Integer> entry = batchState.peek();
+                    if (!inventoryRollback && sectionLoader != null
+                            && isEntryPrefetchInFlight(entry, worldMap, dataList, itemDataList, entitySpawnContext, sectionLoader)
+                            && batchState.chunkWaitTicks < MAX_ASYNC_CHUNK_WAIT_TICKS) {
+                        batchState.chunkWaitTicks++;
+                        waitingOnAsyncChunk = true;
+                        break;
+                    }
+                    batchState.chunkWaitTicks = 0;
                     RollbackProcessor.ChunkSliceResult sliceResult = processChunkEntrySlice(entry, worldMap, dataList, itemDataList, rollbackType, preview, userString, user, inventoryRollback, blockDataCache, entitySpawnContext, sectionLoader, diagnostics, deadline);
                     if (sliceResult == RollbackProcessor.ChunkSliceResult.FAILED) {
                         completion.complete(false);
@@ -726,7 +764,7 @@ public class Rollback extends RollbackUtil {
                 }
                 if (batchState.hasNext()) {
                     batchState.nanosSinceTickYield += (System.nanoTime() - batchStart);
-                    int nextDelay = 0;
+                    int nextDelay = waitingOnAsyncChunk ? 1 : 0;
                     if (batchState.nanosSinceTickYield >= ROLLBACK_BATCH_TICK_YIELD_NANOS) {
                         batchState.nanosSinceTickYield = 0;
                         nextDelay = 1;
@@ -878,13 +916,50 @@ public class Rollback extends RollbackUtil {
         return RollbackProcessor.ChunkSliceResult.COMPLETED;
     }
 
-    private static void prefetchUpcomingChunks(RollbackBatchState batchState, HashMap<Integer, World> worldMap, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> dataList, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> itemDataList, EntitySpawnRollbackHandler.Context entitySpawnContext, boolean inventoryRollback, RollbackSectionLoader sectionLoader) {
+    private static final int MAX_ASYNC_CHUNK_WAIT_TICKS = 40;
+
+    private static boolean isEntryPrefetchInFlight(Entry<Long, Integer> entry, HashMap<Integer, World> worldMap, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> dataList, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> itemDataList, EntitySpawnRollbackHandler.Context entitySpawnContext, RollbackSectionLoader sectionLoader) {
+        int chunkX = getChunkX(entry);
+        int chunkZ = getChunkZ(entry);
+        for (Entry<Integer, World> worldEntry : worldMap.entrySet()) {
+            int worldId = worldEntry.getKey();
+            if (!hasChunkWork(worldId, entry.getKey(), dataList, itemDataList, entitySpawnContext)) {
+                continue;
+            }
+            if (sectionLoader.isPrefetchInFlight(worldEntry.getValue(), chunkX, chunkZ)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void prefetchUpcomingFoliaChunks(FoliaRollbackBatchState batchState, boolean inventoryRollback, RollbackSectionLoader sectionLoader, long deadlineNanos) {
+        if (inventoryRollback || sectionLoader == null) {
+            return;
+        }
+        int prefetchLimit = Math.min(batchState.index + CHUNK_PREFETCH_DISTANCE, batchState.work.size());
+        while (batchState.prefetchIndex < prefetchLimit) {
+            if (batchState.prefetchIndex > batchState.index && System.nanoTime() >= deadlineNanos) {
+                break;
+            }
+            FoliaChunkWork work = batchState.work.get(batchState.prefetchIndex);
+            if (work.world != null) {
+                sectionLoader.prefetchAndPin(work.world, work.chunkX, work.chunkZ);
+            }
+            batchState.prefetchIndex++;
+        }
+    }
+
+    private static void prefetchUpcomingChunks(RollbackBatchState batchState, HashMap<Integer, World> worldMap, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> dataList, HashMap<Integer, HashMap<Long, ArrayList<Object[]>>> itemDataList, EntitySpawnRollbackHandler.Context entitySpawnContext, boolean inventoryRollback, RollbackSectionLoader sectionLoader, long deadlineNanos) {
         if (inventoryRollback) {
             return;
         }
 
         int prefetchLimit = Math.min(batchState.index + CHUNK_PREFETCH_DISTANCE, batchState.totalChunks());
         while (batchState.prefetchIndex < prefetchLimit) {
+            if (batchState.prefetchIndex > batchState.index && System.nanoTime() >= deadlineNanos) {
+                break;
+            }
             Entry<Long, Integer> entry = batchState.sortedChunks.get(batchState.prefetchIndex);
             int chunkX = getChunkX(entry);
             int chunkZ = getChunkZ(entry);
@@ -1030,6 +1105,7 @@ public class Rollback extends RollbackUtil {
         private final List<Entry<Long, Integer>> sortedChunks;
         private int index = 0;
         private int prefetchIndex = 0;
+        private int chunkWaitTicks = 0;
         private long nanosSinceTickYield = 0L;
         private volatile int chunkCount = 0;
 
@@ -1054,11 +1130,40 @@ public class Rollback extends RollbackUtil {
         }
     }
 
+    static final class FoliaRegionTickBudget {
+        private int tick;
+        private java.util.UUID anchorWorldId;
+        private int anchorX, anchorZ;
+        private long spentNanos;
+
+        long remainingBudgetNanos(int currentTick, World world, int chunkX, int chunkZ, long ceilingNanos) {
+            // A worker may tick multiple regions with coincident local tick numbers. Reuse its budget
+            // only when the previous anchor still belongs to this region in the same tick.
+            if (anchorWorldId == null || !anchorWorldId.equals(world.getUID()) || currentTick != tick
+                    || !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, anchorX, anchorZ)) {
+                tick = currentTick;
+                anchorWorldId = world.getUID();
+                anchorX = chunkX;
+                anchorZ = chunkZ;
+                spentNanos = 0L;
+            }
+            return Math.max(0L, ceilingNanos - spentNanos);
+        }
+
+        void recordSpent(long elapsedNanos) {
+            if (elapsedNanos > 0L) {
+                spentNanos += elapsedNanos;
+            }
+        }
+    }
+
     private static final class FoliaRollbackBatchState {
         private final List<FoliaChunkWork> work;
         private final int totalChunks;
         private final AtomicInteger sharedChunkCount;
         private int index = 0;
+        private int prefetchIndex = 0;
+        private int chunkWaitTicks = 0;
 
         private FoliaRollbackBatchState(List<FoliaChunkWork> work, int totalChunks, AtomicInteger sharedChunkCount) {
             this.work = work;

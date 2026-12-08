@@ -1770,6 +1770,57 @@ public final class EntitySpawnTracking {
         }
     }
 
+    /**
+     * Periodically checkpoints loaded tracked entities and queues a DB location update ONLY when an entity
+     * has crossed a 16x16x16 section boundary (never flushing entity containers and never writing on 1-block jitter).
+     * Replaces per-tick {@code EntityMoveListener} so Paper does not allocate EntityMoveEvent for every moving mob.
+     */
+    public static void checkpointTrackedEntitySections() {
+        // On Folia, EntityMoveListener checkpoints on the owning region; never look up entities
+        // or inspect their state from the cache worker.
+        if (ConfigHandler.isFolia || trackedLocations.isEmpty() || !ConfigHandler.serverRunning) {
+            return;
+        }
+        CoreProtect plugin = CoreProtect.getInstance();
+        if (plugin == null || !plugin.isEnabled()) {
+            return;
+        }
+
+        Scheduler.scheduleSyncDelayedTask(plugin, () -> {
+            for (Map.Entry<UUID, TrackedLocation> entry : trackedLocations.entrySet()) {
+                TrackedLocation tracked = entry.getValue();
+                if (tracked == null || !tracked.isLoaded()) {
+                    continue;
+                }
+                UUID uuid = entry.getKey();
+                Entity entity = Bukkit.getEntity(uuid);
+                if (entity == null || !entity.isValid()) {
+                    continue;
+                }
+                checkpointLoadedEntitySection(uuid, entity);
+            }
+        }, 0);
+    }
+
+    private static void checkpointLoadedEntitySection(UUID uuid, Entity entity) {
+        Location location = entity.getLocation();
+        if (location == null || location.getWorld() == null) {
+            return;
+        }
+        long[] updateEpoch = { -1L };
+        trackedLocations.computeIfPresent(uuid, (key, tracked) -> {
+            if (!tracked.isLoaded() || tracked.matchesSection(location)) {
+                return tracked;
+            }
+            long epoch = verificationEpoch.get();
+            updateEpoch[0] = epoch;
+            return TrackedLocation.from(location, true, -1L);
+        });
+        if (updateEpoch[0] >= 0L) {
+            Queue.queueEntitySpawnLocation(uuid, location, updateEpoch[0]);
+        }
+    }
+
     private static void checkpointLoadedEntity(UUID uuid, Entity entity) {
         InventoryChangeListener.flushEntityContainer(entity);
         Location location = entity.getLocation();
@@ -1966,6 +2017,13 @@ public final class EntitySpawnTracking {
                     && Location.locToBlock(x) == location.getBlockX()
                     && Location.locToBlock(y) == location.getBlockY()
                     && Location.locToBlock(z) == location.getBlockZ();
+        }
+
+        private boolean matchesSection(Location location) {
+            return location != null && location.getWorld() != null && worldId.equals(location.getWorld().getUID())
+                    && (Location.locToBlock(x) >> 4) == (location.getBlockX() >> 4)
+                    && (Location.locToBlock(y) >> 4) == (location.getBlockY() >> 4)
+                    && (Location.locToBlock(z) >> 4) == (location.getBlockZ() >> 4);
         }
 
         private boolean isWithinRadius(World world, Integer[] radius) {

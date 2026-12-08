@@ -71,23 +71,35 @@ public class InteractionLookup {
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
+            LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
+            pageQuery = InspectorLookup.preparePage("block", index, where, columns, order, true, safePage, safeLimit);
             if (type.isPostgreSQL()) {
-                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
-                    LookupRaw.BoundSql probeWhere = buildInteractionWhere(worldId, x, y, z, probeTime, type);
-                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index,
-                            probeWhere, columns, order, true, safePage, safeLimit);
-                    FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
-                    if (probeResult.hasMore) {
-                        pageQuery = probePage;
-                        fetchedRows = probeResult.rows;
-                        hasMore = true;
-                        break;
+                if (safePage == 1) {
+                    InspectorLookup.SlicePage<InteractionRow> slicePage = InspectorLookup.fetchDisjointPageOne(
+                            time, checkTime, safeLimit, (minT, maxExcl, remaining) -> {
+                                LookupRaw.BoundSql sliceWhere = buildInteractionWhere(worldId, x, y, z, minT, maxExcl, type);
+                                InspectorLookup.PreparedPage sliceQuery = InspectorLookup.preparePage("block", index,
+                                        sliceWhere, columns, order, true, 1, remaining);
+                                FetchResult sliceRes = fetchInteractionRows(statement, sliceQuery, remaining);
+                                return new InspectorLookup.SlicePage<>(sliceRes.rows, sliceRes.hasMore);
+                            });
+                    fetchedRows = slicePage.rows();
+                    hasMore = slicePage.hasMore();
+                }
+                else {
+                    for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, checkTime, false)) {
+                        LookupRaw.BoundSql probeWhere = buildInteractionWhere(worldId, x, y, z, probeTime, type);
+                        InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("block", index,
+                                probeWhere, columns, order, true, safePage, safeLimit);
+                        FetchResult probeResult = fetchInteractionRows(statement, probePage, safeLimit);
+                        if (probeResult.hasMore) {
+                            pageQuery = probePage;
+                            fetchedRows = probeResult.rows;
+                            hasMore = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (pageQuery == null) {
-                LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
-                pageQuery = InspectorLookup.preparePage("block", index, where, columns, order, true, safePage, safeLimit);
             }
             if (fetchedRows == null) {
                 FetchResult fullResult = fetchInteractionRows(statement, pageQuery, safeLimit);

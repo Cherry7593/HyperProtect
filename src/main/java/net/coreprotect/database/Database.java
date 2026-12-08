@@ -1238,7 +1238,7 @@ public class Database extends Queue {
     }
 
     private static void createPostgreSQLTables(String prefix, Connection forceConnection, DatabaseType databaseType, boolean purge, boolean createIndexes) {
-        try (Connection openedConnection = forceConnection == null ? Database.getConnection(true, true, true, 0) : null) {
+        try (Connection openedConnection = forceConnection == null ? openPostgresSchemaConnection() : null) {
             Connection connection = forceConnection == null ? openedConnection : forceConnection;
             if (connection == null) {
                 throw new SQLException("Unable to connect to PostgreSQL while initializing the schema");
@@ -1260,6 +1260,82 @@ public class Database extends Queue {
         catch (Exception e) {
             throw new IllegalStateException("Failed to initialize the PostgreSQL schema (" + databaseType.getDisplayName() + ")", e);
         }
+    }
+
+    private record IndexMaintenanceTarget(com.zaxxer.hikari.HikariDataSource pool, String prefix) {}
+    private static final Object INDEX_WORKER_MONITOR = new Object();
+    private static IndexMaintenanceTarget requestedIndexMaintenance;
+    private static boolean indexWorkerRunning;
+
+    /** Re-inspect the activated target, not a process-global pending flag from a previous schema. */
+    public static boolean scheduleDeferredPostgresUpgradesIfNeeded() {
+        synchronized (INDEX_WORKER_MONITOR) {
+            if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource == null) {
+                requestedIndexMaintenance = null;
+                return false;
+            }
+            requestedIndexMaintenance = new IndexMaintenanceTarget(ConfigHandler.hikariDataSource, ConfigHandler.prefix);
+            if (indexWorkerRunning) return true;
+            Thread worker = new Thread(Database::drainIndexMaintenanceRequests, "HyperProtect-SchemaUpgrade");
+            worker.setDaemon(true);
+            worker.start();
+            indexWorkerRunning = true;
+            return true;
+        }
+    }
+
+    private static boolean indexMaintenanceEnabled() {
+        Config global = Config.getGlobal();
+        return ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
+                && global != null && global.TIMESCALE_INDEX_MAINTENANCE;
+    }
+
+    private static void drainIndexMaintenanceRequests() {
+        while (true) {
+            IndexMaintenanceTarget target;
+            synchronized (INDEX_WORKER_MONITOR) {
+                target = requestedIndexMaintenance;
+                if (target == null) {
+                    indexWorkerRunning = false;
+                    return;
+                }
+                requestedIndexMaintenance = null;
+            }
+            try (Connection connection = openIndexMaintenanceConnection(target)) {
+                if (connection == null) continue;
+                LOGGER.info(Phrase.build(Phrase.UPGRADE_INDEX_STARTED));
+                long startNanos = System.nanoTime();
+                int executed = PostgresSchema.runDeferredCompressedUpgrades(connection, target.prefix(),
+                        DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
+                String seconds = String.format(java.util.Locale.ROOT, "%.1f", (System.nanoTime() - startNanos) / 1e9);
+                LOGGER.info(Phrase.build(Phrase.UPGRADE_INDEX_COMPLETED, Integer.toString(executed), seconds));
+            }
+            catch (Exception e) {
+                ErrorReporter.report(e);
+            }
+        }
+    }
+
+    private static Connection openIndexMaintenanceConnection(IndexMaintenanceTarget target) {
+        // Protect target validation + borrowing as a unit. Once registered, reload must drain this
+        // connection before cutover. A queued request for a replaced pool must never open the new DB.
+        Consumer.lockDatabaseAccess();
+        try {
+            if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource != target.pool()
+                    || !target.prefix().equals(ConfigHandler.prefix)) return null;
+            return openMaintenanceConnection(false);
+        }
+        finally {
+            Consumer.unlockDatabaseAccess();
+        }
+    }
+
+    private static Connection openPostgresSchemaConnection() {
+        Connection maintenance = Database.openMaintenanceConnection(true);
+        if (maintenance != null) {
+            return maintenance;
+        }
+        return Database.getConnection(true, true, true, 0);
     }
 
     private static void createMySQLTables(String prefix, Connection forceConnection, boolean purge, boolean createIndexes) {

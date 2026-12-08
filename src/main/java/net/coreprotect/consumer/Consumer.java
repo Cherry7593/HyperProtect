@@ -60,6 +60,9 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     private static final Map<String, Object> activeRollbackTokens = new HashMap<>();
     private static final ThreadLocal<RollbackClaim> LAST_CLAIMED_ROLLBACK = new ThreadLocal<>();
     private static final AtomicBoolean consumerSleeping = new AtomicBoolean(false);
+    private static final AtomicBoolean consumerLingering = new AtomicBoolean(false);
+    private static final long COALESCE_LINGER_NANOS = TimeUnit.MILLISECONDS.toNanos(100L);
+    private static final int COALESCE_IMMEDIATE_THRESHOLD = 256;
     private static final AtomicInteger RECORD_ID_SEQ = new AtomicInteger(1);
     private static final int MAX_INGEST_DRAIN_PER_CYCLE = 16_384;
     private static volatile BoundedDiskSpillQueue ingestQueue = createDefaultIngestQueue();
@@ -90,6 +93,27 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     public static ConcurrentHashMap<Integer, Map<Integer, String[]>> consumerUsers = new ConcurrentHashMap<>(4, 0.75f, 2);
     public static ConcurrentHashMap<Integer, Map<Integer, Object>> consumerObjects = new ConcurrentHashMap<>(4, 0.75f, 2);
 
+    private static boolean shouldCoalesceTrickleBatch(int processId) {
+        if (!ConfigHandler.serverRunning || isShutdownDrainStopped()) {
+            return false;
+        }
+        if (rollbackUpdateQueue.size() > 0) {
+            return false;
+        }
+        synchronized (rollbackPurgeGate) {
+            if (pendingRollbackPublications > 0L) {
+                return false;
+            }
+        }
+        int buffered = getConsumerSize(processId);
+        if (buffered <= 0) {
+            return false;
+        }
+        BoundedDiskSpillQueue queue = ingestQueue;
+        long total = buffered + (queue == null ? 0L : queue.totalPendingCount());
+        return total < COALESCE_IMMEDIATE_THRESHOLD;
+    }
+
     private static void errorDelay() {
         try {
             Thread.sleep(30000); // 30 seconds
@@ -100,7 +124,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     public static int nextRecordId() {
-        return RECORD_ID_SEQ.getAndIncrement() & 0x7FFFFFFF;
+        return RECORD_ID_SEQ.getAndIncrement();
     }
 
     private static BoundedDiskSpillQueue createDefaultIngestQueue() {
@@ -202,12 +226,26 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             }
             return false;
         }
-        if (consumerSleeping.get()) signalDataAvailable();
+        if (priorityFirst || rollbackPublication || !ConfigHandler.serverRunning
+                || queue.inMemorySize() >= COALESCE_IMMEDIATE_THRESHOLD) {
+            signalPriorityDataAvailable();
+        }
+        else if (consumerSleeping.get()) {
+            signalDataAvailable();
+        }
         return true;
     }
 
     static void signalDataAvailable() {
         if (consumerSleeping.compareAndSet(true, false)) {
+            LockSupport.unpark(consumerThread);
+        }
+    }
+
+    public static void signalPriorityDataAvailable() {
+        boolean wakeSleep = consumerSleeping.compareAndSet(true, false);
+        boolean wakeLinger = consumerLingering.compareAndSet(true, false);
+        if (wakeSleep || wakeLinger) {
             LockSupport.unpark(consumerThread);
         }
     }
@@ -223,7 +261,8 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         if (targetList == null || targetUsers == null || targetObjects == null) {
             return 0;
         }
-        return queue.drainTo(record -> {
+        ArrayList<Object[]> drainedRows = new ArrayList<>(Math.min(256, MAX_INGEST_DRAIN_PER_CYCLE));
+        int drained = queue.drainTo(record -> {
             int cid = record.id();
             Object[] row = record.data();
             if (row != null && row.length > 0) {
@@ -231,8 +270,14 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             }
             targetUsers.put(cid, record.user());
             targetObjects.put(cid, record.object());
-            targetList.add(row);
+            drainedRows.add(row);
         }, MAX_INGEST_DRAIN_PER_CYCLE);
+        if (!drainedRows.isEmpty()) {
+            synchronized (Queue.class) {
+                targetList.addAll(drainedRows);
+            }
+        }
+        return drained;
     }
 
     protected static long reserveConsumer() {
@@ -243,8 +288,8 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         synchronized (Consumer.consumer_id) {
             int consumer = Consumer.currentConsumer;
             Integer[] state = Consumer.consumer_id.get(consumer);
-            int id = state[0];
-            Consumer.consumer_id.put(consumer, new Integer[] { id + count, state[1] + count });
+            int id = RECORD_ID_SEQ.getAndAdd(count);
+            Consumer.consumer_id.put(consumer, new Integer[] { state[0] + count, state[1] + count });
             return ((long) consumer << 32) | (id & 0xffffffffL);
         }
     }
@@ -258,7 +303,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             }
             Consumer.consumer_id.put(consumer, new Integer[] { state[0], state[1] - count });
         }
-        if (consumerSleeping.get()) signalDataAvailable();
+        signalPriorityDataAvailable();
     }
 
     public static int getConsumerSize(int id) {
@@ -325,7 +370,9 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                 }
             }
         }
-        if (!rejectedUnavailable && consumerSleeping.get()) signalDataAvailable();
+        if (!rejectedUnavailable) {
+            signalPriorityDataAvailable();
+        }
         if (rejectedUnavailable) {
             entry.completeExceptionally(new RollbackUpdateQueue.PersistencePendingException(
                     new IllegalStateException("HyperProtect persistence is unavailable")));
@@ -1475,6 +1522,20 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                         continue;
                     }
                     drainIngestToConsumerBuffer(process_id);
+                    if (!lastRun && !isStalled && deferredReadyAtMillis <= 0L
+                            && shouldCoalesceTrickleBatch(process_id)) {
+                        consumerLingering.set(true);
+                        try {
+                            if (!isShutdownDrainStopped() && shouldCoalesceTrickleBatch(process_id)) {
+                                LockSupport.parkNanos(COALESCE_LINGER_NANOS);
+                                if (Thread.interrupted()) throw new InterruptedException();
+                            }
+                        }
+                        finally {
+                            consumerLingering.set(false);
+                        }
+                        drainIngestToConsumerBuffer(process_id);
+                    }
                     int beforeSize = getConsumerSize(process_id);
                     int beforeRollbackSize = rollbackUpdateQueue.size();
                     long batchDeferredReadyAtMillis = -1L;

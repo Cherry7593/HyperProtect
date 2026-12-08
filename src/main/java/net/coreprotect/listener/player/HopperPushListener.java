@@ -48,6 +48,10 @@ public final class HopperPushListener {
         Config destConfig = Config.getConfig(destinationLocation.getWorld());
         boolean willLog = shouldLogTransfer(user, destConfig, FarmControlConfig.active(), item);
 
+        if (!willLog && !HopperTransactionUtils.hasAnyTransaction()) {
+            return;
+        }
+
         String sourceTxId = (Validate.isContainer(sourceHolder) && Validate.isHopper(sourceHolder))
                 ? HopperTransactionUtils.getTransactionId(location) : null;
         String destTxId = HopperTransactionUtils.getTransactionId(destinationLocation);
@@ -85,10 +89,17 @@ public final class HopperPushListener {
             return;
         }
 
+        Material destinationType = InventoryChangeListener.resolveContainerType(destinationHolder);
+        // C2a: skip full container deep-clone + Location clone when an identical capture is already pending
+        // on this tick and no pending hopper-pull needs checkpoint reconciliation at this location.
+        if (ContainerCapture.isDuplicatePending(user, destinationType, destinationLocation, null)
+                && !HopperPullListener.hasPendingPull(destinationLocation)) {
+            return;
+        }
+
         ItemStack[] destinationContainer = ItemUtils.getContainerState(destinationContents);
         HopperPullListener.flushPendingPull(destinationLocation, destinationContainer);
 
-        Material destinationType = InventoryChangeListener.resolveContainerType(destinationHolder);
         ContainerCapture.begin(user, destinationType, destinationLocation.clone(), destinationInventory, destinationContainer, null);
     }
 }

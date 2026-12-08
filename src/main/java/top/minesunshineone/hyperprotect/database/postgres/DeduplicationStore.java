@@ -40,11 +40,28 @@ public final class DeduplicationStore {
     private record Namespace(String url, String schema, String prefix) {}
     private record ScopedKey<K>(Namespace namespace, K value) {}
 
+    private static final ThreadLocal<MessageDigest> SHA256_DIGEST = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        }
+        catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 unavailable", exception);
+        }
+    });
+
+    // A pooled physical connection can change search_path between uses. Only a single write
+    // batch pins its namespace; autocommit lookups must resolve the current schema each time.
+    private static Namespace currentNamespace(Connection connection, String prefix) throws SQLException {
+        return new Namespace(connection.getMetaData().getURL(), connection.getSchema(), PostgresSchema.validatePrefix(prefix));
+    }
+
     private static Namespace cacheNamespace(Connection connection, String prefix) throws SQLException {
         // A savepoint or transaction rollback can invalidate even an ID read back from INSERT RETURNING.
         // Cache only durable rows, and never interpret an ID from another database/schema/table prefix.
-        return connection.getAutoCommit()
-                ? new Namespace(connection.getMetaData().getURL(), connection.getSchema(), PostgresSchema.validatePrefix(prefix)) : null;
+        if (!connection.getAutoCommit()) {
+            return null;
+        }
+        return currentNamespace(connection, prefix);
     }
 
     public record SkullProfile(String owner, byte[] skinRaw) {
@@ -353,7 +370,9 @@ public final class DeduplicationStore {
         }
 
         private Namespace namespace() throws SQLException {
-            if (namespace == null) namespace = new Namespace(connection.getMetaData().getURL(), connection.getSchema(), prefix);
+            if (namespace == null) {
+                namespace = currentNamespace(connection, prefix);
+            }
             return namespace;
         }
 
@@ -554,12 +573,9 @@ public final class DeduplicationStore {
 
     public static byte[] sha256(byte[] input) {
         Objects.requireNonNull(input, "input");
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(input);
-        }
-        catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 unavailable", exception);
-        }
+        MessageDigest digest = SHA256_DIGEST.get();
+        digest.reset();
+        return digest.digest(input);
     }
 
     private static final class ByteArrayKey {

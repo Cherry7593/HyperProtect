@@ -164,7 +164,7 @@ public final class PostgresSchema {
     private static final ConcurrentHashMap<String, Boolean> LEGACY_SMALLINT_Y_TABLES = new ConcurrentHashMap<>();
 
     public static boolean usesLegacySmallIntY(String prefix, String table) {
-        if (table == null || table.isEmpty()) {
+        if (LEGACY_SMALLINT_Y_TABLES.isEmpty() || table == null || table.isEmpty()) {
             return false;
         }
         String key = (validatePrefix(prefix) + table).toLowerCase(Locale.ROOT);
@@ -286,16 +286,24 @@ public final class PostgresSchema {
         DatabaseType effectiveMode = requestedMode;
 
         if (requestedMode.isTimescaleDB()) {
-            TimescaleExtensionProbe probe = probeAndEnsureTimescaleExtension(connection);
-            timescaleAvailable = probe.available();
-            timescaleVersion = probe.version();
-            if (!timescaleAvailable) {
-                LOGGER.warning("TimescaleDB extension is not installed or unavailable on this PostgreSQL server. "
-                        + "Gracefully falling back to native PostgreSQL 17 declarative time partitioning.");
+            if (hasExistingNativePartitionedEventTables(connection, safePrefix)) {
+                LOGGER.warning("Detected existing native PostgreSQL 17 declaratively partitioned event tables for prefix '"
+                        + safePrefix + "'. Keeping native PostgreSQL 17 partitioning mode because TimescaleDB cannot "
+                        + "convert declaratively partitioned tables in place; migrate to a fresh TimescaleDB database/schema if desired.");
                 effectiveMode = DatabaseType.POSTGRESQL;
             }
-            else if (timescaleVersion != null) {
-                LOGGER.info("Detected TimescaleDB extension version " + timescaleVersion);
+            else {
+                TimescaleExtensionProbe probe = probeAndEnsureTimescaleExtension(connection);
+                timescaleAvailable = probe.available();
+                timescaleVersion = probe.version();
+                if (!timescaleAvailable) {
+                    LOGGER.warning("TimescaleDB extension is not installed or unavailable on this PostgreSQL server. "
+                            + "Gracefully falling back to native PostgreSQL 17 declarative time partitioning.");
+                    effectiveMode = DatabaseType.POSTGRESQL;
+                }
+                else if (timescaleVersion != null) {
+                    LOGGER.info("Detected TimescaleDB extension version " + timescaleVersion);
+                }
             }
         }
 
@@ -306,11 +314,17 @@ public final class PostgresSchema {
             // Check shared lock capacity BEFORE running hypertable DDL so admins always see
             // the Chinese warning even if max_locks_per_transaction is too low.
             PostgresMaintenance.checkTimescaleLockCapacity(connection);
-            compressedHypertables = findCompressedHypertables(connection);
+            compressedHypertables = findCompressedHypertables(connection, safePrefix);
         }
 
-        boolean pgTrgmInstalled = false;
+        String trgmOpClass = null;
+        boolean lockTimeoutApplied = false;
+        // C10: Single catalog snapshot of existing relations/sequences/indexes in current_schema()
+        // so warm startups skip no-op CREATE TABLE/SEQUENCE/INDEX IF NOT EXISTS round-trips and
+        // avoid acquiring unnecessary ShareLocks across every native partition.
+        Set<String> existingRelations = snapshotExistingRelations(connection);
         try (Statement statement = connection.createStatement()) {
+            lockTimeoutApplied = optionalDdl(connection, statement, "SET lock_timeout = '5s'");
             Set<IndexTarget> legacyIndexes = options.createIndexes() ? findLegacyTimeIndexes(statement) : Set.of();
             boolean upgradedLegacyY = false;
             for (String ddl : buildCoreDdlStatements(safePrefix, effectiveMode, options)) {
@@ -324,7 +338,7 @@ public final class PostgresSchema {
                     String upgrade = "DO $upgrade$ BEGIN DROP INDEX " + target.indexName() + "; " + ddl + "; END $upgrade$";
                     if (compressedHypertables.contains(target.tableName())) {
                         LOGGER.warning("Legacy index " + target.indexName() + " retained on compressed hypertable. "
-                                + "Rebuild during a maintenance window: " + upgrade);
+                                + "Enable timescaledb-index-maintenance in a maintenance window or run: " + upgrade + ";");
                     }
                     else if (!effectiveMode.isTimescaleDB()) {
                         statement.execute(upgrade);
@@ -334,6 +348,12 @@ public final class PostgresSchema {
                         executed++;
                     }
                     continue;
+                }
+                if (existingRelations != null && !existingRelations.isEmpty()) {
+                    String existingTarget = parseCreateIfNotExistsTargetName(ddl);
+                    if (existingTarget != null && existingRelations.contains(existingTarget)) {
+                        continue;
+                    }
                 }
                 if (effectiveMode.isTimescaleDB() && ddl.startsWith("CREATE INDEX ")) {
                     if (executeTimescaleSafeIndexDdl(connection, statement, ddl, compressedHypertables)) {
@@ -348,9 +368,17 @@ public final class PostgresSchema {
                 executed += upgradeLegacySmallIntYColumns(connection, statement, safePrefix, effectiveMode, compressedHypertables);
             }
 
-            if (options.createIndexes() && isExtensionInstalled(connection, "pg_trgm")) {
-                pgTrgmInstalled = true;
-                for (String trgmDdl : buildOptionalTrgmIndexStatements(safePrefix)) {
+            if (options.createIndexes() && ensureOptionalExtension(connection, statement, "pg_trgm")) {
+                trgmOpClass = trgmOperatorClass(connection);
+            }
+            if (trgmOpClass != null) {
+                for (String trgmDdl : buildOptionalTrgmIndexStatements(safePrefix, trgmOpClass)) {
+                    if (existingRelations != null && !existingRelations.isEmpty()) {
+                        String existingTarget = parseCreateIfNotExistsTargetName(trgmDdl);
+                        if (existingTarget != null && existingRelations.contains(existingTarget)) {
+                            continue;
+                        }
+                    }
                     if (effectiveMode.isTimescaleDB()) {
                         if (executeTimescaleSafeIndexDdl(connection, statement, trgmDdl, compressedHypertables)) {
                             executed++;
@@ -381,13 +409,34 @@ public final class PostgresSchema {
             }
             else {
                 long nowSeconds = System.currentTimeMillis() / 1000L;
-                executed += executeNativePartitionStatements(
-                        connection, statement, buildNativePartitionStatements(safePrefix, nowSeconds, options));
+                List<String> nativeStmts = buildNativePartitionStatements(safePrefix, nowSeconds, options);
+                if (existingRelations != null && !existingRelations.isEmpty()) {
+                    List<String> missing = new ArrayList<>(nativeStmts.size());
+                    for (String partDdl : nativeStmts) {
+                        String partTarget = parseCreateIfNotExistsTargetName(partDdl);
+                        if (partTarget == null || !existingRelations.contains(partTarget)) {
+                            missing.add(partDdl);
+                        }
+                    }
+                    nativeStmts = missing;
+                }
+                executed += executeNativePartitionStatements(connection, statement, nativeStmts);
             }
 
             executed += runSchemaUpgradeMigrations(
                     connection, statement, safePrefix, effectiveMode, options,
-                    timescaleVersion, compressedHypertables, pgTrgmInstalled);
+                    timescaleVersion, compressedHypertables, trgmOpClass, false);
+        }
+        finally {
+            if (lockTimeoutApplied) {
+                try (Statement resetStmt = connection.createStatement()) {
+                    if (resetStmt != null) {
+                        optionalDdl(connection, resetStmt, "RESET lock_timeout");
+                    }
+                }
+                catch (SQLException ignored) {
+                }
+            }
         }
 
         try (Statement statement = connection.createStatement()) {
@@ -446,6 +495,47 @@ public final class PostgresSchema {
                 }
             }
             return null;
+        }
+    }
+
+    private static boolean hasExistingNativePartitionedEventTables(Connection connection, String safePrefix) {
+        String p = safePrefix.toLowerCase(Locale.ROOT);
+        StringBuilder inList = new StringBuilder();
+        for (int i = 0; i < ALL_EVENT_TABLES.size(); i++) {
+            if (i > 0) {
+                inList.append(',');
+            }
+            inList.append('\'').append(p).append(ALL_EVENT_TABLES.get(i)).append('\'');
+        }
+        String sql = "SELECT 1 FROM pg_partitioned_table pt "
+                + "JOIN pg_class c ON c.oid = pt.partrelid "
+                + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE n.nspname = current_schema() AND c.relname IN (" + inList + ") LIMIT 1";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            boolean partitioned = false;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                partitioned = rs != null && rs.next();
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return partitioned;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return false;
         }
     }
 
@@ -882,8 +972,12 @@ public final class PostgresSchema {
     }
 
     public static String buildTrgmMessageIndexDdl(String prefix, String table) {
+        return buildTrgmMessageIndexDdl(prefix, table, "gin_trgm_ops");
+    }
+
+    private static String buildTrgmMessageIndexDdl(String prefix, String table, String opClass) {
         String p = validatePrefix(prefix);
-        return "CREATE INDEX IF NOT EXISTS " + p + table + "_msg_trgm_idx ON " + p + table + " USING gin (message gin_trgm_ops)";
+        return "CREATE INDEX IF NOT EXISTS " + p + table + "_msg_trgm_idx ON " + p + table + " USING gin (message " + opClass + ")";
     }
 
     /**
@@ -892,11 +986,11 @@ public final class PostgresSchema {
      * (applied automatically during initialization only when the {@code pg_trgm} extension is installed).
      */
     public static List<String> buildOptionalTrgmIndexStatements(String prefix) {
-        String p = validatePrefix(prefix);
-        return List.of(
-                buildTrgmMessageIndexDdl(p, "chat"),
-                buildTrgmMessageIndexDdl(p, "command")
-        );
+        return buildOptionalTrgmIndexStatements(prefix, "gin_trgm_ops");
+    }
+
+    private static List<String> buildOptionalTrgmIndexStatements(String prefix, String opClass) {
+        return List.of(buildTrgmMessageIndexDdl(prefix, "chat", opClass), buildTrgmMessageIndexDdl(prefix, "command", opClass));
     }
 
     /**
@@ -997,10 +1091,10 @@ public final class PostgresSchema {
      */
     public static List<String> buildHypercoreSecondaryIndexStatements(String prefix, TimescaleVersion version) {
         String p = validatePrefix(prefix);
-        if (version != null && !version.isAtLeast(SPARSE_INDEX_MIN_VERSION)) {
+        if (version == null || !version.isAtLeast(SPARSE_INDEX_MIN_VERSION)) {
             return List.of();
         }
-        boolean compositeBloom = version != null && version.isAtLeast(COMPOSITE_BLOOM_MIN_VERSION);
+        boolean compositeBloom = version.isAtLeast(COMPOSITE_BLOOM_MIN_VERSION);
         List<String> sql = new ArrayList<>(ALL_EVENT_TABLES.size());
         for (String table : ALL_EVENT_TABLES) {
             sql.add(buildHypercoreSparseIndexDdl(p, table, compositeBloom));
@@ -1043,7 +1137,7 @@ public final class PostgresSchema {
      */
     public static List<String> buildTimescaleChunkSkippingStatements(String prefix, TimescaleVersion version) {
         String p = validatePrefix(prefix);
-        if (version != null && !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
+        if (version == null || !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
             return List.of();
         }
         List<String> sql = new ArrayList<>(32);
@@ -1080,7 +1174,11 @@ public final class PostgresSchema {
     }
 
     public static void refreshAutoHotWindow(Connection connection, String prefix) throws SQLException {
-        HotWindows windows = HotWindows.resolve(connection, prefix, 0);
+        refreshHotWindow(connection, prefix, 0);
+    }
+
+    public static void refreshHotWindow(Connection connection, String prefix, int configuredSeconds) throws SQLException {
+        HotWindows windows = HotWindows.resolve(connection, prefix, configuredSeconds);
         try (Statement s = connection.createStatement(); ResultSet updates = s.executeQuery(windows.reconcileSql(prefix))) {
             if (updates.next()) LOGGER.info("TimescaleDB updated hot window: large=" + windows.large() + "s, small=" + windows.small() + "s");
         }
@@ -1324,9 +1422,9 @@ public final class PostgresSchema {
             if (target != null && compressedHypertables.contains(target.tableName().toLowerCase(Locale.ROOT))) {
                 if (!indexExistsInCurrentSchema(connection, target.indexName())) {
                     LOGGER.warning("Hypertable " + target.tableName()
-                            + " already has compressed chunks; intentionally skipping creation of index " + target.indexName()
-                            + " during startup to avoid blocking startup or hitting lock limits (normal plugin functionality and data integrity are unaffected). "
-                            + "You can run this manually during an off-peak maintenance window after confirming max_locks_per_transaction >= 4096: " + ddl);
+                            + " already has compressed chunks; deferring creation of index " + target.indexName()
+                            + " to an opt-in maintenance window (normal plugin functionality and data integrity are unaffected). "
+                            + "Manual fallback SQL: " + ddl);
                 }
                 return false;
             }
@@ -1360,7 +1458,99 @@ public final class PostgresSchema {
         return new IndexTarget(indexName.toLowerCase(Locale.ROOT), tableName.toLowerCase(Locale.ROOT));
     }
 
-    private static Set<String> findCompressedHypertables(Connection connection) {
+    private static Set<String> snapshotExistingRelations(Connection connection) {
+        String sql = "SELECT c.relname FROM pg_class c "
+                + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'S', 'i', 'I')";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            Set<String> names = null;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                if (rs != null) {
+                    names = new HashSet<>();
+                    while (rs.next()) {
+                        String name = rs.getString(1);
+                        if (name != null && !name.isBlank()) {
+                            names.add(name.trim().toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+            return names;
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return null;
+        }
+    }
+
+    static String parseCreateIfNotExistsTargetName(String ddl) {
+        if (ddl == null) {
+            return null;
+        }
+        String rest = null;
+        if (ddl.startsWith("CREATE TABLE IF NOT EXISTS ")) {
+            rest = ddl.substring("CREATE TABLE IF NOT EXISTS ".length());
+        }
+        else if (ddl.startsWith("CREATE SEQUENCE IF NOT EXISTS ")) {
+            rest = ddl.substring("CREATE SEQUENCE IF NOT EXISTS ".length());
+        }
+        else if (ddl.startsWith("CREATE INDEX IF NOT EXISTS ")) {
+            rest = ddl.substring("CREATE INDEX IF NOT EXISTS ".length());
+        }
+        if (rest == null) {
+            return null;
+        }
+        rest = rest.trim();
+        int end = 0;
+        while (end < rest.length()) {
+            char ch = rest.charAt(end);
+            if (ch == ' ' || ch == '(' || ch == '\t' || ch == '\n') {
+                break;
+            }
+            end++;
+        }
+        if (end <= 0) {
+            return null;
+        }
+        return rest.substring(0, end).trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static Set<String> allEventTableNamesLower(String safePrefix) {
+        String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
+        Set<String> all = new HashSet<>(ALL_EVENT_TABLES.size());
+        for (String table : ALL_EVENT_TABLES) {
+            all.add(lowerPrefix + table);
+        }
+        return all;
+    }
+
+    private static Set<String> findCompressedHypertables(Connection connection, String safePrefix) {
+        try {
+            return readCompressedHypertables(connection);
+        }
+        catch (SQLException failure) {
+            LOGGER.warning("Unable to inspect compressed TimescaleDB hypertables (" + failure.getMessage()
+                    + "); treating all event tables as compressed during startup.");
+            return allEventTableNamesLower(safePrefix);
+        }
+    }
+
+    private static Set<String> readCompressedHypertables(Connection connection) throws SQLException {
         String sql = "SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks "
                 + "WHERE hypertable_schema = current_schema() AND is_compressed";
         Savepoint savepoint = null;
@@ -1383,7 +1573,7 @@ public final class PostgresSchema {
             }
             return compressed;
         }
-        catch (SQLException ignored) {
+        catch (SQLException failure) {
             if (savepoint != null) {
                 try {
                     connection.rollback(savepoint);
@@ -1392,7 +1582,7 @@ public final class PostgresSchema {
                 catch (SQLException ignored2) {
                 }
             }
-            return Set.of();
+            throw failure;
         }
     }
 
@@ -1427,6 +1617,47 @@ public final class PostgresSchema {
         }
     }
 
+    static boolean ensureOptionalExtension(Connection connection, Statement statement, String extensionName) throws SQLException {
+        if (isExtensionInstalled(connection, extensionName)) {
+            return true;
+        }
+        String safeName = validatePrefix(extensionName).toLowerCase(Locale.ROOT);
+        Savepoint savepoint = null;
+        boolean available = false;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            try (Statement checkStmt = connection.createStatement();
+                 ResultSet rs = checkStmt.executeQuery(
+                         "SELECT 1 FROM pg_available_extensions WHERE name = '" + safeName + "' LIMIT 1")) {
+                available = rs != null && rs.next();
+            }
+            if (savepoint != null) {
+                connection.releaseSavepoint(savepoint);
+            }
+        }
+        catch (SQLException ignored) {
+            if (savepoint != null) {
+                try {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+            return false;
+        }
+        if (!available) {
+            return false;
+        }
+        if (!optionalDdl(connection, statement, "CREATE EXTENSION IF NOT EXISTS " + safeName)) {
+            return false;
+        }
+        LOGGER.info("Automatically enabled PostgreSQL extension '" + safeName + "'.");
+        return true;
+    }
+
     static boolean isExtensionInstalled(Connection connection, String extensionName) {
         String safeName = validatePrefix(extensionName).toLowerCase(Locale.ROOT);
         String sql = "SELECT 1 FROM pg_extension WHERE extname = '" + safeName + "' LIMIT 1";
@@ -1458,6 +1689,26 @@ public final class PostgresSchema {
         }
     }
 
+    // Extensions belong to a database, not a plugin schema. Resolve exactly the extension's
+    // namespace even when it is not on the active target's search_path, without changing that path.
+    private static String trgmOperatorClass(Connection connection) throws SQLException {
+        Savepoint sp = connection.getAutoCommit() ? null : connection.setSavepoint();
+        try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery(
+                "SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_extension e "
+                + "JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm'")) {
+            String schema = rs != null && rs.next() ? rs.getString(1) : null;
+            return schema == null ? null : schema + ".gin_trgm_ops";
+        }
+        catch (SQLException e) {
+            if (sp != null) connection.rollback(sp);
+            LOGGER.warning("Skipping optional text index: cannot resolve pg_trgm namespace: " + e.getMessage());
+            return null;
+        }
+        finally {
+            if (sp != null) connection.releaseSavepoint(sp);
+        }
+    }
+
     private static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
@@ -1482,13 +1733,14 @@ public final class PostgresSchema {
             Statement statement,
             String prefix,
             TimescaleVersion timescaleVersion) throws SQLException {
-        if (timescaleVersion != null && !timescaleVersion.isAtLeast(SPARSE_INDEX_MIN_VERSION)) {
-            LOGGER.info("Skipping timescaledb.sparse_index: detected TimescaleDB " + timescaleVersion
+        if (timescaleVersion == null || !timescaleVersion.isAtLeast(SPARSE_INDEX_MIN_VERSION)) {
+            LOGGER.info("Skipping timescaledb.sparse_index: detected TimescaleDB "
+                    + (timescaleVersion == null ? "unknown version" : timescaleVersion)
                     + " (requires >= " + SPARSE_INDEX_MIN_VERSION + ").");
             return false;
         }
         String p = validatePrefix(prefix);
-        boolean compositeBloom = timescaleVersion != null && timescaleVersion.isAtLeast(COMPOSITE_BLOOM_MIN_VERSION);
+        boolean compositeBloom = timescaleVersion.isAtLeast(COMPOSITE_BLOOM_MIN_VERSION);
         boolean any = false;
         for (String table : ALL_EVENT_TABLES) {
             String ddl = buildHypercoreSparseIndexDdl(p, table, compositeBloom);
@@ -1511,8 +1763,9 @@ public final class PostgresSchema {
             Statement statement,
             String prefix,
             TimescaleVersion timescaleVersion) throws SQLException {
-        if (timescaleVersion != null && !timescaleVersion.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
-            LOGGER.info("Skipping enable_chunk_skipping: detected TimescaleDB " + timescaleVersion
+        if (timescaleVersion == null || !timescaleVersion.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
+            LOGGER.info("Skipping enable_chunk_skipping: detected TimescaleDB "
+                    + (timescaleVersion == null ? "unknown version" : timescaleVersion)
                     + " (requires >= " + CHUNK_SKIPPING_MIN_VERSION + ").");
             return 0;
         }
@@ -1528,11 +1781,83 @@ public final class PostgresSchema {
         return applied;
     }
 
-    /**
-     * Runs idempotent, versioned automatic plugin-upgrade migrations recorded in {@code <prefix>schema_migrations}.
-     * Safe for both fresh installs and existing PostgreSQL 17 / TimescaleDB deployments (including hypertables
-     * with already-compressed chunks). Never throws on compressed-chunk restrictions or optional DDL failures.
-     */
+    /** Opt-in maintenance on a dedicated disposable session; never use a pooled gameplay connection. */
+    public static int runDeferredCompressedUpgrades(
+            Connection connection,
+            String prefix,
+            DatabaseType effectiveMode,
+            SchemaOptions options) throws SQLException {
+        Objects.requireNonNull(connection, "connection");
+        Objects.requireNonNull(options, "options");
+        if (effectiveMode == null || !effectiveMode.isTimescaleDB() || !options.createIndexes()) {
+            return 0;
+        }
+        String safePrefix = validatePrefix(prefix);
+        TimescaleVersion timescaleVersion = detectTimescaleVersion(connection);
+        if (timescaleVersion == null || !timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
+            LOGGER.info("Skipping automatic background compressed-hypertable index upgrades: detected TimescaleDB "
+                    + (timescaleVersion == null ? "unknown version" : timescaleVersion)
+                    + " (requires >= " + COMPRESSED_INDEX_MIN_VERSION + ").");
+            return 0;
+        }
+        PostgresMaintenance.LockCapacityDiagnostic lockDiag = PostgresMaintenance.checkTimescaleLockCapacity(connection);
+        if (lockDiag == null || lockDiag.insufficient()) {
+            LOGGER.warning("Skipping automatic background compressed-hypertable index upgrades because "
+                    + "lock capacity is unknown or insufficient for the current chunk count; "
+                    + "check catalog access and lock capacity, then retry during a maintenance window.");
+            return 0;
+        }
+
+        Set<String> compressedHypertables = readCompressedHypertables(connection);
+        compressedHypertables.retainAll(allEventTableNamesLower(safePrefix));
+        if (compressedHypertables.isEmpty()) return 0;
+        int executed = 0;
+        // This worker owns a dedicated, short-lived session. Fail closed if either guard cannot be set.
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("SET lock_timeout = '5s'");
+            statement.execute("SET statement_timeout = '60s'");
+            String trgmOpClass = trgmOperatorClass(connection);
+            Set<IndexTarget> legacy = findLegacyTimeIndexes(statement);
+            List<String> ddlList = new ArrayList<>(buildCoreDdlStatements(safePrefix, effectiveMode, options));
+            if (trgmOpClass != null) ddlList.addAll(buildOptionalTrgmIndexStatements(safePrefix, trgmOpClass));
+            boolean allTimeIndexesAligned = true;
+            for (String ddl : ddlList) {
+                IndexTarget target = parseCreateIndexTarget(ddl);
+                if (target == null || !compressedHypertables.contains(target.tableName())) continue;
+                boolean timeRowId = ddl.endsWith("time DESC, rowid DESC)");
+                IndexDefinitionLookup actual = queryIndexDefinition(connection, target.indexName());
+                if (actual.status() == CatalogLookupStatus.FOUND && timeRowId && legacy.contains(target)) {
+                    if (rebuildIndexSafely(connection, statement, target.tableName(), target.indexName(), ddl,
+                            effectiveMode, timescaleVersion, compressedHypertables, true)) {
+                        executed++;
+                        actual = queryIndexDefinition(connection, target.indexName());
+                    }
+                }
+                else if (actual.status() == CatalogLookupStatus.NOT_FOUND && optionalDdl(connection, statement, ddl)) {
+                    executed++;
+                    if (timeRowId) actual = queryIndexDefinition(connection, target.indexName());
+                }
+                if (timeRowId && (actual.status() != CatalogLookupStatus.FOUND || !actual.definition().replace("\"", "")
+                        .toLowerCase(Locale.ROOT).endsWith("time desc, rowid desc)"))) {
+                    allTimeIndexesAligned = false;
+                    LOGGER.warning("Index " + target.indexName() + " not verified; maintenance remains pending.");
+                }
+            }
+            // The ledger is a receipt, not a substitute for checking the active target's catalog.
+            String timeIndexMigration = "pg_compressed_time_rowid_v1";
+            if (allTimeIndexesAligned && !loadAppliedMigrations(connection, safePrefix).contains(timeIndexMigration)
+                    && recordMigrationApplied(connection, statement, safePrefix, timeIndexMigration)) {
+                executed++;
+            }
+            executed += runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
+                    timescaleVersion, compressedHypertables, trgmOpClass, true);
+        }
+        if (executed > 0) {
+            LOGGER.info("Completed " + executed + " automatic background PostgreSQL/TimescaleDB schema upgrade statement(s).");
+        }
+        return executed;
+    }
+
     static int runSchemaUpgradeMigrations(
             Connection connection,
             Statement statement,
@@ -1542,6 +1867,20 @@ public final class PostgresSchema {
             TimescaleVersion timescaleVersion,
             Set<String> compressedHypertables,
             boolean pgTrgmInstalled) throws SQLException {
+        return runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
+                timescaleVersion, compressedHypertables, pgTrgmInstalled ? trgmOperatorClass(connection) : null, false);
+    }
+
+    static int runSchemaUpgradeMigrations(
+            Connection connection,
+            Statement statement,
+            String safePrefix,
+            DatabaseType effectiveMode,
+            SchemaOptions options,
+            TimescaleVersion timescaleVersion,
+            Set<String> compressedHypertables,
+            String trgmOpClass,
+            boolean allowCompressedOnlineDdl) throws SQLException {
         Set<String> applied = loadAppliedMigrations(connection, safePrefix);
         int executed = 0;
 
@@ -1557,12 +1896,29 @@ public final class PostgresSchema {
         }
 
         // 2. Drop obsolete per-event _rowid_idx on the 5 non-block event tables (block_rowid_idx is retained for
-        //    untimed entity_spawn.block_rowid orphan-purge & fallback lookups; snapshots use (time, rowid) pairs)
+        //    untimed entity_spawn.block_rowid orphan-purge & fallback lookups; snapshots use (time, rowid) pairs).
+        //    Defer drops on compressed TimescaleDB hypertables to async background upgrade so startup stays fast.
         if (options.createIndexes() && !applied.contains(MIGRATION_DROP_ROWID_IDX)) {
             boolean allDropped = true;
+            String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
             for (String table : ROWID_INDEX_DROP_TABLES) {
-                String dropSql = "DROP INDEX IF EXISTS " + safePrefix + table + "_rowid_idx";
-                if (optionalDdl(connection, statement, dropSql)) {
+                String indexName = safePrefix + table + "_rowid_idx";
+                String dropSql = "DROP INDEX IF EXISTS " + indexName;
+                boolean tableCompressed = effectiveMode.isTimescaleDB()
+                        && compressedHypertables.contains(lowerPrefix + table);
+                if (tableCompressed && !allowCompressedOnlineDdl) {
+                    IndexDefinitionLookup existing = queryIndexDefinition(connection, indexName);
+                    if (existing.status() == CatalogLookupStatus.ERROR) {
+                        allDropped = false;
+                    }
+                    else if (existing.status() == CatalogLookupStatus.FOUND) {
+                        LOGGER.info("Deferred dropping obsolete index " + indexName + " on compressed hypertable "
+                                + safePrefix + table + " to an opt-in maintenance window. Manual fallback SQL: " + dropSql + ";");
+                        allDropped = false;
+                    }
+                    // NOT_FOUND: already absent on this compressed hypertable; nothing to drop.
+                }
+                else if (optionalDdl(connection, statement, dropSql)) {
                     executed++;
                 }
                 else {
@@ -1574,7 +1930,9 @@ public final class PostgresSchema {
             }
         }
 
-        // 2b. Ensure block_rowid_idx exists (restores it automatically on DBs that ran an earlier build where it was dropped)
+        // 2b. Ensure block_rowid_idx exists (restores it automatically on DBs that ran an earlier build where it was dropped).
+        //     Never build block_rowid_idx on an already-compressed TimescaleDB hypertable during synchronous startup;
+        //     execute in the async background upgrade worker when TimescaleDB >= 2.18.
         if (options.createIndexes() && !applied.contains(MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
             String blockTableLower = safePrefix.toLowerCase(Locale.ROOT) + "block";
             String blockRowidIdxName = safePrefix + "block_rowid_idx";
@@ -1588,7 +1946,7 @@ public final class PostgresSchema {
                     }
                 }
                 else if (existing.status() == CatalogLookupStatus.NOT_FOUND) {
-                    if (timescaleVersion != null && timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
+                    if (allowCompressedOnlineDdl && timescaleVersion != null && timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
                         if (optionalDdl(connection, statement, restoreDdl)) {
                             executed++;
                             if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
@@ -1598,8 +1956,8 @@ public final class PostgresSchema {
                     }
                     else {
                         LOGGER.warning("Deferred restoring " + blockRowidIdxName + " on compressed hypertable "
-                                + safePrefix + "block; migration remains pending. Upgrade to TimescaleDB >= 2.18 "
-                                + "or run during a maintenance window: " + restoreDdl);
+                                + safePrefix + "block during startup (eligible for opt-in maintenance on TimescaleDB >= 2.18, "
+                                + "or run manually: " + restoreDdl + ";)");
                     }
                 }
             }
@@ -1637,7 +1995,7 @@ public final class PostgresSchema {
                 else if (lookup.status() == CatalogLookupStatus.FOUND) {
                     if (!isGridCoveringIndexUpToDate(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables)) {
+                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
                             executed++;
                         }
                         else {
@@ -1646,8 +2004,6 @@ public final class PostgresSchema {
                     }
                 }
                 else if (effectiveMode.isTimescaleDB() && compressedHypertables.contains(fullTableLower)) {
-                    // Index was skipped during startup because hypertable already has compressed chunks;
-                    // keep migration unrecorded so a future startup retries once index exists / TS upgraded.
                     allGridAligned = false;
                 }
             }
@@ -1657,14 +2013,14 @@ public final class PostgresSchema {
         }
 
         // 5. Fix dead pg_trgm GIN index on LOWER(message) -> USING gin (message gin_trgm_ops)
-        if (options.createIndexes() && pgTrgmInstalled && !applied.contains(MIGRATION_TRGM_MESSAGE_IDX)) {
+        if (options.createIndexes() && trgmOpClass != null && !applied.contains(MIGRATION_TRGM_MESSAGE_IDX)) {
             boolean allTrgmAligned = true;
             String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
             for (String table : List.of("chat", "command")) {
                 String fullTable = safePrefix + table;
                 String fullTableLower = lowerPrefix + table;
                 String indexName = safePrefix + table + "_msg_trgm_idx";
-                String createDdl = buildTrgmMessageIndexDdl(safePrefix, table);
+                String createDdl = buildTrgmMessageIndexDdl(safePrefix, table, trgmOpClass);
                 IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
                 if (lookup.status() == CatalogLookupStatus.ERROR) {
                     allTrgmAligned = false;
@@ -1672,7 +2028,7 @@ public final class PostgresSchema {
                 else if (lookup.status() == CatalogLookupStatus.FOUND) {
                     if (isLegacyLowerTrgmIndex(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables)) {
+                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
                             executed++;
                         }
                         else {
@@ -1786,10 +2142,22 @@ public final class PostgresSchema {
             String createDdl,
             DatabaseType effectiveMode,
             TimescaleVersion timescaleVersion,
-            Set<String> compressedHypertables) throws SQLException {
-        // Atomic DO block: if CREATE INDEX fails (e.g. legacy TimescaleDB < 2.18 compressed chunk rejection
-        // or lock exhaustion), PostgreSQL rolls back the DROP INDEX too so the old index stays 100% intact.
-        String atomicRebuild = "DO $upgrade$ BEGIN DROP INDEX IF EXISTS " + indexName + "; " + createDdl + "; END $upgrade$";
+            Set<String> compressedHypertables,
+            boolean allowCompressedOnlineDdl) throws SQLException {
+        // Atomic DO block: if CREATE INDEX fails (e.g. lock exhaustion), PostgreSQL rolls back the DROP INDEX
+        // too so the old index stays 100% intact. Never run heavy index rebuilds on compressed hypertables
+        // synchronously during startup; defer to the async background upgrade worker instead.
+        String delimiter = "$upgrade$";
+        while (createDdl.contains(delimiter)) delimiter = "$x" + delimiter.substring(1);
+        String atomicRebuild = "DO " + delimiter + " BEGIN DROP INDEX IF EXISTS " + indexName + "; " + createDdl + "; END " + delimiter;
+        if (!allowCompressedOnlineDdl && effectiveMode.isTimescaleDB()
+                && compressedHypertables.contains(fullTable.toLowerCase(Locale.ROOT))) {
+            String versionNote = timescaleVersion != null ? " (TimescaleDB " + timescaleVersion + ")" : "";
+            LOGGER.warning("Deferred rebuilding index " + indexName + " on compressed hypertable "
+                    + fullTable + versionNote + " to an opt-in maintenance window (normal plugin functionality "
+                    + "and data integrity are unaffected). Manual fallback SQL: " + atomicRebuild + ";");
+            return false;
+        }
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
             statement.execute(atomicRebuild);

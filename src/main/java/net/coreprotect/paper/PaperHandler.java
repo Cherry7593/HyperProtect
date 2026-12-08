@@ -95,6 +95,14 @@ public class PaperHandler extends PaperAdapter {
     }
 
     @Override
+    public CompletableFuture<org.bukkit.Chunk> prefetchChunkAsync(World world, int chunkX, int chunkZ) {
+        if (world.isChunkLoaded(chunkX, chunkZ)) {
+            return CompletableFuture.completedFuture(world.getChunkAt(chunkX, chunkZ));
+        }
+        return world.getChunkAtAsync(chunkX, chunkZ);
+    }
+
+    @Override
     public InventoryHolder getHolder(Inventory holder, boolean useSnapshot) {
         return holder.getHolder(useSnapshot);
     }

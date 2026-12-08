@@ -49,6 +49,11 @@ public interface PaperInterface {
 
     public void prefetchChunk(World world, int chunkX, int chunkZ);
 
+    public default CompletableFuture<org.bukkit.Chunk> prefetchChunkAsync(World world, int chunkX, int chunkZ) {
+        prefetchChunk(world, chunkX, chunkZ);
+        return null;
+    }
+
     public boolean isOwnedByCurrentRegion(Entity entity);
 
     public boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ);

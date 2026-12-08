@@ -76,23 +76,35 @@ public class SignMessageLookup {
             List<SignRow> fetchedRows = null;
             boolean hasMore = false;
 
+            LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, 0L, type);
+            pageQuery = InspectorLookup.preparePage("sign", index, where, columns, order, true, safePage, safeLimit);
             if (type.isPostgreSQL()) {
-                for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, 0L, false)) {
-                    LookupRaw.BoundSql probeWhere = buildSignWhere(worldId, x, y, z, probeTime, type);
-                    InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("sign", index,
-                            probeWhere, columns, order, true, safePage, safeLimit);
-                    FetchResult probeResult = fetchSignRows(statement, probePage, safeLimit);
-                    if (probeResult.hasMore) {
-                        pageQuery = probePage;
-                        fetchedRows = probeResult.rows;
-                        hasMore = true;
-                        break;
+                if (safePage == 1) {
+                    InspectorLookup.SlicePage<SignRow> slicePage = InspectorLookup.fetchDisjointPageOne(
+                            time, 0L, safeLimit, (minT, maxExcl, remaining) -> {
+                                LookupRaw.BoundSql sliceWhere = buildSignWhere(worldId, x, y, z, minT, maxExcl, type);
+                                InspectorLookup.PreparedPage sliceQuery = InspectorLookup.preparePage("sign", index,
+                                        sliceWhere, columns, order, true, 1, remaining);
+                                FetchResult sliceRes = fetchSignRows(statement, sliceQuery, remaining);
+                                return new InspectorLookup.SlicePage<>(sliceRes.rows, sliceRes.hasMore);
+                            });
+                    fetchedRows = slicePage.rows();
+                    hasMore = slicePage.hasMore();
+                }
+                else {
+                    for (long probeTime : net.coreprotect.database.Lookup.steppedProbeStarts(time, 0L, false)) {
+                        LookupRaw.BoundSql probeWhere = buildSignWhere(worldId, x, y, z, probeTime, type);
+                        InspectorLookup.PreparedPage probePage = InspectorLookup.preparePage("sign", index,
+                                probeWhere, columns, order, true, safePage, safeLimit);
+                        FetchResult probeResult = fetchSignRows(statement, probePage, safeLimit);
+                        if (probeResult.hasMore) {
+                            pageQuery = probePage;
+                            fetchedRows = probeResult.rows;
+                            hasMore = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (pageQuery == null) {
-                LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, 0L, type);
-                pageQuery = InspectorLookup.preparePage("sign", index, where, columns, order, true, safePage, safeLimit);
             }
             if (fetchedRows == null) {
                 FetchResult fullResult = fetchSignRows(statement, pageQuery, safeLimit);

@@ -51,7 +51,12 @@ public final class PostgresHiLoSequence {
      */
     public long nextId(Connection connection, String sequenceName) throws SQLException {
         Objects.requireNonNull(connection, "connection");
-        return nextId(sequenceName, seq -> queryNextVal(connection, seq));
+        Objects.requireNonNull(sequenceName, "sequenceName");
+        RangeAllocator allocator = allocators.get(sequenceName);
+        if (allocator == null) {
+            allocator = allocators.computeIfAbsent(sequenceName, ignored -> new RangeAllocator());
+        }
+        return allocator.next(sequenceName, increment, connection);
     }
 
     /**
@@ -60,7 +65,10 @@ public final class PostgresHiLoSequence {
     public long nextId(String sequenceName, NextValFetcher fetcher) throws SQLException {
         Objects.requireNonNull(sequenceName, "sequenceName");
         Objects.requireNonNull(fetcher, "fetcher");
-        RangeAllocator allocator = allocators.computeIfAbsent(sequenceName, ignored -> new RangeAllocator());
+        RangeAllocator allocator = allocators.get(sequenceName);
+        if (allocator == null) {
+            allocator = allocators.computeIfAbsent(sequenceName, ignored -> new RangeAllocator());
+        }
         return allocator.next(sequenceName, increment, fetcher);
     }
 
@@ -102,6 +110,19 @@ public final class PostgresHiLoSequence {
     private static final class RangeAllocator {
         private long nextValue = 0L;
         private long upperBound = -1L;
+
+        synchronized long next(String sequenceName, int increment, Connection connection) throws SQLException {
+            if (nextValue > upperBound) {
+                long hi = queryNextVal(connection, sequenceName);
+                long low = hi - increment + 1L;
+                if (low < 1L) {
+                    low = 1L;
+                }
+                nextValue = low;
+                upperBound = hi;
+            }
+            return nextValue++;
+        }
 
         synchronized long next(String sequenceName, int increment, NextValFetcher fetcher) throws SQLException {
             if (nextValue > upperBound) {

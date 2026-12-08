@@ -1268,6 +1268,10 @@ public class LookupRaw extends Queue {
     }
 
     static List<Object[]> performLookupRawInternal(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location, Integer[] radius, Long[] rowData, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, boolean lookup, Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int cursorOffset, int explicitWorldId, java.util.function.IntConsumer pageTailSource, EntitySpawnCache entitySpawnCache) {
+        return performLookupRawInternal(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, rowData, startTime, endTime, limitOffset, limitCount, restrictWorld, lookup, entityContainerId, rollbackState, cursor, cursorOffset, explicitWorldId, pageTailSource, entitySpawnCache, 0);
+    }
+
+    static List<Object[]> performLookupRawInternal(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location, Integer[] radius, Long[] rowData, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, boolean lookup, Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int cursorOffset, int explicitWorldId, java.util.function.IntConsumer pageTailSource, EntitySpawnCache entitySpawnCache, int minWinnersToHydrate) {
         List<Object[]> list = new ArrayList<>();
         List<Integer> invalidRollbackActions = new ArrayList<>();
         invalidRollbackActions.add(LookupActions.INTERACTION);
@@ -1321,7 +1325,9 @@ public class LookupRaw extends Queue {
                                 winnerResults.getInt("w_grid_z")));
                     }
                 }
-                if (winners.isEmpty()) {
+                if (winners.isEmpty() || winners.size() < minWinnersToHydrate) {
+                    // A successful, undersized probe needs no hydration. Null is reserved for failure
+                    // so the caller never broadens a query that already timed out.
                     return list;
                 }
                 return hydrateTwoStepWinners(statement, plan, winners, actionList, invalidRollbackActions,

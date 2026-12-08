@@ -12,11 +12,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.inventory.ItemStack;
 
 public final class HopperTransactionUtils {
@@ -26,6 +29,8 @@ public final class HopperTransactionUtils {
     private static final int TRANSACTION_LOCK_COUNT = 256;
 
     private static final ConcurrentHashMap<String, PendingTransaction> pendingTransactions = new ConcurrentHashMap<>();
+    private static final AtomicInteger activeTransactionCount = new AtomicInteger(0);
+    private static final ConcurrentHashMap<UUID, String> worldUidStrings = new ConcurrentHashMap<>();
     private static final Object[] transactionLocks = new Object[TRANSACTION_LOCK_COUNT];
 
     static {
@@ -36,8 +41,25 @@ public final class HopperTransactionUtils {
         throw new IllegalStateException("Utility class");
     }
 
+    public static String getWorldUidString(World world) {
+        UUID uid = world.getUID();
+        String cached = worldUidStrings.get(uid);
+        if (cached != null) {
+            return cached;
+        }
+        String value = uid.toString();
+        String existing = worldUidStrings.putIfAbsent(uid, value);
+        return existing != null ? existing : value;
+    }
+
     public static String getTransactionId(Location location) {
-        return location.getWorld().getUID().toString() + "." + location.getBlockX() + "." + location.getBlockY() + "." + location.getBlockZ();
+        String worldUid = getWorldUidString(location.getWorld());
+        return new StringBuilder(worldUid.length() + 24)
+                .append(worldUid).append('.')
+                .append(location.getBlockX()).append('.')
+                .append(location.getBlockY()).append('.')
+                .append(location.getBlockZ())
+                .toString();
     }
 
     public static String getTransactionId(String user, Material type, Location location) {
@@ -74,7 +96,13 @@ public final class HopperTransactionUtils {
     }
 
     public static String getLoggingIdSuffix(Location location) {
-        return "." + location.getBlockX() + "." + location.getBlockY() + "." + location.getBlockZ() + "." + location.getWorld().getUID().toString();
+        String worldUid = getWorldUidString(location.getWorld());
+        return new StringBuilder(worldUid.length() + 24)
+                .append('.').append(location.getBlockX())
+                .append('.').append(location.getBlockY())
+                .append('.').append(location.getBlockZ())
+                .append('.').append(worldUid)
+                .toString();
     }
 
     public static String getHopperPushId(Location location) {
@@ -99,8 +127,30 @@ public final class HopperTransactionUtils {
         }
     }
 
+    public static boolean hasAnyTransaction() {
+        return activeTransactionCount.get() > 0;
+    }
+
     public static boolean hasTransaction(String transactionId) {
-        return pendingTransactions.containsKey(transactionId);
+        return activeTransactionCount.get() > 0 && pendingTransactions.containsKey(transactionId);
+    }
+
+    private static PendingTransaction getOrCreateTransaction(String transactionId) {
+        PendingTransaction existing = pendingTransactions.get(transactionId);
+        if (existing != null) {
+            return existing;
+        }
+        // Increment BEFORE inserting so concurrent readers of hasAnyTransaction() never see a false negative.
+        activeTransactionCount.incrementAndGet();
+        boolean[] created = { false };
+        PendingTransaction tx = pendingTransactions.computeIfAbsent(transactionId, k -> {
+            created[0] = true;
+            return new PendingTransaction();
+        });
+        if (!created[0]) {
+            activeTransactionCount.decrementAndGet();
+        }
+        return tx;
     }
 
     public static int pendingDeltaCount(String transactionId) {
@@ -115,7 +165,7 @@ public final class HopperTransactionUtils {
     }
 
     public static void registerSnapshot(String transactionId, String loggingId, boolean fresh) {
-        PendingTransaction transaction = pendingTransactions.computeIfAbsent(transactionId, k -> new PendingTransaction());
+        PendingTransaction transaction = getOrCreateTransaction(transactionId);
         synchronized (transaction) {
             Deque<Long> marks = transaction.ownerMarks.computeIfAbsent(loggingId, k -> new ArrayDeque<>());
             if (fresh) {
@@ -196,7 +246,9 @@ public final class HopperTransactionUtils {
             transaction.ownerMarks.remove(loggingId);
             transaction.lastBatchItems.remove(loggingId);
             if (transaction.ownerMarks.isEmpty()) {
-                pendingTransactions.remove(transactionId);
+                if (pendingTransactions.remove(transactionId, transaction)) {
+                    activeTransactionCount.decrementAndGet();
+                }
                 return;
             }
 
@@ -217,7 +269,7 @@ public final class HopperTransactionUtils {
             return false;
         }
 
-        PendingTransaction transaction = pendingTransactions.computeIfAbsent(transactionId, k -> new PendingTransaction());
+        PendingTransaction transaction = getOrCreateTransaction(transactionId);
         synchronized (transaction) {
             ItemStack previous = transaction.lastBatchItems.put(loggingId, item.clone());
             Deque<Long> marks = transaction.ownerMarks.get(loggingId);

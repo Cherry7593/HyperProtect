@@ -4,6 +4,7 @@ import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.PluginManager;
 
 import net.coreprotect.CoreProtect;
+import net.coreprotect.config.ConfigHandler;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.listener.block.BlockBreakListener;
 import net.coreprotect.listener.block.BlockBurnListener;
@@ -165,7 +166,11 @@ public final class ListenerHandler {
         pluginManager.registerEvents(new VehicleDestroyListener(), plugin);
         pluginManager.registerEvents(new VehicleMoveListener(), plugin);
         pluginManager.registerEvents(new TrackedEntityTeleportListener(), plugin);
-        pluginManager.registerEvents(new EntityMoveListener(), plugin);
+        // Folia cannot enumerate already-loaded entities at startup. The region-owned move
+        // event also discovers PDC-marked entities that never entered our location cache.
+        if (ConfigHandler.isFolia) {
+            pluginManager.registerEvents(new EntityMoveListener(), plugin);
+        }
         pluginManager.registerEvents(new EntityChunkListener(), plugin);
         pluginManager.registerEvents(new TrackedEntityRemoveListener(), plugin);
 

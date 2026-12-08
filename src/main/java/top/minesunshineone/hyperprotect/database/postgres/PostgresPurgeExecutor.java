@@ -553,24 +553,98 @@ public final class PostgresPurgeExecutor {
         return chunks;
     }
 
-    static long dropTimescaleChunk(Connection connection, String fullTable, TimescaleChunk chunk) throws SQLException {
-        long dropped = 0L;
-        if (chunk.fromInclusive() > Long.MIN_VALUE) {
-            try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?, newer_than => ?)")) {
-                ps.setString(1, fullTable);
-                ps.setLong(2, chunk.toExclusive());
-                ps.setLong(3, chunk.fromInclusive() - 1L);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs != null && rs.next()) {
-                        dropped++;
+    private static final String PURGE_LOCK_TIMEOUT = "2s";
+    private static final int MAX_LOCK_RETRIES = 3;
+    private static final long[] LOCK_RETRY_BACKOFF_MILLIS = { 200L, 500L, 1_000L };
+
+    private static boolean isLockNotAvailable(SQLException e) {
+        for (Throwable cur = e; cur != null; cur = cur.getCause()) {
+            if (cur instanceof SQLException sqlEx && "55P03".equals(sqlEx.getSQLState())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static <T> T runWithAutocommitLockTimeout(Connection connection, SqlOperation<T> op) throws SQLException {
+        if (!connection.getAutoCommit()) {
+            return op.run();
+        }
+        boolean timeoutSet = false;
+        try (Statement stmt = connection.createStatement()) {
+            if (stmt != null) {
+                stmt.execute("SET lock_timeout = '" + PURGE_LOCK_TIMEOUT + "'");
+                timeoutSet = true;
+            }
+        }
+        catch (SQLException ignored) {
+        }
+        try {
+            return op.run();
+        }
+        finally {
+            if (timeoutSet) {
+                try (Statement stmt = connection.createStatement()) {
+                    if (stmt != null) {
+                        stmt.execute("RESET lock_timeout");
                     }
+                }
+                catch (SQLException ignored) {
                 }
             }
         }
-        else {
-            dropped = dropTimescaleChunks(connection, fullTable, chunk.toExclusive());
+    }
+
+    private static <T> T runWithLockTimeoutRetry(Connection connection, SqlOperation<T> op) throws SQLException {
+        return retryLockNotAvailable(connection, () -> runWithAutocommitLockTimeout(connection, op));
+    }
+
+    private static <T> T retryLockNotAvailable(Connection connection, SqlOperation<T> op) throws SQLException {
+        boolean canRetry = connection.getAutoCommit();
+        SQLException lastLockError = null;
+        int maxAttempts = canRetry ? MAX_LOCK_RETRIES + 1 : 1;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            try {
+                return op.run();
+            }
+            catch (SQLException e) {
+                if (!canRetry || !isLockNotAvailable(e) || attempt >= MAX_LOCK_RETRIES) {
+                    throw e;
+                }
+                lastLockError = e;
+                try {
+                    Thread.sleep(LOCK_RETRY_BACKOFF_MILLIS[Math.min(attempt, LOCK_RETRY_BACKOFF_MILLIS.length - 1)]);
+                }
+                catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    e.addSuppressed(ie);
+                    throw e;
+                }
+            }
         }
-        return dropped;
+        throw lastLockError != null ? lastLockError : new SQLException("Lock retry exhausted", "55P03");
+    }
+
+    static long dropTimescaleChunk(Connection connection, String fullTable, TimescaleChunk chunk) throws SQLException {
+        return runWithLockTimeoutRetry(connection, () -> {
+            long dropped = 0L;
+            if (chunk.fromInclusive() > Long.MIN_VALUE) {
+                try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?, newer_than => ?)")) {
+                    ps.setString(1, fullTable);
+                    ps.setLong(2, chunk.toExclusive());
+                    ps.setLong(3, chunk.fromInclusive() - 1L);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs != null && rs.next()) {
+                            dropped++;
+                        }
+                    }
+                }
+            }
+            else {
+                dropped = dropTimescaleChunks(connection, fullTable, chunk.toExclusive());
+            }
+            return dropped;
+        });
     }
 
     static boolean hasMatchingRows(Connection connection, String fullTable, String whereClause) throws SQLException {
@@ -600,8 +674,14 @@ public final class PostgresPurgeExecutor {
                 "CALL recompress_chunk(?::regclass, true)"
         };
         for (String sql : candidates) {
-            if (tryExecuteOptionalChunkSql(connection, sql, qualifiedChunk)) {
-                return true;
+            try {
+                boolean ok = Boolean.TRUE.equals(runWithAutocommitLockTimeout(connection,
+                        () -> tryExecuteOptionalChunkSql(connection, sql, qualifiedChunk)));
+                if (ok) {
+                    return true;
+                }
+            }
+            catch (SQLException ignored) {
             }
         }
         LOGGER.fine("Optional TimescaleDB chunk recompression skipped for " + qualifiedChunk);
@@ -716,23 +796,25 @@ public final class PostgresPurgeExecutor {
     }
 
     static void detachAndDropPartition(Connection connection, String parentTable, String childPartition) throws SQLException {
-        String safeParent = PostgresSchema.validatePrefix(parentTable);
-        String safeChild = PostgresSchema.validatePrefix(childPartition);
-        try (Statement stmt = connection.createStatement()) {
-            try {
-                stmt.execute("ALTER TABLE " + safeParent + " DETACH PARTITION " + safeChild
-                        + (connection.getAutoCommit() ? " CONCURRENTLY" : ""));
+        String parent = PostgresSchema.validatePrefix(parentTable);
+        String child = quoteIdentifier(PostgresSchema.validatePrefix(childPartition)); // exact catalog spelling
+        String detach = "ALTER TABLE " + parent + " DETACH PARTITION " + child;
+        // Our parents have DEFAULT partitions, precluding DETACH CONCURRENTLY. Keep DETACH (or
+        // FINALIZE for an interrupted legacy purge) and DROP in a single statement/transaction.
+        // Failure rolls back both: a later purge can rediscover the child, and a standalone table
+        // of the same name can never reach DROP because DETACH must succeed first.
+        // In autocommit the local setting expires together with this DO; reference-locked callers
+        // already set their transaction timeout. Never overwrite a maintenance session's settings.
+        String localTimeout = connection.getAutoCommit() ? "SET LOCAL lock_timeout = '" + PURGE_LOCK_TIMEOUT + "'; " : "";
+        String sql = "DO $purge$ BEGIN " + localTimeout + "IF EXISTS (SELECT FROM pg_inherits WHERE inhparent = '" + parent
+                + "'::regclass AND inhrelid = '" + child + "'::regclass AND inhdetachpending) THEN "
+                + detach + " FINALIZE; ELSE " + detach + "; END IF; DROP TABLE " + child + "; END $purge$";
+        retryLockNotAvailable(connection, () -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute(sql);
             }
-            catch (SQLException concurrentlyFailure) {
-                if (!connection.getAutoCommit()) {
-                    throw concurrentlyFailure;
-                }
-                LOGGER.warning("DETACH PARTITION CONCURRENTLY failed on " + safeChild
-                        + " (" + concurrentlyFailure.getMessage() + "); retrying standard DETACH PARTITION.");
-                stmt.execute("ALTER TABLE " + safeParent + " DETACH PARTITION " + safeChild);
-            }
-            stmt.execute("DROP TABLE IF EXISTS " + safeChild);
-        }
+            return null;
+        });
     }
 
     static boolean requiresActiveEntitySpawnCheck(String table) {
@@ -768,44 +850,66 @@ public final class PostgresPurgeExecutor {
         if (!own && c.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
             throw new SQLException("Online reference checks require READ COMMITTED to see writers that committed while waiting for locks");
         }
-        Savepoint mark = null;
-        if (own) c.setAutoCommit(false);
-        else mark = c.setSavepoint();
-        boolean ended = false;
-        try {
-            try (Statement lock = c.createStatement()) {
-                if (own) {
-                    lock.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                }
-                lock.execute("LOCK TABLE " + trackingTable + " IN SHARE MODE");
-                if (quotedSlice != null) {
-                    lock.execute("LOCK TABLE " + quotedSlice + " IN SHARE ROW EXCLUSIVE MODE");
-                }
-            }
-            T result = op.run();
-            if (own) c.commit();
-            else c.releaseSavepoint(mark);
-            ended = true;
-            return result;
-        }
-        catch (SQLException | RuntimeException | Error e) {
+        int maxAttempts = own ? MAX_LOCK_RETRIES + 1 : 1;
+        SQLException lastLockError = null;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            Savepoint mark = null;
+            if (own) c.setAutoCommit(false);
+            else mark = c.setSavepoint();
+            boolean ended = false;
             try {
-                if (own) c.rollback();
-                else {
-                    c.rollback(mark);
-                    c.releaseSavepoint(mark);
+                try (Statement lock = c.createStatement()) {
+                    if (own) {
+                        lock.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                    }
+                    lock.execute("SET LOCAL lock_timeout = '" + PURGE_LOCK_TIMEOUT + "'");
+                    lock.execute("LOCK TABLE " + trackingTable + " IN SHARE MODE");
+                    if (quotedSlice != null) {
+                        lock.execute("LOCK TABLE " + quotedSlice + " IN SHARE ROW EXCLUSIVE MODE");
+                    }
                 }
+                T result = op.run();
+                if (own) c.commit();
+                else c.releaseSavepoint(mark);
                 ended = true;
+                return result;
             }
-            catch (SQLException rollbackFailure) {
-                e.addSuppressed(rollbackFailure);
+            catch (SQLException | RuntimeException | Error e) {
+                try {
+                    if (own) c.rollback();
+                    else {
+                        c.rollback(mark);
+                        c.releaseSavepoint(mark);
+                    }
+                    ended = true;
+                }
+                catch (SQLException rollbackFailure) {
+                    e.addSuppressed(rollbackFailure);
+                }
+                if (own && e instanceof SQLException sqlEx && isLockNotAvailable(sqlEx) && attempt < MAX_LOCK_RETRIES) {
+                    lastLockError = sqlEx;
+                }
+                else {
+                    throw e;
+                }
             }
-            throw e;
+            finally {
+                // Never implicitly commit an unrolled-back transaction on failure.
+                if (own && ended) c.setAutoCommit(true);
+            }
+            try {
+                Thread.sleep(LOCK_RETRY_BACKOFF_MILLIS[Math.min(attempt, LOCK_RETRY_BACKOFF_MILLIS.length - 1)]);
+            }
+            catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                if (lastLockError != null) {
+                    lastLockError.addSuppressed(ie);
+                    throw lastLockError;
+                }
+                throw new SQLException("Interrupted while backing off after lock_timeout", "55P03", ie);
+            }
         }
-        finally {
-            // Never implicitly commit an unrolled-back transaction on failure.
-            if (own && ended) c.setAutoCommit(true);
-        }
+        throw lastLockError != null ? lastLockError : new SQLException("Lock retry exhausted", "55P03");
     }
 
     static ActiveEntitySpawnPresence probeActiveEntitySpawnPresence(Connection connection, String prefix) throws SQLException {

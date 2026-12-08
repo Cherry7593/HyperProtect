@@ -18,7 +18,7 @@ final class LoggerPreLog {
 
     static CoreProtectPreLogEvent fire(String user, Location location, CoreProtectPreLogEvent.Action action, int actionId, Material material, EntityType entityType, String message) {
         CoreProtectPreLogEvent event = new CoreProtectPreLogEvent(user, location, action, actionId, material, entityType, message);
-        if (Config.getGlobal().API_ENABLED) {
+        if (Config.getGlobal().API_ENABLED && CoreProtectPreLogEvent.getHandlerList().getRegisteredListeners().length > 0) {
             CoreProtect plugin = CoreProtect.getInstance();
             Server server = plugin == null ? null : plugin.getServer();
             if (server != null) {

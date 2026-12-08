@@ -6,7 +6,9 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.logging.Logger;
 
@@ -173,10 +175,11 @@ public final class PostgresMaintenance {
             return null;
         }
         Integer maxConnections = queryIntSetting(connection, "SHOW max_connections");
-        int resolvedConnections = (maxConnections != null && maxConnections > 0) ? maxConnections : 100;
-        long chunkCount = queryChunkCount(connection);
+        if (maxConnections == null || maxConnections <= 0) return null;
+        Long chunkCount = queryChunkCount(connection);
+        if (chunkCount == null) return null; // No reliable capacity estimate; never authorize maintenance.
 
-        LockCapacityDiagnostic diagnostic = evaluateLockCapacity(maxLocks, resolvedConnections, chunkCount);
+        LockCapacityDiagnostic diagnostic = evaluateLockCapacity(maxLocks, maxConnections, chunkCount);
         if (diagnostic.insufficient()) {
             targetLogger.warning(diagnostic.toWarningMessage());
         }
@@ -205,12 +208,18 @@ public final class PostgresMaintenance {
                 : DatabaseType.POSTGRESQL;
         Logger targetLogger = logger != null ? logger : LOGGER;
 
-        String jit = queryStringSetting(connection, "SHOW jit");
-        String rawSharedBuffers = queryStringSetting(connection, "SHOW shared_buffers");
+        Map<String, String> settings = querySettingsBatch(connection,
+                resolvedMode.isTimescaleDB()
+                        ? "'jit','shared_buffers','max_locks_per_transaction','timescaledb.enable_chunk_skipping'"
+                        : "'jit','shared_buffers','max_locks_per_transaction'");
+        String jit = settings != null ? settings.get("jit") : queryStringSetting(connection, "SHOW jit");
+        String rawSharedBuffers = settings != null ? settings.get("shared_buffers") : queryStringSetting(connection, "SHOW shared_buffers");
         Long sharedBuffersBytes = PostgresTuningGenerator.parsePostgresSizeBytes(rawSharedBuffers);
-        Integer maxLocks = queryIntSetting(connection, "SHOW max_locks_per_transaction");
+        Integer maxLocks = settings != null
+                ? parseOptionalInt(settings.get("max_locks_per_transaction"))
+                : queryIntSetting(connection, "SHOW max_locks_per_transaction");
         String chunkSkipping = resolvedMode.isTimescaleDB()
-                ? queryStringSetting(connection, "SHOW timescaledb.enable_chunk_skipping")
+                ? (settings != null ? settings.get("timescaledb.enable_chunk_skipping") : queryStringSetting(connection, "SHOW timescaledb.enable_chunk_skipping"))
                 : null;
 
         long estimatedBudgetBytes = (sharedBuffersBytes != null && sharedBuffersBytes >= 512L * PostgresTuningGenerator.MIB)
@@ -251,6 +260,48 @@ public final class PostgresMaintenance {
                 immutableHints);
     }
 
+    private static Integer parseOptionalInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        }
+        catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static Map<String, String> querySettingsBatch(Connection connection, String quotedNameList) {
+        String sql = "SELECT name, current_setting(name, true) FROM unnest(ARRAY[" + quotedNameList + "]) AS t(name)";
+        Savepoint savepoint = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                savepoint = connection.setSavepoint();
+            }
+            Map<String, String> result = null;
+            try (Statement statement = connection.createStatement();
+                 ResultSet rs = statement.executeQuery(sql)) {
+                if (rs != null) {
+                    result = new HashMap<>();
+                    while (rs.next()) {
+                        String name = rs.getString(1);
+                        String value = rs.getString(2);
+                        if (name != null && value != null && !value.isBlank()) {
+                            result.put(name.trim(), value.trim());
+                        }
+                    }
+                }
+            }
+            releaseQuietly(connection, savepoint);
+            return (result != null && !result.isEmpty()) ? result : null;
+        }
+        catch (SQLException ignored) {
+            rollbackAndReleaseQuietly(connection, savepoint);
+            return null;
+        }
+    }
+
     private static String queryStringSetting(Connection connection, String sql) {
         Savepoint savepoint = null;
         try {
@@ -289,7 +340,7 @@ public final class PostgresMaintenance {
         }
     }
 
-    private static long queryChunkCount(Connection connection) {
+    private static Long queryChunkCount(Connection connection) {
         String sql = "SELECT COUNT(*) FROM timescaledb_information.chunks WHERE hypertable_schema = current_schema()";
         Savepoint savepoint = null;
         try {
@@ -298,7 +349,8 @@ public final class PostgresMaintenance {
             }
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
-                long count = (rs != null && rs.next()) ? Math.max(0L, rs.getLong(1)) : 0L;
+                Long count = rs != null && rs.next() ? rs.getLong(1) : null;
+                if (count != null && (rs.wasNull() || count < 0)) count = null;
                 releaseQuietly(connection, savepoint);
                 return count;
             }
@@ -306,7 +358,7 @@ public final class PostgresMaintenance {
         catch (SQLException ignored) {
             rollbackAndReleaseQuietly(connection, savepoint);
         }
-        return 0L;
+        return null;
     }
 
     private static void releaseQuietly(Connection connection, Savepoint savepoint) {

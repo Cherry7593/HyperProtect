@@ -21,6 +21,7 @@ import net.coreprotect.consumer.Queue;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.paper.PaperAdapter;
+import net.coreprotect.utility.HopperTransactionUtils;
 
 public final class BlockPreDispenseListener extends Queue implements Listener {
 
@@ -41,7 +42,8 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
 
         BlockData blockData = block.getBlockData();
         if (blockData instanceof Dispenser) {
-            if (!useForDroppers && block.getType() == Material.DROPPER) {
+            boolean isDropper = block.getType() == Material.DROPPER;
+            if (!useForDroppers && isDropper) {
                 useForDroppers = true;
             }
 
@@ -49,7 +51,6 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
                 return;
             }
             // Fix B2: respect dispensers: false and fine-grained dispenser-container / hopper-container-transfer switches
-            boolean isDropper = block.getType() == Material.DROPPER;
             FarmControlConfig farmConfig = FarmControlConfig.active();
             if (isDropper) {
                 if (!config.HOPPER_TRANSACTIONS || !farmConfig.isHopperContainerTransfer()) {
@@ -68,8 +69,14 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
                 return;
             }
 
-            String locationKey = world.getUID().toString() + "." + block.getX() + "." + block.getY() + "." + block.getZ();
             if (config.DUPLICATE_SUPPRESSION) {
+                String worldUid = HopperTransactionUtils.getWorldUidString(world);
+                String locationKey = new StringBuilder(worldUid.length() + 24)
+                        .append(worldUid).append('.')
+                        .append(block.getX()).append('.')
+                        .append(block.getY()).append('.')
+                        .append(block.getZ())
+                        .toString();
                 String eventKey = event.getSlot() + "." + item.getType().name() + ":" + item.getAmount();
 
                 if (item.hasItemMeta()) {
@@ -80,8 +87,8 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
                     }
                 }
 
-                ConcurrentHashMap<String, Long> locationMap = ConfigHandler.dispenserNoChange.computeIfAbsent(locationKey, k -> new ConcurrentHashMap<>());
-                Long lastNoChangeTime = locationMap.get(eventKey);
+                ConcurrentHashMap<String, Long> locationMap = ConfigHandler.dispenserNoChange.get(locationKey);
+                Long lastNoChangeTime = locationMap != null ? locationMap.get(eventKey) : null;
 
                 long currentTime = System.currentTimeMillis();
                 if (lastNoChangeTime != null && (currentTime - lastNoChangeTime) < CACHE_EXPIRY_TIME) {
@@ -89,16 +96,25 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
                     return;
                 }
 
-                ConfigHandler.dispenserNoChange.remove(locationKey);
+                if (locationMap != null) {
+                    ConfigHandler.dispenserNoChange.remove(locationKey);
+                }
                 ConfigHandler.dispenserPending.put(locationKey, new Object[] { eventKey, currentTime, event.getSlot(), item.clone() });
             }
-            else {
+            else if (!ConfigHandler.dispenserNoChange.isEmpty() || !ConfigHandler.dispenserPending.isEmpty()) {
+                String worldUid = HopperTransactionUtils.getWorldUidString(world);
+                String locationKey = new StringBuilder(worldUid.length() + 24)
+                        .append(worldUid).append('.')
+                        .append(block.getX()).append('.')
+                        .append(block.getY()).append('.')
+                        .append(block.getZ())
+                        .toString();
                 ConfigHandler.dispenserNoChange.remove(locationKey);
                 ConfigHandler.dispenserPending.remove(locationKey);
             }
 
             // Process the inventory transaction
-            String user = block.getType() == Material.DROPPER ? "#dropper" : "#dispenser";
+            String user = isDropper ? "#dropper" : "#dispenser";
             BlockState blockState = PaperAdapter.ADAPTER.getBlockState(block, false);
             ItemStack[] inventory = ((InventoryHolder) blockState).getInventory().getStorageContents();
             InventoryChangeListener.inventoryTransaction(user, blockState, inventory);

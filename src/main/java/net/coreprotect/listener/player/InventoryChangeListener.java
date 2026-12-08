@@ -687,8 +687,9 @@ public final class InventoryChangeListener implements Listener {
             return;
         }
 
-        boolean hopperTransactions = Config.getConfig(location.getWorld()).HOPPER_TRANSACTIONS;
-        if (!hopperTransactions && !Config.getConfig(location.getWorld()).CONTAINER_TRANSACTIONS) {
+        Config sourceWorldConfig = Config.getConfig(location.getWorld());
+        boolean hopperTransactions = sourceWorldConfig.HOPPER_TRANSACTIONS;
+        if (!hopperTransactions && !sourceWorldConfig.CONTAINER_TRANSACTIONS) {
             return;
         }
 
@@ -737,6 +738,9 @@ public final class InventoryChangeListener implements Listener {
 
     private static void recordUnloggedInventoryMove(Location sourceLocation, InventoryHolder sourceHolder, Inventory destination,
             InventoryHolder destinationHolder, ItemStack item) {
+        if (!HopperTransactionUtils.hasAnyTransaction()) {
+            return;
+        }
         if ((!Validate.isContainer(sourceHolder) && !CraftEngineBridge.isVirtualContainer(sourceHolder))
                 || (!Validate.isContainer(destinationHolder) && !CraftEngineBridge.isVirtualContainer(destinationHolder))
                 || item == null || item.getAmount() <= 0

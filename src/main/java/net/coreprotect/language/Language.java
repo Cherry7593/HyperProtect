@@ -439,6 +439,8 @@ public class Language {
         defaults.put(Phrase.UPDATE_ERROR, "An error occurred while checking for updates.");
         defaults.put(Phrase.UPDATE_HEADER, "{0} Update");
         defaults.put(Phrase.UPDATE_NOTICE, "Notice: {0} is now available.");
+        defaults.put(Phrase.UPGRADE_INDEX_COMPLETED, "Index maintenance pass finished ({0} successful statement(s) in {1}s); see preceding warnings for skipped work.");
+        defaults.put(Phrase.UPGRADE_INDEX_STARTED, "Starting opt-in TimescaleDB index maintenance; database writes may wait.");
         defaults.put(Phrase.UPGRADE_IN_PROGRESS, "Upgrade in progress. Please try again later.");
         defaults.put(Phrase.USAGE_GIVE, "{0} give #<token>");
         defaults.put(Phrase.USAGE_LOOKUP, "{0} l <params>");

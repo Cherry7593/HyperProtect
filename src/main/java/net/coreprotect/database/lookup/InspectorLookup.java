@@ -382,6 +382,55 @@ public final class InspectorLookup {
         return new WrappedQuery(wrapped.build(), joinRollback);
     }
 
+    record SlicePage<T>(List<T> rows, boolean hasMore) {
+    }
+
+    @FunctionalInterface
+    interface DisjointSliceFetcher<T> {
+        SlicePage<T> fetch(long minTime, long maxTimeExclusive, int remainingLimit) throws SQLException;
+    }
+
+    /**
+     * C9: Accumulates page-1 ({@code offset == 0}) inspector rows across disjoint half-open
+     * {@code [minTime, maxTimeExclusive)} time slices from newest to oldest without ever rescanning
+     * or discarding already-hydrated hot rows. Exact because inspector ordering is strictly descending
+     * by {@code (time, rowid)} and slice intervals partition {@code [minTimeFloor, +inf)} with no gaps
+     * or overlaps.
+     */
+    static <T> SlicePage<T> fetchDisjointPageOne(long anchorTime, long minTimeFloor, int safeLimit,
+            DisjointSliceFetcher<T> fetcher) throws SQLException {
+        long[] starts = net.coreprotect.database.Lookup.steppedProbeStarts(anchorTime, minTimeFloor, false);
+        List<T> collected = new java.util.ArrayList<>(safeLimit);
+        long upperExclusive = 0L;
+        for (long sliceStart : starts) {
+            int remaining = safeLimit - collected.size();
+            if (remaining == 0) {
+                break; // Probe the entire remaining (older) range once below.
+            }
+            SlicePage<T> slice = fetcher.fetch(sliceStart, upperExclusive, remaining);
+            if (slice != null && slice.rows != null && !slice.rows.isEmpty()) {
+                collected.addAll(slice.rows);
+            }
+            if (slice != null && slice.hasMore) {
+                return new SlicePage<>(collected, true);
+            }
+            upperExclusive = sliceStart;
+        }
+        int remaining = safeLimit - collected.size();
+        if (remaining <= 0) {
+            // Exactly safeLimit rows already collected from prior slices; probe final slice for 1 extra row
+            // only to know whether more rows exist on page 2.
+            SlicePage<T> probeMore = fetcher.fetch(minTimeFloor, upperExclusive, 1);
+            boolean hasMore = probeMore != null && (probeMore.hasMore || (probeMore.rows != null && !probeMore.rows.isEmpty()));
+            return new SlicePage<>(collected, hasMore);
+        }
+        SlicePage<T> tail = fetcher.fetch(minTimeFloor, upperExclusive, remaining);
+        if (tail != null && tail.rows != null && !tail.rows.isEmpty()) {
+            collected.addAll(tail.rows);
+        }
+        return new SlicePage<>(collected, tail != null && tail.hasMore);
+    }
+
     static PreparedPage preparePage(String baseTable, String index, LookupRaw.BoundSql where,
             String columns, String order, boolean includeRollbackStateJoin, int page, int limit) {
         return preparePage(baseTable, index, where, columns, order, includeRollbackStateJoin, false, -1, page, limit);

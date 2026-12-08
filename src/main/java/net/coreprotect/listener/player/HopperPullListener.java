@@ -38,11 +38,15 @@ public final class HopperPullListener {
 
         Inventory sourceInventory = sourceHolder.getInventory();
         Inventory destinationInventory = destinationHolder.getInventory();
-        String transactionId = HopperTransactionUtils.getTransactionId(location);
         Config sourceConfig = Config.getConfig(location.getWorld());
         boolean hopperTransactions = sourceConfig.HOPPER_TRANSACTIONS && FarmControlConfig.active().isHopperContainerTransfer();
         boolean willLog = hopperTransactions && sourceConfig.CONTAINER_TRANSACTIONS
                 && (!sourceConfig.HOPPER_FILTER_META || item.hasItemMeta());
+        if (!willLog && !HopperTransactionUtils.hasAnyTransaction()) {
+            return;
+        }
+
+        String transactionId = HopperTransactionUtils.getTransactionId(location);
         boolean destIsHopper = Validate.isContainer(destinationHolder) && Validate.isHopper(destinationHolder);
         Location destinationLocation = destIsHopper ? destinationInventory.getLocation() : null;
         String destTransactionId = destinationLocation != null ? HopperTransactionUtils.getTransactionId(destinationLocation) : null;
@@ -99,8 +103,15 @@ public final class HopperPullListener {
         }
     }
 
+    static boolean hasPendingPull(Location location) {
+        if (pendingPulls.isEmpty() || location == null || location.getWorld() == null) {
+            return false;
+        }
+        return pendingPulls.containsKey(HopperTransactionUtils.getTransactionId(location));
+    }
+
     static void flushPendingPull(Location location, ItemStack[] checkpoint) {
-        if (location == null || location.getWorld() == null || checkpoint == null) {
+        if (pendingPulls.isEmpty() || location == null || location.getWorld() == null || checkpoint == null) {
             return;
         }
 

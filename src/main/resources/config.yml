@@ -22,6 +22,8 @@ postgres-async-commit: true
 
 # TimescaleDB cold compression window (history is preserved): auto adapts to daily volume and DB memory, or set a fixed duration such as 12h, 3d.
 timescaledb-hot-window: auto
+# Enable only during a maintenance window: compressed-index DDL may block database writes.
+timescaledb-index-maintenance: false
 
 # MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)
 mysql-host: 127.0.0.1

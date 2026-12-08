@@ -317,6 +317,7 @@ public class PluginInitializationService {
 
         EntitySpawnTracking.initializeLoadedEntities();
         Consumer.startConsumer();
+        net.coreprotect.database.Database.scheduleDeferredPostgresUpgradesIfNeeded();
     }
 
     /**

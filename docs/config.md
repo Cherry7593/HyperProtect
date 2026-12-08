@@ -8,6 +8,8 @@ HyperProtect supports `postgresql` (the bundled default), `timescaledb`, and `my
 
 Start with an empty database/schema. HyperProtect creates its current tables using the configured prefix (`hp_` by default) and 32-bit audit type IDs. Changing the backend, database, schema or prefix selects a different dataset; it does not migrate history.
 
+`timescaledb-index-maintenance` 默认 `false`。仅在允许审计写入短时等待的维护窗口开启，并执行 `/hp reload`。任务只检查当前生效的目标；失败项可在下一个维护窗口重试。结束后关闭并重载。该选项不改变数据保留期限，也不适用于原生 PostgreSQL 或 MySQL。
+
 ## 自动期限：一般保持 `auto` 即可
 
 | 配置项 | `auto` 做什么 | 手动示例 |

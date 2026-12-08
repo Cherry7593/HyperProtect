@@ -664,16 +664,17 @@ public class Lookup extends Queue {
         LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
                 ? sharedEntitySpawnCache
                 : new LookupRaw.EntitySpawnCache();
-        java.util.function.LongFunction<List<Object[]>> fetch = lowerBound -> LookupRaw.performLookupRawInternal(statement,
+        java.util.function.BiFunction<Long, Integer, List<Object[]>> fetch = (lowerBound, minWinners) -> LookupRaw.performLookupRawInternal(statement,
                 user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actions, entityActionFilter,
-                messageFilters, entityContext, location, radius, rowData, lowerBound, endTime, offset, size + 1, restrictWorld,
-                true, entityContainerId, rollbackState, cursor, cursorOffset, worldId, value -> source[0] = value, entitySpawnCache);
+                messageFilters, entityContext, location, radius, rowData, lowerBound.longValue(), endTime, offset, size + 1, restrictWorld,
+                true, entityContainerId, rollbackState, cursor, cursorOffset, worldId, value -> source[0] = value, entitySpawnCache, minWinners.intValue());
         List<Object[]> raw = null;
         // Chronological top-N on partitioned PostgreSQL 17 / compressed TimescaleDB hypertables can lock
         // and scan all historical chunks even when the newest rows already fill the requested page. Probe
         // stepped recent suffixes first ([5m ->] 24h -> 7d -> 30d -> 180d -> full): a full page (> size rows,
         // even after OFFSET) is mathematically guaranteed to be the exact global top-N. Sparse/old areas
         // smoothly expand all the way to the original bounds while reusing pre-resolved entity spawns.
+        // For 2-step hydration plans, pass minWinners = size + 1 so undersized probes skip hydration queries.
         DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
         boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
                 && LookupRaw.useRollbackStateTable(dbType);
@@ -685,7 +686,7 @@ public class Lookup extends Queue {
             long anchor = cursor != null ? cursor.getTime() : endTime > 0 ? endTime : System.currentTimeMillis() / 1000L;
             for (long probeStart : steppedProbeStarts(anchor, startTime, isGlobalUnfiltered, skipProbeAtOrAbove)) {
                 source[0] = 0;
-                raw = fetch.apply(probeStart);
+                raw = fetch.apply(probeStart, size + 1);
                 hasQueryResult(raw, true);
                 if (raw.size() > size) {
                     break;
@@ -695,7 +696,7 @@ public class Lookup extends Queue {
         }
         if (raw == null) {
             source[0] = 0;
-            raw = fetch.apply(startTime);
+            raw = fetch.apply(startTime, 0);
             hasQueryResult(raw, true);
         }
         LookupCursor next = null;

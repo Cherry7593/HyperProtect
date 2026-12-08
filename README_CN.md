@@ -44,7 +44,7 @@
 - **无锁队列 + 二进制 `COPY` 批量写入**：采用无锁 MPSC 队列（支持有界磁盘溢出）搭配 Hi-Lo 序列号预分配，走 PostgreSQL 原生 **Binary `COPY`** / `UNNEST` 批写，彻底告别逐行 `INSERT` 网络往返与主线程抖动。
 - **时间分片 + 128×128 空间网格索引**：所有事件表按时间自动切块（12h / 3d / 7d），配合 `(wid, grid_x, grid_z, time DESC, rowid DESC)` 与 `(wid, x, z, y, time DESC, rowid DESC)` 索引。`/co i`、`/co l`、`/co near` 可直接按时间裁剪分片、下推 `grid_x`/`grid_z` 精准命中索引；首页先探查近期热块，第 2 页起通过标量 `time <= ?` 游标继续裁剪历史分片。
 - **延迟关联 + 跳过无谓全表扫描**：查询内层直查基表、不展开视图，仅对最终返回的一页结果延迟关联元数据与回滚表；`#rolledback` 与容器/告示牌还原直接从体量极小的 `hp_rollback_state` 反查驱动。
-- **秒级在线清理**：`/hp purge` 直接调用 TimescaleDB `drop_chunks`（按块安全检测活跃实体引用）或 PG17 `DETACH PARTITION CONCURRENTLY` 整块卸载过期数据，替代耗时数小时的 `DELETE` 锁表扫描。
+- **秒级在线清理**：`/hp purge` 直接调用 TimescaleDB `drop_chunks`（按块安全检测活跃实体引用）或 PG17 原子执行的分区分离与删除 整块卸载过期数据，替代耗时数小时的 `DELETE` 锁表扫描。
 
 ### 为什么更省存储？
 
@@ -63,7 +63,7 @@
 | **写入管线** | 批量 `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 |
 | **回滚状态更新** | 原地 `UPDATE` 事件表 | 事件表纯追加 + 独立 `hp_rollback_state` | 事件表纯追加 + 独立 `hp_rollback_state`（不触发解压重写） |
 | **NBT / 头颅存储** | 每行重复存储 | LZ4 压缩 + SHA-256 字典去重 | LZ4 压缩 + SHA-256 字典去重 |
-| **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 秒级 `DETACH PARTITION CONCURRENTLY` | 按块安全秒级 `drop_chunks` |
+| **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 在同一事务中分离并删除分区 | 按块安全秒级 `drop_chunks` |
 
 ## 运行要求与快速开始
 
@@ -86,13 +86,19 @@ postgresql-username: hyperprotect
 postgresql-password: "" # 或通过环境变量 HYPERPROTECT_PG_PASSWORD 注入
 ```
 
-3. 使用 **TimescaleDB** 时，请先在目标库中启用扩展：
+3. **数据库扩展自动开启（无需手动建表/建索引）**：
+   - 首次启动时，插件会自动尝试开启 `timescaledb`（当 `database-type: timescaledb` 且目标库尚未建立原生分区表时）以及 `pg_trgm`（加速聊天/命令模糊搜索）。
+   - 如果你的数据库账号是**非超级用户（最小权限账号）**，只需在首次启动前由管理员手动执行一次即可：
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE EXTENSION IF NOT EXISTS pg_trgm; -- 可选：加速聊天/命令关键词检索
 ```
 
-**从旧版本升级 PostgreSQL 或 TimescaleDB 到 26.12.5：** 建议在维护窗口首次启动。插件会扫描一次事件表，回填历史回滚标记；启用索引创建时，还会重建缺少行 ID 排序键的旧事件索引。请勿删除 `<prefix>schema_migrations` 迁移记录，否则重新回填可能覆盖之后的还原结果。含压缩数据块的超表会保留原索引，启动日志会给出可在维护窗口执行的重建 SQL。
+4. **可选的低峰期索引维护**：
+   - 默认启动和重载不会对已压缩的超表执行重型索引升级。跳过这些优化不会影响审计数据或正常使用。请勿删除 `<prefix>schema_migrations`。
+   - 在维护窗口设置 `timescaledb-index-maintenance: true` 后执行 `/hp reload` 或重启。后台任务检查当前数据库、schema 和表前缀的缺失及旧版索引。索引操作可能阻塞写入：等锁超时 5 秒，单条语句超时 60 秒。检查日志后将开关改回 `false` 并重载，避免后续重复启动维护。
+   - 要求 TimescaleDB ≥ 2.18 且已确认锁容量充足。检查或升级失败时，排除原因后在维护窗口再次重载；已有原生 PG17 分区的数据库仍保持原生模式。
 
 ## 常用命令与检查器
 

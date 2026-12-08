@@ -73,6 +73,7 @@ public class Config {
     public String MYSQL_USERNAME;
     public String MYSQL_PASSWORD;
     public int TIMESCALE_HOT_WINDOW_SECONDS;
+    public boolean TIMESCALE_INDEX_MAINTENANCE;
     public String POSTGRES_HOST;
     public String POSTGRES_DATABASE;
     public String POSTGRES_SCHEMA;
@@ -154,6 +155,7 @@ public class Config {
         DEFAULT_VALUES.put("mysql-username", "root");
         DEFAULT_VALUES.put("mysql-password", "");
         DEFAULT_VALUES.put("timescaledb-hot-window", "auto");
+        DEFAULT_VALUES.put("timescaledb-index-maintenance", "false");
         DEFAULT_VALUES.put("postgresql-host", "127.0.0.1");
         DEFAULT_VALUES.put("postgresql-port", "5432");
         DEFAULT_VALUES.put("postgresql-database", "hyperprotect");
@@ -210,6 +212,7 @@ public class Config {
         DEFAULT_VALUES.put("worldedit", "true");
 
         HEADERS.put("database-type", new String[] { "# Database engine: timescaledb | postgresql | mysql" });
+        HEADERS.put("timescaledb-index-maintenance", new String[] { "# Enable heavy compressed-index upgrades only during a maintenance window; writes may wait." });
         HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto or a fixed duration such as 12h, 3d" });
         HEADERS.put("table-prefix", new String[] { "# Database table prefix" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)" });
@@ -284,6 +287,7 @@ public class Config {
         this.MYSQL_DATABASE = this.getString("mysql-database");
         this.MYSQL_USERNAME = this.getCredentialString("mysql-username");
         this.MYSQL_PASSWORD = this.getCredentialString("mysql-password");
+        this.TIMESCALE_INDEX_MAINTENANCE = this.getBoolean("timescaledb-index-maintenance", false);
         this.TIMESCALE_HOT_WINDOW_SECONDS = WindowSetting.parse("timescaledb-hot-window", this.getString("timescaledb-hot-window", "auto"), 3600, 365 * 86400);
         this.POSTGRES_HOST = this.getString("postgresql-host");
         int postgresPort = this.getInt("postgresql-port", 5432);
