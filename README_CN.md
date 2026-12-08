@@ -21,9 +21,9 @@
 
 **HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
-> **与 CoreProtect 功能 100% 完全一致（只增不减）**：HyperProtect 完整保留了 CoreProtect 的**全部**日志记录、检查器、查询、回滚、还原、预览、清理、WorldEdit/FAWE 联动、命令（`/co`、`/core`、`/coreprotect`、`/hp`）、权限节点（同时兼容 `coreprotect.*` 与 `hyperprotect.*`）以及 `CoreProtectAPI` 接口——**没有任何功能缺失**。为了开箱即用的生产性能，部分高噪声记录项（如漏斗传输、聊天、命令、进退服、树叶腐烂、植物生长、水流等）仅在默认配置中设为关闭，相关功能均完整保留，随时可在 `config.yml` 中一键重新开启。*（仅移除了不适合生产环境的旧版嵌入式 SQLite，统一采用 PostgreSQL / TimescaleDB / MySQL。）*
+> **与 CoreProtect 功能 100% 一致**：完整保留所有命令（`/co`、`/hp`）、权限（`coreprotect.*` / `hyperprotect.*`）、`CoreProtectAPI` 及全部日志与回滚功能（高噪声项仅默认关闭，可随时在 `config.yml` 开启；旧版 SQLite 已替换为 PostgreSQL / TimescaleDB / MySQL）。
 >
-> 本项目基于 [CoreProtect](https://github.com/PlayPro/CoreProtect) 并遵循 **The Artistic License 2.0** 协议（完整保留原始 [LICENSE](LICENSE)）。为独立社区分支，与 PlayPro 无官方隶属关系。
+> 基于 [CoreProtect](https://github.com/PlayPro/CoreProtect) 的独立社区分支，遵循 **The Artistic License 2.0**（[LICENSE](LICENSE)），与 PlayPro 无官方隶属关系。
 
 ## 核心特性
 
@@ -136,7 +136,7 @@ HyperProtect 使用 [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912
 
 [![bStats Graph](https://bstats.org/signatures/bukkit/HyperProtect.svg)](https://bstats.org/plugin/bukkit/HyperProtect/35912)
 
-## 从源码构建与自动发布
+## 从源码构建
 
 由于依赖 `paper-api:26.3`，编译需要 **JDK 25**（通过 `--release 21` 输出 **Java 21** 字节码，可在 Java 21+ / 25 服务端运行）：
 
@@ -145,19 +145,12 @@ mvn test     # 运行单元测试
 mvn package  # 构建 shaded JAR：target/HyperProtect-<version>.jar
 ```
 
-- **CI**：每次向 `main` 分支提交或发起 PR 都会通过 [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml) 自动编译与测试。
-- **自动发版**：推送版本标签（例如 `v26.12.6`）会触发 [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml)，自动完成编译测试、创建 GitHub Release、推送新版本至 Modrinth 并同步项目介绍（需在仓库 Actions Secrets 中配置 `MODRINTH_TOKEN`）。
-
 ## 交流群
 
 欢迎加入 **HyperProtect 插件交流群**（反馈问题、交流数据库调优与使用经验）：
 
 [![QQ 交流群](https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1064723125-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white)](https://qm.qq.com/q/3XXJQfqu2Q)
 
-点击上方徽章或链接一键加入：[HyperProtect 插件交流群（1064723125）](https://qm.qq.com/q/3XXJQfqu2Q)
-
 ## 开源协议
 
 HyperProtect 采用 **The Artistic License 2.0** 开源协议，完整条款请参阅 [LICENSE](LICENSE)。
-
-**MySQL 导入安全：** `/hp migrate start` 只写入新的 `hpi_…_` 暂存表前缀，不合并到在线表。请使用一致的只读源库备份，以相同来源和过滤条件续传。重置断点会开始新的导入，不会删除暂存表。切换前请核对行数、用户与世界映射、元数据兼容性并抽样验证回滚；停服备份后再更改 `table-prefix`。导入期间产生的在线记录不会自动合并。遇到无法识别的旧版方块或物品元数据，导入会停止，不会将暂存表标记为可切换。

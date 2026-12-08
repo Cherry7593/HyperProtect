@@ -21,9 +21,9 @@
 
 **HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
 
-> **100% Feature Parity with CoreProtect**: HyperProtect retains **every** CoreProtect logging, inspection, lookup, rollback, restore, preview, purge, WorldEdit/FAWE integration, command (`/co`, `/core`, `/coreprotect`, `/hp`), permission (`coreprotect.*` & `hyperprotect.*`), and `CoreProtectAPI` feature — **no gameplay or logging features are removed**. High-noise loggers (such as hopper transfers, chat, commands, sessions, leaf decay, growth, and liquid flow) remain fully built-in and are simply toggled off by default in `config.yml` for cleaner out-of-the-box performance; you can re-enable any of them at any time. *(Only legacy embedded SQLite is retired in favor of production-grade PostgreSQL / TimescaleDB / MySQL.)*
+> **100% CoreProtect Feature Parity**: Retains all CoreProtect commands (`/co`, `/hp`), permissions (`coreprotect.*` & `hyperprotect.*`), `CoreProtectAPI`, and logging/rollback features (high-noise loggers are off by default in `config.yml` and can be re-enabled anytime; legacy SQLite is replaced by PostgreSQL / TimescaleDB / MySQL).
 >
-> Based on [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** (original [LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE) preserved). Independent community fork, not affiliated with or endorsed by PlayPro.
+> Independent community fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** ([LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE)); not affiliated with PlayPro.
 
 ## Key Enhancements Beyond CoreProtect
 
@@ -136,7 +136,7 @@ HyperProtect uses [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912) 
 
 [![bStats Graph](https://bstats.org/signatures/bukkit/HyperProtect.svg)](https://bstats.org/plugin/bukkit/HyperProtect/35912)
 
-## Building & Automated Releases
+## Building
 
 Requires **JDK 25** to compile against `paper-api:26.3` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
 
@@ -145,19 +145,12 @@ mvn test     # Run unit tests
 mvn package  # Build shaded JAR at target/HyperProtect-<version>.jar
 ```
 
-- **CI**: Every push and pull request to `main` is verified via [GitHub Actions](https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml).
-- **Releases**: Bumping `<version>` in `pom.xml` on `main` or pushing a version tag (e.g. `v26.12.6`) triggers [Release & Modrinth Publish](https://github.com/MineSunshineone/HyperProtect/actions/workflows/release.yml) to build, publish a GitHub Release, upload the JAR to Modrinth, and sync `README.md`.
-
 ## Community
 
 Join the **HyperProtect QQ Group** for support, database tuning tips, and feedback:
 
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1064723125-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white)](https://qm.qq.com/q/3XXJQfqu2Q)
 
-Click the badge above or open directly: [HyperProtect QQ Group (1064723125)](https://qm.qq.com/q/3XXJQfqu2Q)
-
 ## License
 
 HyperProtect is licensed under **The Artistic License 2.0**. See [LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE) for full terms.
-
-**MySQL import safety:** `/hp migrate start` writes to a new isolated `hpi_…_` table prefix, never the live tables. Use a consistent, read-only source backup. Resume with the same source and filters. Resetting the checkpoint starts a new import; it does not delete staging tables. Validate row counts, actor/world mappings, metadata compatibility and a sample rollback before cutover. Stop the server and back up the live database before changing `table-prefix`. This is not a merge: new live activity is not copied to staging. Unknown legacy block/item metadata stops the import rather than marking the staging prefix ready.
