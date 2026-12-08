@@ -481,7 +481,7 @@ public class ItemUtils {
             }
 
             if (sanitized && ConfigHandler.EDITION_BRANCH.contains("-dev")) {
-                LOGGER.warning("CoreProtect failed to serialize metadata after targeted type sanitization.");
+                LOGGER.warning("HyperProtect failed to serialize metadata after targeted type sanitization.");
             }
             ErrorReporter.report(failure, ConfigHandler.EDITION_BRANCH.contains("-dev"));
         }
@@ -695,7 +695,7 @@ public class ItemUtils {
     }
 
     private static void logSanitizedMetadata(Set<String> problematicTypes, String registryLocation) {
-        StringBuilder message = new StringBuilder("CoreProtect sanitized unsupported metadata during byte serialization (types: ");
+        StringBuilder message = new StringBuilder("HyperProtect sanitized unsupported metadata during byte serialization (types: ");
         message.append(String.join(", ", problematicTypes));
         if (registryLocation != null) {
             message.append(", missing key: ").append(registryLocation);

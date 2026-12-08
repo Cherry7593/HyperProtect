@@ -114,7 +114,7 @@ public class PluginChannelHandshakeListener implements PluginMessageListener, Li
         }
         catch (IOException exception) {
             if (Config.getGlobal().NETWORK_DEBUG) {
-                Chat.console("Ignored malformed CoreProtect handshake from " + player.getName() + ": " + exception.getClass().getSimpleName());
+                Chat.console("Ignored malformed HyperProtect handshake from " + player.getName() + ": " + exception.getClass().getSimpleName());
             }
             return;
         }

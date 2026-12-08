@@ -1323,9 +1323,10 @@ public final class PostgresSchema {
             IndexTarget target = parseCreateIndexTarget(ddl);
             if (target != null && compressedHypertables.contains(target.tableName().toLowerCase(Locale.ROOT))) {
                 if (!indexExistsInCurrentSchema(connection, target.indexName())) {
-                    LOGGER.warning("检测到超表 " + target.tableName()
-                            + " 已存在压缩数据块，启动阶段已跳过新建索引 " + target.indexName()
-                            + " 以避免阻塞启动或触发锁表限制。请在维护窗口确认 max_locks_per_transaction >= 4096 后手动执行：" + ddl);
+                    LOGGER.warning("Hypertable " + target.tableName()
+                            + " already has compressed chunks; intentionally skipping creation of index " + target.indexName()
+                            + " during startup to avoid blocking startup or hitting lock limits (normal plugin functionality and data integrity are unaffected). "
+                            + "You can run this manually during an off-peak maintenance window after confirming max_locks_per_transaction >= 4096: " + ddl);
                 }
                 return false;
             }

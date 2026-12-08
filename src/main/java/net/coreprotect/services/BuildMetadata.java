@@ -96,10 +96,10 @@ public final class BuildMetadata {
             return new BuildMetadata("", branch, "Unfiltered build metadata property: " + PLUGIN_VERSION_KEY);
         }
         if (!PLUGIN_VERSION_PATTERN.matcher(version).matches()) {
-            return new BuildMetadata("", branch, "Invalid CoreProtect version format: " + version);
+            return new BuildMetadata("", branch, "Invalid HyperProtect version format: " + version);
         }
         if (!hasPositiveNumericComponent(version)) {
-            return new BuildMetadata("", branch, "CoreProtect version must be greater than 0: " + version);
+            return new BuildMetadata("", branch, "HyperProtect version must be greater than 0: " + version);
         }
         return new BuildMetadata(version, branch, null);
     }

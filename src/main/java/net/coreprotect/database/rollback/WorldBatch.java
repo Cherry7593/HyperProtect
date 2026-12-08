@@ -31,7 +31,7 @@ public final class WorldBatch<T> {
     public static final long WATCHDOG_INTERVAL_MILLIS = 250L;
 
     private static final ScheduledExecutorService WATCHDOG_SCHEDULER = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "coreprotect-rollback-watchdog");
+        Thread thread = new Thread(runnable, "hyperprotect-rollback-watchdog");
         thread.setDaemon(true);
         return thread;
     });

@@ -69,30 +69,28 @@ public final class FarmControlEngine {
      * 64-shard {@code long[]} {@code regionTable} tag with 0 extra heap collections).
      */
     public enum MobFarmCategory {
-        PIGLIN(1, "piglin", "猪人塔 (僵尸猪灵)", false),
-        ENDERMAN(2, "enderman", "小黑塔 (末影人)", false),
-        IRON_GOLEM(3, "iron_golem", "刷铁机 (铁傀儡)", false),
-        GUARDIAN(4, "guardian", "守卫者塔", false),
-        WITHER_SKELETON(5, "wither_skeleton", "凋灵骷髅塔", false),
-        BLAZE(6, "blaze", "烈焰人塔", false),
-        WITCH(7, "witch", "女巫塔", false),
-        SLIME(8, "slime", "史莱姆塔", false),
-        RAID(9, "raid", "袭击塔", false),
-        GHAST(10, "ghast", "恶魂塔", false),
-        DROWNED(11, "drowned", "溺尸塔", false),
-        CREEPER(12, "creeper", "苦力怕塔", false),
-        GENERIC_MOB(13, "generic", "刷怪笼/通用刷怪塔", false),
-        LIVESTOCK(14, "livestock", "畜牧/养殖农场", true);
+        PIGLIN(1, "piglin", false),
+        ENDERMAN(2, "enderman", false),
+        IRON_GOLEM(3, "iron_golem", false),
+        GUARDIAN(4, "guardian", false),
+        WITHER_SKELETON(5, "wither_skeleton", false),
+        BLAZE(6, "blaze", false),
+        WITCH(7, "witch", false),
+        SLIME(8, "slime", false),
+        RAID(9, "raid", false),
+        GHAST(10, "ghast", false),
+        DROWNED(11, "drowned", false),
+        CREEPER(12, "creeper", false),
+        GENERIC_MOB(13, "generic", false),
+        LIVESTOCK(14, "livestock", true);
 
         private final int code;
         private final String configKey;
-        private final String chineseLabel;
         private final boolean environmentalOnly;
 
-        MobFarmCategory(int code, String configKey, String chineseLabel, boolean environmentalOnly) {
+        MobFarmCategory(int code, String configKey, boolean environmentalOnly) {
             this.code = code;
             this.configKey = configKey;
-            this.chineseLabel = chineseLabel;
             this.environmentalOnly = environmentalOnly;
         }
 
@@ -102,10 +100,6 @@ public final class FarmControlEngine {
 
         public String configKey() {
             return configKey;
-        }
-
-        public String chineseLabel() {
-            return chineseLabel;
         }
 
         public boolean isEnvironmentalOnly() {
@@ -960,47 +954,6 @@ public final class FarmControlEngine {
             default:
                 return false;
         }
-    }
-
-    /**
-     * Formats a {@link HotspotSnapshot#ruleKey()} for {@code /co farmtop} display,
-     * rendering Chinese mob-farm classification labels when {@code chinese == true}.
-     */
-    public static String formatRuleDisplay(String ruleKey, boolean chinese) {
-        if (ruleKey == null || ruleKey.isEmpty()) {
-            return "";
-        }
-        int sep = ruleKey.indexOf(':');
-        if (sep > 0 && sep + 1 < ruleKey.length()) {
-            String baseRule = ruleKey.substring(0, sep).trim().toLowerCase(Locale.ROOT);
-            String categoryKey = ruleKey.substring(sep + 1).trim().toLowerCase(Locale.ROOT);
-            MobFarmCategory category = MobFarmCategory.fromConfigKey(categoryKey);
-            if (category != null) {
-                if (!chinese) {
-                    return baseRule + " (" + category.configKey() + ")";
-                }
-                if (RuleId.ENTITY_KILLS_ENVIRONMENTAL.configKey().equals(baseRule)) {
-                    return category.chineseLabel() + " · 环境处死";
-                }
-                if (RuleId.MOB_FARM_DROPS_PICKUP.configKey().equals(baseRule)) {
-                    return category.chineseLabel() + " · 大宗掉落";
-                }
-                return category.chineseLabel();
-            }
-        }
-        if (chinese) {
-            String lower = ruleKey.trim().toLowerCase(Locale.ROOT);
-            if (RuleId.ENTITY_KILLS_ENVIRONMENTAL.configKey().equals(lower)) {
-                return "刷怪塔环境处死";
-            }
-            if (RuleId.MOB_FARM_KILLS.configKey().equals(lower)) {
-                return "刷怪塔击杀";
-            }
-            if (RuleId.MOB_FARM_DROPS_PICKUP.configKey().equals(lower)) {
-                return "刷怪塔大宗掉落";
-            }
-        }
-        return null; // Caller delegates standard rules to LocalizedNames.formatFarmRule(ruleKey)
     }
 
     private static boolean hasCustomName(Entity entity) {

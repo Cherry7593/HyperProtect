@@ -289,7 +289,7 @@ public final class LanguageService {
             }
             ErrorReporter.report(e);
             if (logger != null) {
-                logger.log(Level.WARNING, "Unable to translate CoreProtect language phrases.", e);
+                logger.log(Level.WARNING, "Unable to translate HyperProtect language phrases.", e);
             }
         }
         finally {
@@ -322,7 +322,7 @@ public final class LanguageService {
             if (!headerString.isEmpty() && headerString.charAt(0) == '\uFEFF') {
                 headerString = headerString.substring(1);
             }
-            String expectedHeader = "# CoreProtect v" + pluginVersion + " Language Cache (" + languageCode + ")";
+            String expectedHeader = "# HyperProtect v" + pluginVersion + " Language Cache (" + languageCode + ")";
             if (!expectedHeader.equals(headerString)) {
                 return false;
             }
@@ -335,7 +335,7 @@ public final class LanguageService {
 
     private static void writeCache(Path cachePath, String pluginVersion, String languageCode, Map<Phrase, String> translated) throws IOException {
         StringBuilder cacheContent = new StringBuilder();
-        cacheContent.append("# CoreProtect v").append(pluginVersion).append(" Language Cache (").append(languageCode).append(")");
+        cacheContent.append("# HyperProtect v").append(pluginVersion).append(" Language Cache (").append(languageCode).append(")");
         cacheContent.append(Config.LINE_SEPARATOR);
         for (Map.Entry<Phrase, String> entry : translated.entrySet()) {
             String key = entry.getKey().name();

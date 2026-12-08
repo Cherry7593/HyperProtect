@@ -31,7 +31,6 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.RelationalDatabaseLock;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.LookupActions;
@@ -301,7 +300,7 @@ public class PurgeCommand {
             return;
         }
         if (args == null || args.length <= 1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + (LocalizedNames.isChineseMode() ? " purge t:<时间>" : " purge t:<time>")));
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
             return;
         }
         String unsupportedArgument = findUnsupportedPurgeArgument(args);
@@ -335,7 +334,7 @@ public class PurgeCommand {
             }
         }
         if (startTime == 0L && endTime == 0L) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + (LocalizedNames.isChineseMode() ? " purge t:<时间>" : " purge t:<time>")));
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
             return;
         }
         if (CommandParser.parseWorldEdit(args)) {
@@ -469,7 +468,7 @@ public class PurgeCommand {
         }
         if (argRadius != null && !hasBlock && !entity && !killsOnly) {
             // A radius only limits block rows, so the purge must be restricted to them
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + (LocalizedNames.isChineseMode() ? " purge t:<时间> r:<半径> i:<目标>" : " purge t:<time> r:<radius> i:<include>")));
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_RADIUS, "/" + safeLabel)));
             return;
         }
 
@@ -974,23 +973,20 @@ public class PurgeCommand {
     }
 
     private static String formatPurgeTableName(String table) {
-        if (!LocalizedNames.isChineseMode()) {
-            return table.replace('_', ' ');
-        }
         return switch (table) {
-            case "block" -> "方块日志";
-            case "container" -> "容器日志";
-            case "item" -> "物品日志";
-            case "entity_container" -> "实体容器日志";
-            case "entity_interaction" -> "实体交互日志";
-            case "entity" -> "实体快照";
-            case "entity_spawn" -> "实体生成记录";
-            case "chat" -> "聊天日志";
-            case "command" -> "指令日志";
-            case "session" -> "会话日志";
-            case "sign" -> "告示牌日志";
-            case "skull" -> "头颅记录";
-            case "username_log" -> "改名记录";
+            case "block" -> Phrase.build(Phrase.PURGE_TABLE_BLOCK);
+            case "container" -> Phrase.build(Phrase.PURGE_TABLE_CONTAINER);
+            case "item" -> Phrase.build(Phrase.PURGE_TABLE_ITEM);
+            case "entity_container" -> Phrase.build(Phrase.PURGE_TABLE_ENTITY_CONTAINER);
+            case "entity_interaction" -> Phrase.build(Phrase.PURGE_TABLE_ENTITY_INTERACTION);
+            case "entity" -> Phrase.build(Phrase.PURGE_TABLE_ENTITY);
+            case "entity_spawn" -> Phrase.build(Phrase.PURGE_TABLE_ENTITY_SPAWN);
+            case "chat" -> Phrase.build(Phrase.PURGE_TABLE_CHAT);
+            case "command" -> Phrase.build(Phrase.PURGE_TABLE_COMMAND);
+            case "session" -> Phrase.build(Phrase.PURGE_TABLE_SESSION);
+            case "sign" -> Phrase.build(Phrase.PURGE_TABLE_SIGN);
+            case "skull" -> Phrase.build(Phrase.PURGE_TABLE_SKULL);
+            case "username_log" -> Phrase.build(Phrase.PURGE_TABLE_USERNAME_LOG);
             default -> table.replace('_', ' ');
         };
     }

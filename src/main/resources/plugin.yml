@@ -11,11 +11,11 @@ description: >
              High-performance block protection for Paper/Folia 1.21–26.4 servers with PostgreSQL/TimescaleDB & CraftEngine support.
 commands:
   hp:
-    description: HyperProtect 日志查询、回滚与运维管理命令
+    description: HyperProtect logging, lookup, rollback, and administration commands
     aliases: [hyperprotect, co, core, coreprotect]
     permission: coreprotect.co
-    permission-message: §3HyperProtect §f- 你没有权限执行此操作。
-    usage: /<command> <参数>
+    permission-message: §3HyperProtect §f- You do not have permission to do that.
+    usage: /<command> <params>
 permissions:
     hyperprotect.*:
         description: Gives access to all HyperProtect actions and commands
@@ -23,7 +23,7 @@ permissions:
         children:
             coreprotect.*: true
     coreprotect.*:
-        description: Gives access to all CoreProtect actions and commands
+        description: Gives access to all HyperProtect actions and commands
         default: op
         children: 
             coreprotect.rollback: true
@@ -53,13 +53,13 @@ permissions:
             coreprotect.migrate: true
             coreprotect.give: false
     coreprotect.co:
-        description: Has permission to access the CoreProtect /co command
+        description: Has permission to access the HyperProtect /co command
         default: true
     coreprotect.core:
-        description: Has permission to access the CoreProtect /core command
+        description: Has permission to access the HyperProtect /core command
         default: false
     coreprotect.coreprotect:
-        description: Has permission to access the CoreProtect /coreprotect command
+        description: Has permission to access the HyperProtect /coreprotect command
         default: false
     coreprotect.lookup:
         description: Has permission to use the lookup command

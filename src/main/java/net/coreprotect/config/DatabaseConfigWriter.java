@@ -35,7 +35,7 @@ public final class DatabaseConfigWriter {
 
     static synchronized void persistDatabaseType(Path configFile, DatabaseType type) throws IOException {
         if (!Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("CoreProtect config is not a regular file: " + configFile);
+            throw new IOException("HyperProtect config is not a regular file: " + configFile);
         }
 
         byte[] original = Files.readAllBytes(configFile);
@@ -62,7 +62,7 @@ public final class DatabaseConfigWriter {
         Files.createDirectories(directory);
 
         Path fileName = normalized.getFileName();
-        String prefix = "." + (fileName != null ? fileName.toString() : "coreprotect") + ".";
+        String prefix = "." + (fileName != null ? fileName.toString() : "hyperprotect") + ".";
         Path temporary = Files.createTempFile(directory, prefix, ".tmp");
         boolean moved = false;
         try {

@@ -50,24 +50,29 @@ public final class MigrateCommand {
                 return;
             case "stop":
                 if (!MysqlToPostgresMigrator.isRunning()) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- 当前没有运行中的迁移任务。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- "
+                            + Phrase.build(Phrase.MIGRATE_NOT_RUNNING));
                 }
                 else {
                     MysqlToPostgresMigrator.requestStop();
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- 已请求暂停迁移，当前批次写完后将保存断点并退出。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- "
+                            + Phrase.build(Phrase.MIGRATE_STOP_REQUESTED));
                 }
                 return;
             case "reset":
                 if (MysqlToPostgresMigrator.isRunning()) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 请先执行 " + root + " migrate stop 暂停迁移后再重置断点。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                            + Phrase.build(Phrase.MIGRATE_RESET_RUNNING, root));
                     return;
                 }
                 File cp = checkpointFile();
                 if (cp.exists() && cp.delete()) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- 已清除迁移断点记录。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- "
+                            + Phrase.build(Phrase.MIGRATE_CHECKPOINT_CLEARED));
                 }
                 else {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- 没有需要清除的断点记录。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- "
+                            + Phrase.build(Phrase.MIGRATE_CHECKPOINT_MISSING));
                 }
                 return;
             case "start":
@@ -80,22 +85,25 @@ public final class MigrateCommand {
 
     private static void handleStart(CommandSender sender, String root, String[] args) {
         if (ConfigHandler.databaseType == null || !ConfigHandler.databaseType.isPostgreSQL()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED
-                    + "- 目标数据库必须是 PostgreSQL 或 TimescaleDB（请先在 config.yml 配置 database-type: timescaledb 或 postgresql 并配置好 mysql-* 源库信息）。");
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_REQUIRE_POSTGRES));
             return;
         }
         if (ConfigHandler.hikariDataSource == null) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 目标数据库连接池尚未就绪。");
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_POOL_NOT_READY));
             return;
         }
         if (MysqlToPostgresMigrator.isRunning()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- 迁移任务已在后台运行，输入 " + root + " migrate status 查看进度。");
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
+                    + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING_HINT, root));
             return;
         }
         String mysqlHost = Config.getGlobal().MYSQL_HOST;
         String mysqlDb = Config.getGlobal().MYSQL_DATABASE;
         if (mysqlHost == null || mysqlHost.isBlank() || mysqlDb == null || mysqlDb.isBlank()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 请先在 config.yml 中填写旧版 COI 的 mysql-host / mysql-database / mysql-username / mysql-password。");
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_MISSING_MYSQL_CONFIG));
             return;
         }
 
@@ -113,14 +121,16 @@ public final class MigrateCommand {
                     sourcePrefix = TablePrefix.of(val).raw();
                 }
                 catch (IllegalArgumentException e) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 无效的源表前缀：" + val);
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                            + Phrase.build(Phrase.MIGRATE_INVALID_PREFIX, val));
                     return;
                 }
             }
             else if (lower.startsWith("t:") || lower.startsWith("time:")) {
                 long[] range = TimeParser.parseTime(new String[] { raw });
                 if (range == null || range.length == 0 || range[0] <= 0L) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 无法识别的时间范围：" + raw + "（示例：t:90d、t:180d）");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                            + Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw));
                     return;
                 }
                 minEpochSeconds = range[0];
@@ -134,12 +144,14 @@ public final class MigrateCommand {
                     filterMode = FilterMode.CLEAN;
                 }
                 else {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- filter 仅支持 clean 或 none。");
+                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                            + Phrase.build(Phrase.MIGRATE_INVALID_FILTER));
                     return;
                 }
             }
             else {
-                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- 未知参数：" + raw);
+                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                        + Phrase.build(Phrase.MIGRATE_UNKNOWN_PARAM, raw));
                 sendUsage(sender, root);
                 return;
             }
@@ -149,16 +161,25 @@ public final class MigrateCommand {
         boolean started = MysqlToPostgresMigrator.startAsync(options, msg ->
                 Chat.console(msg));
         if (!started) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- 迁移任务已在运行中。");
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
+                    + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING));
             return;
         }
-        String rangeText = minEpochSeconds > 0L ? "限定起始时间戳 >= " + minEpochSeconds : "全部历史";
-        String filterText = filterMode == FilterMode.CLEAN ? "clean（跳过漏斗/树叶/水流/聊天等噪音）" : "none（全量保留）";
-        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.GREEN + "- 已在后台启动 MySQL → PostgreSQL 迁移任务：");
-        Chat.sendMessage(sender, Color.GREY + "  源库: " + Color.WHITE + mysqlHost + "/" + mysqlDb + " (前缀 " + sourcePrefix + ")  "
-                + Color.GREY + "范围: " + Color.WHITE + rangeText);
-        Chat.sendMessage(sender, Color.GREY + "  过滤: " + Color.WHITE + filterText + "  "
-                + Color.GREY + "查看进度: " + Color.AQUA + root + " migrate status");
+        String rangeText = minEpochSeconds > 0L
+                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(minEpochSeconds))
+                : Phrase.build(Phrase.MIGRATE_RANGE_ALL);
+        String filterText = filterMode == FilterMode.CLEAN
+                ? Phrase.build(Phrase.MIGRATE_FILTER_CLEAN)
+                : Phrase.build(Phrase.MIGRATE_FILTER_NONE);
+        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.GREEN + "- "
+                + Phrase.build(Phrase.MIGRATE_STARTED));
+        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_SOURCE,
+                Color.WHITE + mysqlHost + "/" + mysqlDb + Color.GREY,
+                Color.WHITE + sourcePrefix + Color.GREY,
+                Color.WHITE + rangeText));
+        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_FILTER,
+                Color.WHITE + filterText + Color.GREY,
+                Color.AQUA + root + " migrate status"));
     }
 
     private static void sendStatus(CommandSender sender) {
@@ -166,37 +187,43 @@ public final class MigrateCommand {
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.ROOT);
         String state;
         if (snap.running()) {
-            state = snap.cancelled() ? Color.YELLOW + "正在暂停..." : Color.GREEN + "运行中";
+            state = snap.cancelled()
+                    ? Color.YELLOW + Phrase.build(Phrase.MIGRATE_STATE_STOPPING)
+                    : Color.GREEN + Phrase.build(Phrase.MIGRATE_STATE_RUNNING);
         }
         else if (snap.lastError() != null) {
-            state = Color.RED + "失败（" + snap.lastError() + "）";
+            state = Color.RED + Phrase.build(Phrase.MIGRATE_STATE_FAILED, snap.lastError());
         }
         else if (snap.completed()) {
-            state = Color.GREEN + "已完成";
+            state = Color.GREEN + Phrase.build(Phrase.MIGRATE_STATE_COMPLETED);
         }
         else if (snap.cancelled()) {
-            state = Color.YELLOW + "已暂停（可断点续传）";
+            state = Color.YELLOW + Phrase.build(Phrase.MIGRATE_STATE_PAUSED);
         }
         else {
-            state = Color.GREY + "未启动";
+            state = Color.GREY + Phrase.build(Phrase.MIGRATE_STATE_NOT_STARTED);
         }
-        Chat.sendMessage(sender, Color.DARK_AQUA + "迁移状态  " + state
-                + (snap.currentTable() != null && !snap.currentTable().isEmpty() ? Color.GREY + "  当前表 " + Color.WHITE + snap.currentTable() : ""));
+        String tablePart = (snap.currentTable() != null && !snap.currentTable().isEmpty())
+                ? Color.GREY + Phrase.build(Phrase.MIGRATE_STATUS_TABLE, Color.WHITE + snap.currentTable())
+                : "";
+        Chat.sendMessage(sender, Color.DARK_AQUA + Phrase.build(Phrase.MIGRATE_STATUS_LINE, state, tablePart));
         if (snap.migratedRows() > 0L || snap.skippedRows() > 0L || snap.running()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "迁移进度  "
-                    + Color.GREY + "已迁 " + Color.WHITE + nf.format(snap.migratedRows())
-                    + Color.GREY + "  过滤 " + Color.WHITE + nf.format(snap.skippedRows())
-                    + Color.GREY + "  速率 " + Color.WHITE + nf.format(snap.rowsPerSecond()) + "/s");
+            Chat.sendMessage(sender, Color.DARK_AQUA + Phrase.build(Phrase.MIGRATE_PROGRESS_LINE,
+                    Color.WHITE + nf.format(snap.migratedRows()) + Color.GREY,
+                    Color.WHITE + nf.format(snap.skippedRows()) + Color.GREY,
+                    Color.WHITE + nf.format(snap.rowsPerSecond())));
         }
     }
 
     private static void sendUsage(CommandSender sender, String root) {
-        Chat.sendMessage(sender, Color.WHITE + "----- " + Color.DARK_AQUA + "HyperProtect 旧版 COI MySQL 迁移" + Color.WHITE + " -----");
+        Chat.sendMessage(sender, Color.WHITE + "----- " + Color.DARK_AQUA
+                + Phrase.build(Phrase.MIGRATE_USAGE_HEADER)
+                + Color.WHITE + " -----");
         Chat.sendMessage(sender, Color.AQUA + root + " migrate start " + Color.GREY + "[prefix:co_] [t:90d] [filter:clean|none]");
-        Chat.sendMessage(sender, Color.GREY + "  从 config.yml 的 mysql-* 源库流式迁移到当前 PostgreSQL/TimescaleDB（支持断点续传与 NBT 去重）");
-        Chat.sendMessage(sender, Color.AQUA + root + " migrate status " + Color.GREY + "- 查看迁移实时进度");
-        Chat.sendMessage(sender, Color.AQUA + root + " migrate stop   " + Color.GREY + "- 安全暂停并保存断点");
-        Chat.sendMessage(sender, Color.AQUA + root + " migrate reset  " + Color.GREY + "- 清除断点从头开始");
+        Chat.sendMessage(sender, Color.GREY + "  " + Phrase.build(Phrase.MIGRATE_USAGE_START_DESC));
+        Chat.sendMessage(sender, Color.AQUA + root + " migrate status " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_STATUS_DESC));
+        Chat.sendMessage(sender, Color.AQUA + root + " migrate stop   " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_STOP_DESC));
+        Chat.sendMessage(sender, Color.AQUA + root + " migrate reset  " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_RESET_DESC));
     }
 
     private static File checkpointFile() {

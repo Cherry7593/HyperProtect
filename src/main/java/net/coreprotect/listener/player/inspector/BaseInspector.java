@@ -41,7 +41,7 @@ public abstract class BaseInspector {
      */
     public static void startLookups() {
         ThreadPoolExecutor executor = new ThreadPoolExecutor(LOOKUP_THREADS, LOOKUP_THREADS, LOOKUP_THREAD_IDLE_SECONDS, TimeUnit.SECONDS, new ArrayBlockingQueue<>(LOOKUP_QUEUE_SIZE), runnable -> {
-            Thread thread = new Thread(runnable, "CoreProtect-Inspector-" + lookupThreadCount.incrementAndGet());
+            Thread thread = new Thread(runnable, "HyperProtect-Inspector-" + lookupThreadCount.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });

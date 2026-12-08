@@ -328,7 +328,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         if (!rejectedUnavailable && consumerSleeping.get()) signalDataAvailable();
         if (rejectedUnavailable) {
             entry.completeExceptionally(new RollbackUpdateQueue.PersistencePendingException(
-                    new IllegalStateException("CoreProtect persistence is unavailable")));
+                    new IllegalStateException("HyperProtect persistence is unavailable")));
         }
         return entry.completionFuture();
     }
@@ -1525,7 +1525,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             }
             if (!toFail.isEmpty()) {
                 Throwable failure = new RollbackUpdateQueue.PersistencePendingException(
-                        new IllegalStateException("CoreProtect stopped before confirming rollback persistence"));
+                        new IllegalStateException("HyperProtect stopped before confirming rollback persistence"));
                 for (RollbackUpdateEntry entry : toFail) {
                     entry.completeExceptionally(failure);
                 }

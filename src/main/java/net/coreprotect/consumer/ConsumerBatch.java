@@ -136,7 +136,7 @@ public final class ConsumerBatch<T extends BatchEntry> {
                 if (!recoveryRequested) {
                     if (sqliteBusy) {
                         errorReporter.accept(new IllegalStateException(
-                                "CoreProtect consumer exceeded SQLite busy retry budget while flushing (drained=" + drained + ").", e));
+                                "HyperProtect consumer exceeded SQLite busy retry budget while flushing (drained=" + drained + ").", e));
                     }
                     else {
                         errorReporter.accept(e);
@@ -152,7 +152,7 @@ public final class ConsumerBatch<T extends BatchEntry> {
                 && shutdownDeadlineMillis > 0L
                 && System.currentTimeMillis() >= shutdownDeadlineMillis) {
             errorReporter.accept(new IllegalStateException(
-                    "CoreProtect consumer shutdown flush budget expired with " + drained + " entries remaining."));
+                    "HyperProtect consumer shutdown flush budget expired with " + drained + " entries remaining."));
         }
         return -1;
     }

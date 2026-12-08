@@ -54,7 +54,7 @@ public class NetworkHandler implements Runnable {
                     ACTIVE_HANDLERS.remove(Thread.currentThread());
                 }
             }
-        }, "CoreProtect-Network");
+        }, "HyperProtect-Network");
         thread.setDaemon(true);
         synchronized (LOCK) {
             if (handler.cancelled) {

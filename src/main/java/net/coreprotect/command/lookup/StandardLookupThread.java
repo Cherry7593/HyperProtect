@@ -553,9 +553,10 @@ public class StandardLookupThread implements Runnable {
                         }
                         saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
                         claim.close();
-                        String totalBadge = LocalizedNames.isChineseMode()
-                                ? Color.GREY + " (" + (totalRowsLowerBound ? formatCountLowerBound(rows) + " 条" : "共 " + formatCount(rows) + " 条") + ")"
-                                : Color.GREY + " (" + (totalRowsLowerBound ? formatCountLowerBound(rows) : formatCount(rows)) + ")";
+                        String totalText = totalRowsLowerBound
+                                ? Phrase.build(Phrase.LOOKUP_TOTAL_LOWER_BOUND, formatCountLowerBound(rows))
+                                : Phrase.build(Phrase.LOOKUP_TOTAL_EXACT, formatCount(rows));
+                        String totalBadge = Color.GREY + " (" + totalText + ")";
                         Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
                         if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)) {
                             for (String[] data : lookupList) {
@@ -1486,7 +1487,7 @@ public class StandardLookupThread implements Runnable {
             }
             String userName = UserStatement.getName(connection, row.getUserId());
             if (userName == null || userName.isEmpty()) {
-                userName = LocalizedNames.isChineseMode() ? "未知" : "unknown";
+                userName = Phrase.build(Phrase.LOOKUP_UNKNOWN_USER);
             }
 
             String materialName = MaterialUtils.getBlockDisplayName(row.getMaterialId(), 0);

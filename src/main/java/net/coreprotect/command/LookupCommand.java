@@ -35,7 +35,6 @@ import net.coreprotect.command.parser.WorldParser;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.LookupRaw;
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.EntityActionFilter;
@@ -122,7 +121,7 @@ public class LookupCommand {
         TimeParser.ParsedTime requestedTime = TimeParser.parseDurationArguments(args);
         if (requestedTime.invalidArgument() != null) {
             if (requestedTime.isInvalidTimeRange()) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, LocalizedNames.isChineseMode() ? "t:7天-1小时" : "t:1d-1h"));
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, Phrase.build(Phrase.TIME_RANGE_EXAMPLE)));
             }
             else {
                 Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
@@ -351,7 +350,7 @@ public class LookupCommand {
             }
 
             if (rollbackusers.size() == 1 && rollbackusers.contains("#global") && argAction.contains(LookupActions.USERNAME)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + (LocalizedNames.isChineseMode() ? " l a:改名 u:<玩家>" : " l a:username u:<user>")));
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_LOOKUP_USERNAME, "/" + safeLabel)));
                 return;
             }
 
@@ -851,7 +850,7 @@ public class LookupCommand {
     }
 
     private static void sendLookupUsage(CommandSender player, String label) {
-        String usage = "/" + label + (LocalizedNames.isChineseMode() ? " l <参数>" : " l <params>");
+        String usage = Phrase.build(Phrase.USAGE_LOOKUP, "/" + label);
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, usage));
     }
 
@@ -864,15 +863,13 @@ public class LookupCommand {
     }
 
     private static void sendPageUsage(CommandSender player, String label) {
-        String usage = "/" + label + (LocalizedNames.isChineseMode() ? " page <页码>" : " page <page>");
+        String usage = Phrase.build(Phrase.USAGE_PAGE, "/" + label);
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, usage));
     }
 
     private static void sendOffsetLimitMessage(CommandSender player, int rows) {
         int maxPage = 1 + (LookupRaw.MAX_OFFSET_ROWS / Math.max(1, rows));
-        String message = LocalizedNames.isChineseMode()
-                ? "直接跳页最多支持偏移 " + LookupRaw.MAX_OFFSET_ROWS + " 行（当前每页 " + rows + " 条，最高第 " + maxPage + " 页）；更早记录请用 t: 指定时间范围。"
-                : "Direct page jump is capped at " + LookupRaw.MAX_OFFSET_ROWS + " rows (max page " + maxPage + " at " + rows + "/page); use t: to narrow the time range.";
+        String message = Phrase.build(Phrase.LOOKUP_OFFSET_LIMIT, Integer.toString(LookupRaw.MAX_OFFSET_ROWS), Integer.toString(maxPage), Integer.toString(rows));
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
     }
 

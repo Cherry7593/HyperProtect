@@ -994,7 +994,7 @@ public final class CoreProtectRuntime {
                 return;
             }
             Thread cleanupThread = new Thread(() -> runDeferredCleanup(() -> completeShutdownResourceCleanup(false)),
-                    "CoreProtect-Shutdown-Cleanup");
+                    "HyperProtect-Shutdown-Cleanup");
             // Never use daemon threads for shutdown cleanup (M1-12 / M1-15a / M1-15b).
             cleanupThread.setDaemon(false);
             deferredCleanupThread = cleanupThread;
@@ -2015,7 +2015,7 @@ public final class CoreProtectRuntime {
                 synchronized (operationMonitor) {
                     if (shuttingDown || !enabled) {
                         return ReloadOutcome.failure(Phrase.CORE_NOT_READY,
-                                new CancellationException("Database reload was cancelled because CoreProtect is not enabled."));
+                                new CancellationException("Database reload was cancelled because HyperProtect is not enabled."));
                     }
                     forceReopen = databaseReopenRequired;
                     expectedFenceGeneration = databaseFenceGeneration;
@@ -2042,7 +2042,7 @@ public final class CoreProtectRuntime {
         }
         catch (Exception e) {
             if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to reload CoreProtect.", e);
+                logger.log(Level.SEVERE, "Failed to reload HyperProtect.", e);
             }
             return ReloadOutcome.failure(Phrase.RELOAD_FAILED, e);
         }
@@ -2369,7 +2369,7 @@ public final class CoreProtectRuntime {
             }
             clearRollbackSessionsIfSyncLegacy();
             if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean CoreProtect database reopen.", failure);
+                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
             }
             return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
         }
@@ -2479,7 +2479,7 @@ public final class CoreProtectRuntime {
             }
             clearRollbackSessionsIfSyncLegacy();
             if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean CoreProtect database reopen.", failure);
+                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
             }
             return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
         }
@@ -2492,7 +2492,7 @@ public final class CoreProtectRuntime {
             }
             clearRollbackSessionsIfSyncLegacy();
             if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean CoreProtect database reopen.", failure);
+                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
             }
             return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
         }

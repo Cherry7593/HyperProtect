@@ -42,7 +42,6 @@ public final class LocalizedNames {
     private static final Map<String, String> ITEM_ZH_CN;
     private static final Map<String, String> ENTITY_ZH_CN;
     private static final Map<String, String> ACTOR_ZH_CN;
-    private static final Map<String, String> FARM_RULE_ZH_CN;
     private static final Map<String, String> REVERSE_MATERIAL_ALIAS;
     private static final Map<String, String> REVERSE_ENTITY_ALIAS;
     private static final Map<String, String> REVERSE_ACTOR_ALIAS;
@@ -60,7 +59,6 @@ public final class LocalizedNames {
         ITEM_ZH_CN = Collections.unmodifiableMap(items);
         ENTITY_ZH_CN = Collections.unmodifiableMap(entities);
         ACTOR_ZH_CN = Collections.unmodifiableMap(buildActorDictionary());
-        FARM_RULE_ZH_CN = Collections.unmodifiableMap(buildFarmRuleDictionary());
         REVERSE_MATERIAL_ALIAS = Collections.unmodifiableMap(buildReverseMaterialAliases(blocks, items));
         REVERSE_ENTITY_ALIAS = Collections.unmodifiableMap(buildReverseEntityAliases(entities));
         REVERSE_ACTOR_ALIAS = Collections.unmodifiableMap(buildReverseActorAliases(ACTOR_ZH_CN, entities));
@@ -200,18 +198,6 @@ public final class LocalizedNames {
         map.put("#we", "WorldEdit");
         map.put("#fawe", "FAWE");
         map.put("#unknown", "未知来源");
-        return map;
-    }
-
-    private static Map<String, String> buildFarmRuleDictionary() {
-        Map<String, String> map = new LinkedHashMap<>();
-        map.put("dispenser-bonemeal", "发射器骨粉催熟");
-        map.put("dispenser-liquid", "发射器流体放收");
-        map.put("wither-cage", "凋灵笼/破坏机");
-        map.put("liquid-cobble-and-flush", "刷石机/水流冲刷");
-        map.put("piston-farm", "活塞生电机器");
-        map.put("mob-farming", "刷怪塔/实体农场");
-        map.put("machine-container", "高频容器传输");
         return map;
     }
 
@@ -596,7 +582,7 @@ public final class LocalizedNames {
 
         String safeLabel = (commandLabel == null || commandLabel.trim().isEmpty()) ? "hp" : commandLabel.trim();
         String suggestCmd = "/" + safeLabel + " l u:" + actor + " ";
-        String hover = Color.GREY + "系统来源: " + Color.WHITE + actor + Color.GREY + "（点击填入筛选）";
+        String hover = Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_SYSTEM_ACTOR, Color.WHITE + actor + Color.GREY);
         String consoleDisplay = zhName + "(" + actor + ")";
 
         return Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_SUGGEST
@@ -646,20 +632,6 @@ public final class LocalizedNames {
         }
         String zhName = getActorChineseName(actor);
         return zhName != null ? zhName + "(" + actor + ")" : actor;
-    }
-
-    /**
-     * Formats a {@code FarmControlEngine} rule key for human-friendly display in {@code /co farmtop}.
-     */
-    public static String formatFarmRule(String ruleKey) {
-        if (ruleKey == null || ruleKey.isEmpty()) {
-            return "";
-        }
-        if (!isChineseMode()) {
-            return ruleKey;
-        }
-        String zh = FARM_RULE_ZH_CN.get(ruleKey.trim().toLowerCase(Locale.ROOT));
-        return zh != null ? zh : ruleKey;
     }
 
     /**
@@ -738,11 +710,11 @@ public final class LocalizedNames {
     private static String mergeEntityHover(boolean chinese, String zhName, String fullId, String existingHover) {
         boolean hasExisting = existingHover != null && !existingHover.isBlank();
         if (!chinese || zhName == null) {
-            return hasExisting ? existingHover : (Color.GREY + "Entity ID: " + Color.WHITE + fullId);
+            return hasExisting ? existingHover : (Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_ENTITY_ID, Color.WHITE + fullId));
         }
-        String header = Color.WHITE + zhName + Color.GREY + " (实体 ID: " + fullId + ")";
+        String header = Color.WHITE + zhName + Color.GREY + " (" + Phrase.build(Phrase.LOOKUP_TOOLTIP_ENTITY_ID, fullId) + ")";
         if (!hasExisting) {
-            return Color.WHITE + zhName + "\n" + Color.GREY + "实体 ID: " + Color.WHITE + fullId;
+            return Color.WHITE + zhName + "\n" + Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_ENTITY_ID, Color.WHITE + fullId);
         }
         return header + "\n" + existingHover;
     }

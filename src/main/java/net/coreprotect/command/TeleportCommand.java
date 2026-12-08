@@ -21,7 +21,6 @@ import org.bukkit.entity.Player;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.parser.ParserUtils;
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.Chat;
@@ -311,7 +310,7 @@ public class TeleportCommand {
     }
 
     private static void sendUsage(CommandSender player, String label) {
-        String usage = "/" + label + (LocalizedNames.isChineseMode() ? " teleport <世界> <x> <y> <z>" : " teleport <world> <x> <y> <z>");
+        String usage = Phrase.build(Phrase.USAGE_TELEPORT, "/" + label);
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, usage));
     }
 

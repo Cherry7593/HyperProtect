@@ -205,7 +205,7 @@ public class GiveCommand {
 
         String token = GivableItemIdParser.parseStrictGivableToken(args);
         if (token == null) {
-            String usage = "/" + safeLabel + (LocalizedNames.isChineseMode() ? " give #<物品凭证>" : " give #<token>");
+            String usage = Phrase.build(Phrase.USAGE_GIVE, "/" + safeLabel);
             Chat.sendMessage(sender, new ChatMessage(Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, usage)).build());
             return;
         }

@@ -1,6 +1,12 @@
 package net.coreprotect.services;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Locale;
 
 import org.bstats.bukkit.Metrics;
@@ -14,11 +20,13 @@ import net.coreprotect.command.CommandHandler;
 import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.command.TabHandler;
 import net.coreprotect.config.Config;
+import net.coreprotect.config.ConfigFile;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.DatabaseType;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.language.Language;
+import net.coreprotect.language.LanguageService;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.ListenerHandler;
 import net.coreprotect.listener.player.inspector.BaseInspector;
@@ -63,8 +71,9 @@ public class PluginInitializationService {
             CoreProtectRuntime.bindActive(runtime);
             ErrorReporter.enable();
 
-            // Load language phrases
+            // Load language phrases and pre-load configured language before startup checks
             Language.loadPhrases();
+            preloadConfiguredLanguage(plugin);
 
             // Capture primary-thread server port and cached license before startup checks
             NetworkHandler.setServerPort(plugin.getServer().getPort());
@@ -130,6 +139,98 @@ public class PluginInitializationService {
         }
 
         return start;
+    }
+
+    private static void preloadConfiguredLanguage(CoreProtect plugin) {
+        try {
+            Path dataDirectory = (ConfigHandler.path != null && !ConfigHandler.path.isBlank())
+                    ? Paths.get(ConfigHandler.path)
+                    : (plugin != null && plugin.getDataFolder() != null ? plugin.getDataFolder().toPath() : null);
+            if (dataDirectory == null) {
+                return;
+            }
+            Path configPath = dataDirectory.resolve(ConfigFile.CONFIG);
+            if (!Files.isRegularFile(configPath)) {
+                return;
+            }
+            String configuredLanguage = readConfiguredLanguage(configPath);
+            if (configuredLanguage != null && !configuredLanguage.isBlank()) {
+                LanguageService.loadLocal(dataDirectory, configuredLanguage, null);
+            }
+        }
+        catch (Throwable ignored) {
+            // Never let a malformed or unreadable config.yml prevent startup checks
+        }
+    }
+
+    static String readConfiguredLanguage(Path configPath) throws IOException {
+        try (BufferedReader reader = Files.newBufferedReader(configPath, StandardCharsets.UTF_8)) {
+            boolean firstLine = true;
+            for (String line = reader.readLine(); line != null; line = reader.readLine()) {
+                if (firstLine) {
+                    firstLine = false;
+                    if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+                        line = line.substring(1);
+                    }
+                }
+                if (line.isEmpty() || Character.isWhitespace(line.charAt(0))) {
+                    continue;
+                }
+                String trimmed = line.strip();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
+                }
+                int colon = line.indexOf(':');
+                if (colon <= 0) {
+                    continue;
+                }
+                String key = line.substring(0, colon).strip();
+                if (!"language".equalsIgnoreCase(key)) {
+                    continue;
+                }
+                String rawValue = line.substring(colon + 1);
+                int valueStart = 0;
+                while (valueStart < rawValue.length() && Character.isWhitespace(rawValue.charAt(valueStart))) {
+                    valueStart++;
+                }
+                int commentIdx = findYamlComment(rawValue, valueStart);
+                if (commentIdx >= 0) {
+                    rawValue = rawValue.substring(0, commentIdx);
+                }
+                String value = rawValue.strip();
+                if (value.length() >= 2 && ((value.startsWith("\"") && value.endsWith("\""))
+                        || (value.startsWith("'") && value.endsWith("'")))) {
+                    value = value.substring(1, value.length() - 1).strip();
+                }
+                return value.isEmpty() ? null : value;
+            }
+        }
+        return null;
+    }
+
+    private static int findYamlComment(String line, int start) {
+        char quote = start < line.length() ? line.charAt(start) : '\0';
+        boolean quoted = quote == '\'' || quote == '"';
+        for (int index = quoted ? start + 1 : start; index < line.length(); index++) {
+            char character = line.charAt(index);
+            if (quoted) {
+                if (quote == '"' && character == '\\') {
+                    index++;
+                }
+                else if (character == quote) {
+                    if (quote == '\'' && index + 1 < line.length() && line.charAt(index + 1) == quote) {
+                        index++;
+                    }
+                    else {
+                        quoted = false;
+                    }
+                }
+            }
+            else if (character == '#' && (index == start || Character.isWhitespace(line.charAt(index - 1)))) {
+                return index;
+            }
+        }
+        return -1;
     }
 
     private static void cleanupFailedStartup(CoreProtectRuntime runtime) {

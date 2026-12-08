@@ -48,7 +48,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
         }
 
         public DatabaseLockOwnershipException(Throwable cause) {
-            super("The CoreProtect database lock lease is no longer owned", cause);
+            super("The HyperProtect database lock lease is no longer owned", cause);
         }
     }
 
@@ -57,7 +57,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
         private static final long serialVersionUID = 1L;
 
         public DatabaseMigrationIncompleteException() {
-            super("The selected CoreProtect database contains an incomplete CoreProtect migration and cannot be activated.");
+            super("The selected HyperProtect database contains an incomplete HyperProtect migration and cannot be activated.");
         }
 
         public DatabaseMigrationIncompleteException(String message) {
@@ -139,7 +139,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
         this.connectionBusyCheck = connectionBusyCheck;
         this.sqliteBusyDeferral = sqliteBusyDeferral;
         this.heartbeat = Executors.newSingleThreadScheduledExecutor(task -> {
-            Thread thread = new Thread(task, "CoreProtect-Database-Lease");
+            Thread thread = new Thread(task, "HyperProtect-Database-Lease");
             thread.setDaemon(true);
             return thread;
         });
@@ -234,10 +234,10 @@ public final class RelationalDatabaseLock implements AutoCloseable {
                 }
                 if (status == null) {
                     throw new DatabaseLockMissingRowException(
-                            "The selected CoreProtect database is missing its database lock row.");
+                            "The selected HyperProtect database is missing its database lock row.");
                 }
                 if (status != ACTIVE && status != INACTIVE) {
-                    throw new SQLException("The selected CoreProtect database has an invalid database lock row.");
+                    throw new SQLException("The selected HyperProtect database has an invalid database lock row.");
                 }
 
                 long remaining = deadline - System.nanoTime();
@@ -248,8 +248,8 @@ public final class RelationalDatabaseLock implements AutoCloseable {
                         Chat.sendConsoleMessage(Color.GREY + "[HyperProtect] " + Phrase.build(Phrase.DATABASE_LOCKED_4));
                     }
                     throw new DatabaseLockClaimException(status,
-                            status == ACTIVE ? "The selected CoreProtect database is locked by another instance."
-                                    : "Unable to acquire the CoreProtect database lock");
+                            status == ACTIVE ? "The selected HyperProtect database is locked by another instance."
+                                    : "Unable to acquire the HyperProtect database lock");
                 }
 
                 if (!reportedWait) {
@@ -263,7 +263,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
                 }
                 catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
-                    throw new SQLException("Interrupted while waiting for the CoreProtect database lock", exception);
+                    throw new SQLException("Interrupted while waiting for the HyperProtect database lock", exception);
                 }
             }
         }
@@ -595,11 +595,11 @@ public final class RelationalDatabaseLock implements AutoCloseable {
 
     private void openLeaseConnection() throws SQLException {
         if (factory == null) {
-            throw new SQLException("Unable to reopen the CoreProtect database lock connection");
+            throw new SQLException("Unable to reopen the HyperProtect database lock connection");
         }
         connection = factory.open();
         if (connection == null) {
-            throw new SQLException("Unable to reopen the CoreProtect database lock connection");
+            throw new SQLException("Unable to reopen the HyperProtect database lock connection");
         }
     }
 
@@ -849,7 +849,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
     private static DatabaseLockOwnershipException ownershipLostException(SQLException cause) {
         return cause != null
                 ? new DatabaseLockOwnershipException(cause)
-                : new DatabaseLockOwnershipException("The CoreProtect database lock lease is no longer owned");
+                : new DatabaseLockOwnershipException("The HyperProtect database lock lease is no longer owned");
     }
 
     void heartbeat() {
@@ -904,7 +904,7 @@ public final class RelationalDatabaseLock implements AutoCloseable {
                     if (connection == null) {
                         connection = factory.open();
                         if (connection == null) {
-                            throw new SQLException("Unable to reopen the CoreProtect database lock connection");
+                            throw new SQLException("Unable to reopen the HyperProtect database lock connection");
                         }
                     }
                     int updated = executeOwnedUpdate(connection, ownedStatus, now, ownedStatus, ownedTime);

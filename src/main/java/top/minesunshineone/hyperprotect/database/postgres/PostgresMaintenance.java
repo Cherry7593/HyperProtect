@@ -68,19 +68,28 @@ public final class PostgresMaintenance {
             long estimatedRecommendedShmemMiB,
             boolean insufficient) {
 
-        public String toChineseWarning() {
+        public String toWarningMessage() {
             return String.format(
-                    "警告：PostgreSQL 当前 max_locks_per_transaction = %d 偏低"
-                            + "（当前 TimescaleDB 已有 %d 个数据块，安全下限至少 %d）。"
-                            + "执行跨时间段查询（如 /co near、/co l）时极易触发「共享内存不足: 可能需要增大 max_locks_per_transaction」错误！"
-                            + "建议在 postgresql.conf（或 conf.d/99-hyperprotect.conf）中设置 max_locks_per_transaction = %d"
-                            + "（按 max_connections = %d 估算约占共享内存 ~%d MB）并重启 PostgreSQL。",
+                    "WARNING: PostgreSQL max_locks_per_transaction = %d is too low "
+                            + "(TimescaleDB currently has %d chunks; safe minimum is at least %d). "
+                            + "Queries spanning many chunks (such as /hp near or /hp l) may fail with "
+                            + "'out of shared memory: You might need to increase max_locks_per_transaction'. "
+                            + "Set max_locks_per_transaction = %d in postgresql.conf (or conf.d/99-hyperprotect.conf) "
+                            + "(~%d MiB estimated shared memory for max_connections = %d) and restart PostgreSQL.",
                     maxLocksPerTransaction,
                     chunkCount,
                     requiredMinimum,
                     recommendedMaxLocks,
-                    maxConnections,
-                    estimatedRecommendedShmemMiB);
+                    estimatedRecommendedShmemMiB,
+                    maxConnections);
+        }
+
+        /**
+         * @deprecated Use {@link #toWarningMessage()} instead.
+         */
+        @Deprecated
+        public String toChineseWarning() {
+            return toWarningMessage();
         }
     }
 
@@ -144,7 +153,7 @@ public final class PostgresMaintenance {
     /**
      * Queries the live PostgreSQL/TimescaleDB server for {@code max_locks_per_transaction},
      * {@code max_connections}, and total chunks in {@code current_schema()}, logging a clear
-     * Chinese warning if lock capacity is insufficient.
+     * warning if lock capacity is insufficient.
      *
      * <p>Never throws on missing permissions or mocked connections; uses a {@code SAVEPOINT}
      * when {@code autoCommit == false} so diagnostic errors never poison an active transaction.
@@ -169,7 +178,7 @@ public final class PostgresMaintenance {
 
         LockCapacityDiagnostic diagnostic = evaluateLockCapacity(maxLocks, resolvedConnections, chunkCount);
         if (diagnostic.insufficient()) {
-            targetLogger.warning(diagnostic.toChineseWarning());
+            targetLogger.warning(diagnostic.toWarningMessage());
         }
         return diagnostic;
     }

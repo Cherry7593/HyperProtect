@@ -134,7 +134,7 @@ public final class TablePrefix {
 
     public static String validateKnownTable(String baseTable) {
         if (baseTable == null || !KNOWN_TABLES.contains(baseTable)) {
-            throw new IllegalArgumentException("Unknown CoreProtect table: " + baseTable);
+            throw new IllegalArgumentException("Unknown HyperProtect table: " + baseTable);
         }
         return baseTable;
     }

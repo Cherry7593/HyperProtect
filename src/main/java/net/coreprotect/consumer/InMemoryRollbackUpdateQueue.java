@@ -138,7 +138,7 @@ public final class InMemoryRollbackUpdateQueue extends InMemoryBatchQueue<Rollba
     static Throwable failureOrDefault(Throwable reason) {
         return reason != null
                 ? reason
-                : new PersistencePendingException(new IllegalStateException("CoreProtect persistence is unavailable"));
+                : new PersistencePendingException(new IllegalStateException("HyperProtect persistence is unavailable"));
     }
 
     private void failAndDrain(Throwable failure) {

@@ -25,7 +25,6 @@ import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineProvider;
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.services.BuildMetadata;
@@ -122,7 +121,7 @@ public class StatusCommand {
         boolean submitted = CommandExecutorPool.submitStatus(player, () -> {
             try {
                 StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
-                for (String line : renderStatusLines(snapshot, LocalizedNames.isChineseMode())) {
+                for (String line : renderStatusLines(snapshot)) {
                     Chat.sendComponent(player, line);
                 }
             }
@@ -225,113 +224,92 @@ public class StatusCommand {
                 runtime.maxMemory());
     }
 
-    static List<String> renderStatusLines(StatusSnapshot s, boolean chinese) {
+    static List<String> renderStatusLines(StatusSnapshot s) {
         List<String> lines = new ArrayList<>(8);
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.US);
-        String label = (s.commandLabel() == null || s.commandLabel().isEmpty()) ? "hp" : s.commandLabel();
         String name = (s.editionName() == null || s.editionName().isEmpty()) ? "HyperProtect" : s.editionName();
         String versionTag = (s.version() == null || s.version().isEmpty()) ? "" : " " + Color.WHITE + "v" + s.version();
         MemoryConfig mem = MemoryConfig.active();
 
-        if (chinese) {
-            lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
-
-            // 1. Database backend & health
-            lines.add(Color.AQUA + "存储  " + Color.WHITE + formatDatabaseDisplay(s, true));
-
-            // 2. Write queue, watermark & spill
-            if (!s.consumerRunning()) {
-                lines.add(Color.AQUA + "队列  " + Color.RED + "未运行");
-            }
-            else {
-                String watermark = formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf);
-                String spillText;
-                if (s.spilledQueueSize() > 0L || s.droppedMachineCount() > 0L) {
-                    StringBuilder sb = new StringBuilder();
-                    if (s.spilledQueueSize() > 0L) {
-                        sb.append(Color.RED).append("溢写 ").append(nf.format(s.spilledQueueSize()));
-                    }
-                    if (s.droppedMachineCount() > 0L) {
-                        if (sb.length() > 0) {
-                            sb.append(Color.DARK_GREY).append(" / ");
-                        }
-                        sb.append(Color.RED).append("丢弃 ").append(nf.format(s.droppedMachineCount()));
-                    }
-                    spillText = sb.toString();
-                }
-                else {
-                    spillText = Color.GREEN + "无溢写";
-                }
-                lines.add(Color.AQUA + "队列  " + Color.WHITE + nf.format(s.pendingQueueCount()) + " 待刷  "
-                        + Color.GREY + "水位 " + Color.WHITE + watermark + "  " + spillText);
-            }
-
-            // 3. Pools & JVM heap
-            String heapText = formatHeapBytes(s.usedHeapBytes()) + " / " + formatHeapBytes(s.maxHeapBytes()) + "G";
-            lines.add(Color.AQUA + "连接  "
-                    + Color.GREY + "写 " + formatPoolMetrics(s.writePool(), true) + "  "
-                    + Color.GREY + "读 " + formatPoolMetrics(s.readPool(), true)
-                    + Color.DARK_GREY + "  |  " + Color.GREY + "堆 " + Color.WHITE + heapText);
-
-            // 4. Memory budget profile
-            String spillBudgetText = mem.diskSpillBytes() <= 0L ? "关" : MemoryConfig.formatCompactSize(mem.diskSpillBytes());
-            lines.add(Color.AQUA + "内存  " + Color.WHITE + mem.profile().key() + "  "
-                    + Color.GREY + "队列 " + Color.WHITE + MemoryConfig.formatCompactSize(mem.queueBytes()) + "  "
-                    + Color.GREY + "溢写 " + Color.WHITE + spillBudgetText + "  "
-                    + Color.GREY + "缓存 " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
-
-            // 5. Integrations: CraftEngine & WorldEdit
-            String ceText = formatCraftEngineStatus(s, true);
-            String weText = s.worldEditEnabled()
-                    ? Color.GREEN + "✓"
-                    : (s.worldEditInstalled() ? Color.YELLOW + "未启用" : Color.GREY + "未装");
-            lines.add(Color.AQUA + "联动  " + Color.WHITE + "CraftEngine " + ceText
-                    + Color.DARK_GREY + "  |  " + Color.WHITE + "WE " + weText);
-
-            lines.add(Color.DARK_GREY + "§m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━§r");
-            return lines;
-        }
-
-        // Clean English ops panel
         lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
-        lines.add(Color.AQUA + "DB     " + Color.WHITE + formatDatabaseDisplay(s, false));
 
+        // 1. Database backend & health
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
+
+        // 2. Write queue, watermark & spill
         if (!s.consumerRunning()) {
-            lines.add(Color.AQUA + "Queue  " + Color.RED + "Stopped");
+            lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
         }
         else {
             String watermark = formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf);
-            String spillText = (s.spilledQueueSize() > 0L)
-                    ? Color.RED + "Spill " + nf.format(s.spilledQueueSize())
-                    : Color.GREEN + "OK";
-            lines.add(Color.AQUA + "Queue  " + Color.WHITE + nf.format(s.pendingQueueCount()) + " pending  "
-                    + Color.WHITE + watermark + "  " + spillText);
+            String spillText;
+            if (s.spilledQueueSize() > 0L || s.droppedMachineCount() > 0L) {
+                StringBuilder sb = new StringBuilder();
+                if (s.spilledQueueSize() > 0L) {
+                    sb.append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_SPILLED, nf.format(s.spilledQueueSize())));
+                }
+                if (s.droppedMachineCount() > 0L) {
+                    if (sb.length() > 0) {
+                        sb.append(Color.DARK_GREY).append(" / ");
+                    }
+                    sb.append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_DROPPED, nf.format(s.droppedMachineCount())));
+                }
+                spillText = sb.toString();
+            }
+            else {
+                spillText = Color.GREEN + Phrase.build(Phrase.STATUS_QUEUE_NO_SPILL);
+            }
+            lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE)
+                    + Color.WHITE + Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())) + "  "
+                    + Color.GREY + Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark) + "  " + spillText);
         }
 
+        // 3. Pools & JVM heap
         String heapText = formatHeapBytes(s.usedHeapBytes()) + " / " + formatHeapBytes(s.maxHeapBytes()) + "G";
-        lines.add(Color.AQUA + "Pools  "
-                + Color.GREY + "W " + formatPoolMetrics(s.writePool(), false) + "  "
-                + Color.GREY + "R " + formatPoolMetrics(s.readPool(), false)
-                + Color.DARK_GREY + "  |  " + Color.GREY + "Heap " + Color.WHITE + heapText);
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_POOLS)
+                + Color.GREY + Phrase.build(Phrase.STATUS_POOL_WRITE) + " " + formatPoolMetrics(s.writePool()) + "  "
+                + Color.GREY + Phrase.build(Phrase.STATUS_POOL_READ) + " " + formatPoolMetrics(s.readPool())
+                + Color.DARK_GREY + "  |  " + Color.GREY + Phrase.build(Phrase.STATUS_LABEL_HEAP) + " " + Color.WHITE + heapText);
 
-        String spillBudgetText = mem.diskSpillBytes() <= 0L ? "off" : MemoryConfig.formatCompactSize(mem.diskSpillBytes());
-        lines.add(Color.AQUA + "Memory " + Color.WHITE + mem.profile().key() + "  "
-                + Color.GREY + "Q " + Color.WHITE + MemoryConfig.formatCompactSize(mem.queueBytes()) + "  "
-                + Color.GREY + "S " + Color.WHITE + spillBudgetText + "  "
-                + Color.GREY + "C " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
+        // 4. Memory budget profile
+        String spillBudgetText = mem.diskSpillBytes() <= 0L
+                ? Phrase.build(Phrase.STATUS_VALUE_OFF)
+                : MemoryConfig.formatCompactSize(mem.diskSpillBytes());
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_MEMORY) + Color.WHITE + mem.profile().key() + "  "
+                + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_QUEUE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.queueBytes()) + "  "
+                + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_SPILL) + " " + Color.WHITE + spillBudgetText + "  "
+                + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_CACHE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
 
-        String ceText = formatCraftEngineStatus(s, false);
+        // 5. Integrations: CraftEngine & WorldEdit
+        String ceText = formatCraftEngineStatus(s);
         String weText = s.worldEditEnabled()
                 ? Color.GREEN + "✓"
-                : (s.worldEditInstalled() ? Color.YELLOW + "off" : Color.GREY + "-");
-        lines.add(Color.AQUA + "Hooks  " + Color.WHITE + "CraftEngine " + ceText
+                : (s.worldEditInstalled()
+                        ? Color.YELLOW + Phrase.build(Phrase.STATUS_HOOK_DISABLED)
+                        : Color.GREY + Phrase.build(Phrase.STATUS_HOOK_NOT_INSTALLED));
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_HOOKS) + Color.WHITE + "CraftEngine " + ceText
                 + Color.DARK_GREY + "  |  " + Color.WHITE + "WE " + weText);
 
         lines.add(Color.DARK_GREY + "§m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━§r");
         return lines;
     }
 
-    private static String formatDatabaseDisplay(StatusSnapshot s, boolean chinese) {
+    private static String formatStatusLabel(Phrase labelPhrase) {
+        String label = Phrase.build(labelPhrase);
+        boolean ascii = true;
+        for (int i = 0; i < label.length(); i++) {
+            if (label.charAt(i) >= 128) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii && label.length() < 7) {
+            return label + " ".repeat(7 - label.length());
+        }
+        return label + "  ";
+    }
+
+    private static String formatDatabaseDisplay(StatusSnapshot s) {
         String base;
         if (s.databaseType() != null) {
             base = switch (s.databaseType()) {
@@ -342,16 +320,16 @@ public class StatusCommand {
         }
         else {
             base = s.databaseOpen()
-                    ? (chinese ? "已初始化" : "Initialized")
-                    : (chinese ? "未初始化" : "Not initialized");
+                    ? Phrase.build(Phrase.STATUS_INITIALIZED)
+                    : Phrase.build(Phrase.STATUS_NOT_INITIALIZED);
         }
         if (s.persistenceHalted()) {
-            return base + "  " + Color.RED + (chinese ? "写入暂停" : "Halted");
+            return base + "  " + Color.RED + Phrase.build(Phrase.STATUS_HEALTH_HALTED);
         }
         if (!s.databaseReachable()) {
-            return base + "  " + Color.RED + (chinese ? "连接异常" : "Unreachable");
+            return base + "  " + Color.RED + Phrase.build(Phrase.STATUS_HEALTH_UNREACHABLE);
         }
-        return base + "  " + Color.GREEN + (chinese ? "正常" : "OK");
+        return base + "  " + Color.GREEN + Phrase.build(Phrase.STATUS_HEALTH_OK);
     }
 
     private static String formatWatermark(int inMemory, int maxCapacity, NumberFormat nf) {
@@ -362,16 +340,16 @@ public class StatusCommand {
         return nf.format(inMemory) + "/" + nf.format(maxCapacity) + " (" + String.format(Locale.ROOT, "%.1f%%", pct) + ")";
     }
 
-    private static String formatPoolMetrics(PoolMetrics metrics, boolean chinese) {
+    private static String formatPoolMetrics(PoolMetrics metrics) {
         if (metrics == null || !metrics.initialized()) {
             return Color.GREY + "-";
         }
         return Color.WHITE + metrics.active() + Color.DARK_GREY + "/" + Color.WHITE + metrics.max();
     }
 
-    private static String formatCraftEngineStatus(StatusSnapshot s, boolean chinese) {
+    private static String formatCraftEngineStatus(StatusSnapshot s) {
         if (!s.craftEngineAvailable()) {
-            return Color.GREY + (chinese ? "未装" : "-");
+            return Color.GREY + Phrase.build(Phrase.STATUS_HOOK_NOT_INSTALLED);
         }
         if (s.ceItemCount() > 0 || s.ceBlockCount() > 0 || s.ceFurnitureCount() > 0) {
             return Color.GREEN + "✓" + Color.DARK_GREY + " (" + Color.WHITE + s.ceItemCount()

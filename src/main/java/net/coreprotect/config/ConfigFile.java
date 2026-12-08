@@ -37,7 +37,7 @@ public class ConfigFile {
     private static final AtomicLong LANGUAGE_EPOCH = new AtomicLong();
     private static final TreeMap<String, String> DEFAULT_VALUES = new TreeMap<>();
     private static final TreeMap<String, String> USER_VALUES = new TreeMap<>();
-    private static final String DEFAULT_FILE_HEADER = "# CoreProtect Language File (en)";
+    private static final String DEFAULT_FILE_HEADER = "# HyperProtect Language File (en)";
     private final HashMap<String, String> lang;
 
     public static long getLanguageEpoch() {

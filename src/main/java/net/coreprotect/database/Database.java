@@ -383,6 +383,9 @@ public class Database extends Queue {
             if (databaseType != null && databaseType.isMySQL()) {
                 Chat.sendConsoleMessage(Color.RED + "[" + ConfigHandler.EDITION_NAME + "] " + Phrase.build(Phrase.MYSQL_UNAVAILABLE));
             }
+            else if (databaseType != null && databaseType.isPostgreSQL()) {
+                Chat.sendConsoleMessage(Color.RED + "[" + ConfigHandler.EDITION_NAME + "] Unable to connect to " + databaseType.getDisplayName() + " server.");
+            }
             ErrorReporter.report(exception);
         }
         return null;

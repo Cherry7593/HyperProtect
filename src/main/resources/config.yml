@@ -1,241 +1,241 @@
-# HyperProtect 配置文件（修改数据库连接后请执行 /hp reload 或重启）
+# HyperProtect Configuration (run /hp reload or restart after changing database settings)
 
-# === 数据库 ===
-# 数据库引擎：timescaledb | postgresql | mysql
+# === Database ===
+# Database engine: timescaledb | postgresql | mysql
 database-type: postgresql
-# 数据表前缀
+# Database table prefix
 table-prefix: hp_
-# 数据库连接池最大连接数
+# Maximum database connection pool size
 maximum-pool-size: 10
 
-# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）
+# PostgreSQL / TimescaleDB connection (reads HYPERPROTECT_PG_PASSWORD env var when password is empty)
 postgresql-host: 127.0.0.1
 postgresql-port: 5432
 postgresql-database: hyperprotect
 postgresql-schema: public
 postgresql-username: hyperprotect
 postgresql-password: ""
-# TLS 模式：disable | allow | prefer | require | verify-ca | verify-full
+# TLS mode: disable | allow | prefer | require | verify-ca | verify-full
 postgresql-sslmode: prefer
-# PostgreSQL 写入连接默认异步提交；数据库或系统崩溃可能丢失最近已确认的记录（最多约 3 × wal_writer_delay）。设为 false 沿用数据库配置。
+# Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default.
 postgres-async-commit: true
 
-# TimescaleDB 转冷压缩期限（不删历史）：auto 按近一天的数据量和数据库内存调整；也可填 12h、3d。
+# TimescaleDB cold compression window (history is preserved): auto adapts to daily volume and DB memory, or set a fixed duration such as 12h, 3d.
 timescaledb-hot-window: auto
 
-# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）
+# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)
 mysql-host: 127.0.0.1
 mysql-port: 3306
 mysql-database: database
 mysql-username: root
 mysql-password: ""
 
-# === 通用 ===
-# 语言：zh-cn | zh-tw | en
-language: zh-cn
-# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）
+# === General ===
+# Language: en | zh-cn | zh-tw
+language: en
+# Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)
 auto-purge: false
-# 启动检查更新
+# Check for updates on startup
 check-updates: false
-# 本地记录详细异常堆栈
+# Log detailed exception stack traces locally
 error-reporting: true
-# 启用 CoreProtectAPI
+# Enable plugin API (CoreProtectAPI compatible)
 api-enabled: true
-# 回滚与还原时默认显示详细进度
+# Show detailed progress during rollbacks and restores by default
 verbose: true
-# 回滚与还原默认半径（0 表示不补默认半径）
+# Default radius for rollbacks and restores (0 disables default radius)
 default-radius: 10
-# 单次命令最大半径（0 表示不限）
+# Maximum radius per command (0 for unlimited)
 max-radius: 100
-# 查询每页条数（1 ~ 20）
+# Number of rows per lookup page (1 - 20)
 lookup-rows: 8
-# 回滚容器内物品变更
+# Roll back item changes inside containers
 rollback-items: true
-# 回滚实体击杀与玩家生成实体
+# Roll back entity kills and player-spawned entities
 rollback-entities: true
-# 跳过无意义自然数据（如僵尸白天自燃）
+# Skip trivial natural data (e.g. zombies burning in daylight)
 skip-generic-data: true
 
-# === 基础事件记录 ===
-# 玩家放置方块
+# === Core Event Logging ===
+# Log player block placements
 block-place: true
-# 玩家破坏方块
+# Log player block breaks
 block-break: true
-# 支撑方块破坏引发的自然脱落（门/床/牌子/火把回滚需开启）
+# Log natural breaks when supporting blocks are removed (required for doors/beds/signs/torches rollback)
 natural-break: true
-# 重力方块下落移动（沙子/沙砾/混凝土粉末）
+# Log gravity-affected falling blocks (sand/gravel/concrete powder)
 block-movement: true
-# 活塞推动方块
+# Log piston block movement
 pistons: true
-# 发射器放置与移除方块/液体
+# Log dispenser block and liquid placement/removal
 dispensers: true
-# 火焰烧毁方块
+# Log blocks burned by fire
 block-burn: true
-# 火焰蔓延引燃方块
+# Log blocks ignited by fire spread
 block-ignite: true
-# 火焰自然熄灭
+# Log natural fire extinguishment
 fire-extinguish: false
-# 爆炸破坏方块
+# Log blocks destroyed by explosions
 explosions: true
-# 实体更改方块（细分见下方 logging.entity-change）
+# Log blocks changed by entities (fine-grained options under logging.entity-change)
 entity-change: true
-# 实体死亡与击杀（细分见下方 logging.mob-farms）
+# Log entity deaths and kills (fine-grained options under logging.mob-farms)
 entity-kills: true
-# 玩家放置或生成实体
+# Log player-placed or spawned entities
 entity-spawns: true
-# 告示牌文字、颜色与涂蜡
+# Log sign text, colors, and waxing
 sign-text: true
-# 桶放置与回收水/岩浆/细雪
+# Log water/lava/powder snow bucket usage
 buckets: true
-# 树叶自然腐烂
+# Log natural leaf decay
 leaf-decay: false
-# 树木生长
+# Log tree growth
 tree-growth: false
-# 蘑菇生长
+# Log mushroom growth
 mushroom-growth: false
-# 藤蔓、竹子、海带、紫颂花蔓延生长
+# Log vine, bamboo, kelp, and chorus flower growth
 vine-growth: false
-# 幽匿蔓延
+# Log sculk spread
 sculk-spread: false
-# 传送门生成
+# Log portal generation
 portals: true
-# 水流扩散
+# Log water flow
 water-flow: false
-# 岩浆流动
+# Log lava flow
 lava-flow: true
-# 液体源头归因到倒液玩家
+# Attribute flowing liquid to the player who placed the source
 liquid-tracking: true
-# 玩家存取容器物品
+# Log player container item transactions
 item-transactions: true
-# 玩家丢弃物品
+# Log player item drops
 item-drops: true
-# 玩家拾取物品
+# Log player item pickups
 item-pickups: true
-# 漏斗/投掷器容器间传物（细分见下方 logging.hopper-*）
+# Log hopper/dropper container transfers (fine-grained options under logging.hopper-*)
 hopper-transactions: false
-# 玩家方块与实体交互
+# Log player block and entity interactions
 player-interactions: true
-# 玩家聊天消息
+# Log player chat messages
 player-messages: false
-# 玩家指令（自动脱敏密码类指令）
+# Log player commands (sensitive password commands are redacted automatically)
 player-commands: false
-# 玩家登录与登出
+# Log player logins and logouts
 player-sessions: false
-# 玩家改名历史
+# Log player username changes
 username-changes: true
-# WorldEdit / FAWE 选区修改
+# Log WorldEdit / FAWE selection edits
 worldedit: true
 
-# === 内存 ===
+# === Memory ===
 memory:
-  # 预设档位：auto（按 -Xmx 自适应）| low | balanced | high
+  # Preset profile: auto (adapts to -Xmx) | low | balanced | high
   profile: auto
-  # 以下均支持：auto（跟随档位）| 百分比（如 0.2%）| 固定大小（如 128M、512M、1G）
-  # 写入缓冲队列上限（超限时溢写到磁盘）
+  # All entries below accept: auto (follows profile) | percentage (e.g. 0.2%) | fixed size (e.g. 128M, 512M, 1G)
+  # Write buffer queue cap (spills to disk when exceeded)
   queue: auto
-  # 队列磁盘溢写上限（设为 0 关闭溢写）
+  # Disk spill cap for the write queue (set 0 to disable disk spill)
   disk-spill: auto
-  # 运行时事件与查询缓存上限
+  # Runtime event and lookup cache cap
   cache: auto
-  # PostgreSQL 物品/方块状态去重缓存上限
+  # PostgreSQL item/blockstate deduplication cache cap
   dedup-cache: auto
 
-# === 机器与生物细粒度开关 ===
+# === Fine-Grained Machine & Mob Logging Toggles ===
 logging:
-  # 漏斗/投掷器在容器间传物
+  # Hopper/dropper transfers between containers
   hopper-container-transfer: false
-  # 漏斗/漏斗矿车吸取地面掉落物
+  # Hopper/hopper minecart picking up dropped items
   hopper-pickup: false
-  # 漏斗吸走玩家主动丢弃的物品时仍保留记录
+  # Keep logging when a hopper picks up items explicitly dropped by a player
   hopper-pickup-keep-player-drops: true
-  # 漏斗吸走带附魔/NBT/潜影盒/自定义物品时仍保留记录
+  # Keep logging when a hopper picks up enchanted/NBT/shulker/custom items
   hopper-pickup-keep-valuable-meta: true
-  # 发射器容器消耗
+  # Dispenser container consumption
   dispenser-container: true
-  # 发射器放置方块
+  # Dispenser block placement
   dispenser-block-place: true
-  # 发射器骨粉催熟
+  # Dispenser bone meal fertilization
   dispenser-bonemeal: false
-  # 发射器放水/收水/放岩浆
+  # Dispenser liquid dispensing/collection
   dispenser-liquid: true
-  # 发射器剪羊毛与生物
+  # Dispenser shearing sheep and mobs
   dispenser-shear: false
-  # 铜傀儡分拣容器交易
+  # Copper golem container sorting transactions
   copper-golem-transactions: false
-  # 自动合成器物品变动
+  # Autocrafter item transactions
   crafter-transactions: false
-  # 熔炉自动烧炼变动
+  # Automated furnace smelting transactions
   furnace-transactions: false
-  # 刷石机/玄武岩机凝固生成方块
+  # Cobblestone/basalt generator block formation
   cobble-generator: false
-  # 冰霜行者踩水结冰
+  # Frost Walker freezing water into ice
   frost-walker: false
-  # 海绵吸水与排水
+  # Sponge absorbing and draining water
   sponge-absorb: true
-  # 玩家与实体操作炼药锅
+  # Player and entity cauldron interactions
   cauldron-change: true
-  # 炼药锅接雨/滴水石柱填充与蒸发
+  # Natural cauldron filling/evaporation from rain or dripstone
   cauldron-natural-change: false
-  # 玩家工具改块（去皮/涂蜡刮蜡/耕地/草径/泥巴/堆肥/采浆果/剪南瓜蜂巢）
+  # Player tool block modifications (stripping/waxing/tilling/paths/mud/composting/berries/shearing pumpkins & beehives)
   player-block-modify: true
-  # 水桶装取鱼/美西螈/蝌蚪
+  # Bucketing fish/axolotls/tadpoles
   bucket-entity: true
-  # 间接玩家归因（点燃 TNT、宠物/药水云/引雷击杀、火焰蔓延与传送门）
+  # Indirect player attribution (primed TNT, pets/area-effect clouds/channeling kills, fire spread, portals)
   indirect-player-attribution: true
-  # 爆炸破坏方块直接归因到引爆玩家（false=经典模式记 #tnt/#creeper/#end_crystal/#bed/#respawn_anchor，支持 /hp rb u:#tnt）
+  # Attribute explosion block breaks directly to the player (false = classic #tnt/#creeper/#end_crystal/#bed/#respawn_anchor attribution)
   explosion-player-attribution: false
-  # 液体玩家归因最长有效秒数（超时退化为 #water/#lava）
+  # Maximum attribution age in seconds for flowing liquid (falls back to #water/#lava after expiry)
   liquid-tracking-max-age-seconds: 120
-  # 火焰玩家归因最长有效秒数（超时退化为 #fire）
+  # Maximum attribution age in seconds for spreading fire (falls back to #fire after expiry)
   fire-tracking-max-age-seconds: 120
 
-  # 实体改块开关
+  # Entity block-change toggles
   entity-change:
-    # 凋灵破块与头颅爆炸
+    # Wither block destruction and skull explosions
     wither-block-change: true
-    # 末影龙破块
+    # Ender Dragon block destruction
     enderdragon: true
-    # 末影人搬块
+    # Enderman picking up/placing blocks
     enderman: false
-    # 村民耕作农田
+    # Villager farmland harvesting/planting
     villager-farming: false
-    # 绵羊吃草
+    # Sheep eating grass
     sheep-grazing: false
-    # 狐狸采摘甜浆果
+    # Fox harvesting sweet berries
     fox-berries: false
-    # 雪傀儡铺雪
+    # Snow Golem placing snow trails
     snowman-snow: false
-    # 劫掠兽/僵尸与卫道士破门/蠹虫钻块
+    # Ravager leaf breaking, zombie/vindicator door breaking, silverfish infesting blocks
     ravager-zombie-silverfish: true
-    # 船撞毁睡莲
+    # Boats breaking lily pads
     boat-lily-pad: false
 
-  # 刷怪塔开关（设为 false 直接停记；命名/宠物/村民/铜傀儡/坐骑/Boss/带装备永不拦截）
+  # Mob farm toggles (named/tamed/villager/copper golem/mount/boss/equipped entities are never suppressed)
   mob-farms:
-    # 环境处死（摔死/挤压/岩浆/营火/岩浆块/三叉戟等）
+    # Environmental mob kills (fall/cramming/lava/campfire/magma/trident killer, etc.)
     entity-kills-environmental: false
-    # 刷怪塔密集击杀
+    # Dense mob-farm kills
     mob-farm-kills: true
-    # 刷怪塔来源无名怪物生成记录
+    # Unnamed mob spawns from mob farms
     mob-farm-spawns: false
-    # 刷怪塔无 NBT 普通掉落物拾取
+    # Plain non-NBT mob-farm drop pickups
     mob-farm-drops-pickup: false
-    # 保护携带自定义/贵重装备的生物
+    # Protect mobs carrying custom or valuable equipment
     protect-equipped-mobs: true
 
-# === 机器容器合并（x9999）与连点去重 ===
+# === Machine Container Coalescing (x9999) & Interaction Deduplication ===
 farm-control:
   enabled: true
-  # 机器容器同物品短时合并写入（贵重/带附魔/NBT/自定义物品仍即时完整记录）
+  # Short-window coalescing for identical items in machine containers (valuable/enchanted/NBT/custom items are still logged immediately)
   container-coalescing:
     enabled: true
-    # auto 按机器流量与堆内存自适应；也可填 30、30s、2m。仅影响机器容器。
+    # auto adapts to machine throughput and heap size; also accepts 30, 30s, 2m. Affects machine containers only.
     window-seconds: auto
     max-stack-per-batch: 512
     max-active-containers: 16384
-    # 普通大宗物品单条合并上限（攒满 x9999 写 1 条）
+    # Maximum merged stack count per bulk summary row (writes 1 row per x9999)
     hot-summary-max-amount: 9999
-  # 玩家同坐标连点去重（仅去重短时重复交互，不影响容器存取）
+  # Deduplicate rapid repeated player interactions at the same coordinates (does not affect container item transactions)
   player-interaction-dedup:
     enabled: true
     container-cooldown-seconds: 3

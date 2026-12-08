@@ -330,23 +330,20 @@ public class RollbackComplete {
     }
 
     private static String localizeActionLabel(String key) {
-        if (!LocalizedNames.isChineseMode()) {
-            return key;
-        }
         return switch (key) {
-            case "block" -> "方块变更(block)";
-            case "+block" -> "方块放置(+block)";
-            case "-block" -> "方块破坏(-block)";
-            case "container" -> "容器存取(container)";
-            case "+container" -> "容器存入(+container)";
-            case "-container" -> "容器取出(-container)";
-            case "inventory" -> "背包变更(inventory)";
-            case "+inventory" -> "背包增加(+inventory)";
-            case "-inventory" -> "背包减少(-inventory)";
-            case "sign" -> "告示牌(sign)";
-            case "kill" -> "实体击杀(kill)";
-            case "spawn" -> "实体生成(spawn)";
-            case "kill, spawn" -> "实体击杀与生成(kill, spawn)";
+            case "block" -> Phrase.build(Phrase.ROLLBACK_ACTION_BLOCK);
+            case "+block" -> Phrase.build(Phrase.ROLLBACK_ACTION_BLOCK_PLACE);
+            case "-block" -> Phrase.build(Phrase.ROLLBACK_ACTION_BLOCK_BREAK);
+            case "container" -> Phrase.build(Phrase.ROLLBACK_ACTION_CONTAINER);
+            case "+container" -> Phrase.build(Phrase.ROLLBACK_ACTION_CONTAINER_ADD);
+            case "-container" -> Phrase.build(Phrase.ROLLBACK_ACTION_CONTAINER_REMOVE);
+            case "inventory" -> Phrase.build(Phrase.ROLLBACK_ACTION_INVENTORY);
+            case "+inventory" -> Phrase.build(Phrase.ROLLBACK_ACTION_INVENTORY_ADD);
+            case "-inventory" -> Phrase.build(Phrase.ROLLBACK_ACTION_INVENTORY_REMOVE);
+            case "sign" -> Phrase.build(Phrase.ROLLBACK_ACTION_SIGN);
+            case "kill" -> Phrase.build(Phrase.ROLLBACK_ACTION_KILL);
+            case "spawn" -> Phrase.build(Phrase.ROLLBACK_ACTION_SPAWN);
+            case "kill, spawn" -> Phrase.build(Phrase.ROLLBACK_ACTION_KILL_SPAWN);
             default -> key;
         };
     }

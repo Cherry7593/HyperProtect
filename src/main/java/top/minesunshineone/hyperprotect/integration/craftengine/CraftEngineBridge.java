@@ -26,6 +26,9 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 
 import net.coreprotect.CoreProtect;
+import net.coreprotect.language.Phrase;
+import net.coreprotect.language.Selector;
+import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.MaterialUtils;
 
 /**
@@ -96,12 +99,13 @@ public final class CraftEngineBridge {
             provider = hook;
             activeListener = listener;
             hook.refreshLocaleSnapshot();
-            LOGGER.info("CraftEngine integration enabled (0-NMS bridge).");
+            Chat.console(Phrase.build(Phrase.INTEGRATION_SUCCESS, PLUGIN_NAME, Selector.FIRST));
         }
         catch (Throwable t) {
             provider = NoopCraftEngineProvider.INSTANCE;
             activeListener = null;
-            LOGGER.warning("Failed to enable CraftEngine integration: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            Chat.console(Phrase.build(Phrase.INTEGRATION_ERROR, PLUGIN_NAME, Selector.FIRST));
+            LOGGER.warning(PLUGIN_NAME + " integration error details: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 

@@ -9,7 +9,6 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 
@@ -26,24 +25,22 @@ public class TimeParser {
     private static final Pattern DURATION_TOKEN = Pattern.compile("([0-9]*\\.?[0-9]+)(mo|个月|分钟|小时|星期|秒钟|[ywdhms年月周天日时分秒])");
 
     private enum Unit {
-        YEARS("y", "年", 31536000L, Phrase.TIME_YEARS),
-        MONTHS("mo", "个月", 2592000L, Phrase.TIME_MONTHS),
-        WEEKS("w", "周", 604800L, Phrase.TIME_WEEKS),
-        DAYS("d", "天", 86400L, Phrase.TIME_DAYS),
-        HOURS("h", "小时", 3600L, Phrase.TIME_HOURS),
-        MINUTES("m", "分钟", 60L, Phrase.TIME_MINUTES),
-        SECONDS("s", "秒", 1L, Phrase.TIME_SECONDS);
+        YEARS(31536000L, Phrase.TIME_YEARS, Phrase.TIME_SHORT_YEARS),
+        MONTHS(2592000L, Phrase.TIME_MONTHS, Phrase.TIME_SHORT_MONTHS),
+        WEEKS(604800L, Phrase.TIME_WEEKS, Phrase.TIME_SHORT_WEEKS),
+        DAYS(86400L, Phrase.TIME_DAYS, Phrase.TIME_SHORT_DAYS),
+        HOURS(3600L, Phrase.TIME_HOURS, Phrase.TIME_SHORT_HOURS),
+        MINUTES(60L, Phrase.TIME_MINUTES, Phrase.TIME_SHORT_MINUTES),
+        SECONDS(1L, Phrase.TIME_SECONDS, Phrase.TIME_SHORT_SECONDS);
 
-        private final String suffix;
-        private final String zhSuffix;
         private final long seconds;
         private final Phrase phrase;
+        private final Phrase shortPhrase;
 
-        Unit(String suffix, String zhSuffix, long seconds, Phrase phrase) {
-            this.suffix = suffix;
-            this.zhSuffix = zhSuffix;
+        Unit(long seconds, Phrase phrase, Phrase shortPhrase) {
             this.seconds = seconds;
             this.phrase = phrase;
+            this.shortPhrase = shortPhrase;
         }
 
         static Unit fromSuffix(String suffix) {
@@ -96,7 +93,7 @@ public class TimeParser {
                 }
                 String formattedAmount = timeString(entry.amount);
                 if (compactRange) {
-                    builder.append(formattedAmount).append(LocalizedNames.isChineseMode() ? entry.unit.zhSuffix : entry.unit.suffix);
+                    builder.append(Phrase.build(entry.unit.shortPhrase, formattedAmount));
                 }
                 else {
                     String selector = (entry.amount.compareTo(BigDecimal.ONE) == 0) ? Selector.FIRST : Selector.SECOND;

@@ -165,7 +165,7 @@ public class CacheHandler implements Runnable {
                 return;
             }
             CacheHandler handler = new CacheHandler();
-            Thread cacheThread = new Thread(handler, "CoreProtect-Cache");
+            Thread cacheThread = new Thread(handler, "HyperProtect-Cache");
             cacheThread.setDaemon(true);
             activeHandler = handler;
             thread = cacheThread;

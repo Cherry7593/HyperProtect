@@ -56,7 +56,7 @@ public class Config {
             "player-usernames");
     private static final Map<String, Config> EXACT_CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
     private static final Map<String, Config> CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
-    private static final String DEFAULT_FILE_HEADER = "# HyperProtect 配置文件";
+    private static final String DEFAULT_FILE_HEADER = "# HyperProtect Configuration";
     public static final String LINE_SEPARATOR = "\n";
     public static final int DEFAULT_LOOKUP_ROWS = 8;
     public static final int MIN_LOOKUP_ROWS = 1;
@@ -162,7 +162,7 @@ public class Config {
         DEFAULT_VALUES.put("postgresql-password", "");
         DEFAULT_VALUES.put("postgresql-sslmode", "prefer");
         DEFAULT_VALUES.put("postgres-async-commit", "true");
-        DEFAULT_VALUES.put("language", "zh-cn");
+        DEFAULT_VALUES.put("language", "en");
         DEFAULT_VALUES.put("auto-purge", "false");
         DEFAULT_VALUES.put("check-updates", "false");
         DEFAULT_VALUES.put("error-reporting", "true");
@@ -209,58 +209,58 @@ public class Config {
         DEFAULT_VALUES.put("username-changes", "true");
         DEFAULT_VALUES.put("worldedit", "true");
 
-        HEADERS.put("database-type", new String[] { "# 数据库引擎：timescaledb | postgresql | mysql" });
-        HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB 转冷压缩（不删历史）：auto 或固定期限，如 12h、3d" });
-        HEADERS.put("table-prefix", new String[] { "# 数据表前缀" });
-        HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB 连接（密码留空时读取环境变量 HYPERPROTECT_MYSQL_PASSWORD）" });
-        HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB 连接（密码留空时读取环境变量 HYPERPROTECT_PG_PASSWORD）" });
-        HEADERS.put("postgres-async-commit", new String[] { "# PostgreSQL 写入连接默认异步提交；数据库或系统崩溃可能丢失最近已确认的记录（最多约 3 × wal_writer_delay）。设为 false 沿用数据库配置。" });
-        HEADERS.put("language", new String[] { "# 语言：zh-cn | zh-tw | en" });
-        HEADERS.put("auto-purge", new String[] { "# 自动清理过期数据（如 30d、90d、12w、6mo；false 关闭）" });
-        HEADERS.put("check-updates", new String[] { "# 启动检查更新" });
-        HEADERS.put("error-reporting", new String[] { "# 本地记录详细异常堆栈" });
-        HEADERS.put("api-enabled", new String[] { "# 启用 CoreProtectAPI" });
-        HEADERS.put("verbose", new String[] { "# 回滚与还原时默认显示详细进度" });
-        HEADERS.put("default-radius", new String[] { "# 回滚与还原默认半径（0 表示不补默认半径）" });
-        HEADERS.put("max-radius", new String[] { "# 单次命令最大半径（0 表示不限）" });
-        HEADERS.put("lookup-rows", new String[] { "# 查询每页条数（1 ~ 20）" });
-        HEADERS.put("rollback-items", new String[] { "# 回滚容器内物品变更" });
-        HEADERS.put("rollback-entities", new String[] { "# 回滚实体击杀与玩家生成实体" });
-        HEADERS.put("skip-generic-data", new String[] { "# 跳过无意义自然数据（如僵尸白天自燃）" });
-        HEADERS.put("block-place", new String[] { "# 玩家放置方块" });
-        HEADERS.put("block-break", new String[] { "# 玩家破坏方块" });
-        HEADERS.put("natural-break", new String[] { "# 支撑方块破坏引发的自然脱落（门/床/牌子/火把回滚需开启）" });
-        HEADERS.put("block-movement", new String[] { "# 重力方块下落移动（沙子/沙砾/混凝土粉末）" });
-        HEADERS.put("pistons", new String[] { "# 活塞推动方块" });
-        HEADERS.put("dispensers", new String[] { "# 发射器放置与移除方块/液体" });
-        HEADERS.put("block-burn", new String[] { "# 火焰烧毁方块" });
-        HEADERS.put("block-ignite", new String[] { "# 火焰蔓延引燃方块" });
-        HEADERS.put("fire-extinguish", new String[] { "# 火焰自然熄灭" });
-        HEADERS.put("explosions", new String[] { "# 爆炸破坏方块" });
-        HEADERS.put("entity-change", new String[] { "# 实体更改方块（细分见下方 logging.entity-change）" });
-        HEADERS.put("entity-kills", new String[] { "# 实体死亡与击杀（细分见下方 logging.mob-farms）" });
-        HEADERS.put("entity-spawns", new String[] { "# 玩家放置或生成实体" });
-        HEADERS.put("sign-text", new String[] { "# 告示牌文字、颜色与涂蜡" });
-        HEADERS.put("buckets", new String[] { "# 桶放置与回收水/岩浆/细雪" });
-        HEADERS.put("leaf-decay", new String[] { "# 树叶自然腐烂" });
-        HEADERS.put("tree-growth", new String[] { "# 树木生长" });
-        HEADERS.put("mushroom-growth", new String[] { "# 蘑菇生长" });
-        HEADERS.put("vine-growth", new String[] { "# 藤蔓、竹子、海带、紫颂花蔓延生长" });
-        HEADERS.put("sculk-spread", new String[] { "# 幽匿蔓延" });
-        HEADERS.put("portals", new String[] { "# 传送门生成" });
-        HEADERS.put("water-flow", new String[] { "# 水流扩散" });
-        HEADERS.put("lava-flow", new String[] { "# 岩浆流动" });
-        HEADERS.put("liquid-tracking", new String[] { "# 液体源头归因到倒液玩家" });
-        HEADERS.put("item-transactions", new String[] { "# 玩家存取容器物品" });
-        HEADERS.put("item-drops", new String[] { "# 玩家丢弃物品" });
-        HEADERS.put("item-pickups", new String[] { "# 玩家拾取物品" });
-        HEADERS.put("hopper-transactions", new String[] { "# 漏斗/投掷器容器间传物（细分见下方 logging.hopper-*）" });
-        HEADERS.put("player-interactions", new String[] { "# 玩家方块与实体交互" });
-        HEADERS.put("player-messages", new String[] { "# 玩家聊天消息" });
-        HEADERS.put("player-commands", new String[] { "# 玩家指令（自动脱敏密码类指令）" });
-        HEADERS.put("player-sessions", new String[] { "# 玩家登录与登出" });
-        HEADERS.put("username-changes", new String[] { "# 玩家改名历史" });
-        HEADERS.put("worldedit", new String[] { "# WorldEdit / FAWE 选区修改" });
+        HEADERS.put("database-type", new String[] { "# Database engine: timescaledb | postgresql | mysql" });
+        HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto or a fixed duration such as 12h, 3d" });
+        HEADERS.put("table-prefix", new String[] { "# Database table prefix" });
+        HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)" });
+        HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB connection (reads HYPERPROTECT_PG_PASSWORD env var when password is empty)" });
+        HEADERS.put("postgres-async-commit", new String[] { "# Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default." });
+        HEADERS.put("language", new String[] { "# Language: en | zh-cn | zh-tw" });
+        HEADERS.put("auto-purge", new String[] { "# Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)" });
+        HEADERS.put("check-updates", new String[] { "# Check for updates on startup" });
+        HEADERS.put("error-reporting", new String[] { "# Log detailed exception stack traces locally" });
+        HEADERS.put("api-enabled", new String[] { "# Enable plugin API (CoreProtectAPI compatible)" });
+        HEADERS.put("verbose", new String[] { "# Show detailed progress during rollbacks and restores by default" });
+        HEADERS.put("default-radius", new String[] { "# Default radius for rollbacks and restores (0 disables default radius)" });
+        HEADERS.put("max-radius", new String[] { "# Maximum radius per command (0 for unlimited)" });
+        HEADERS.put("lookup-rows", new String[] { "# Number of rows per lookup page (1 - 20)" });
+        HEADERS.put("rollback-items", new String[] { "# Roll back item changes inside containers" });
+        HEADERS.put("rollback-entities", new String[] { "# Roll back entity kills and player-spawned entities" });
+        HEADERS.put("skip-generic-data", new String[] { "# Skip trivial natural data (e.g. zombies burning in daylight)" });
+        HEADERS.put("block-place", new String[] { "# Log player block placements" });
+        HEADERS.put("block-break", new String[] { "# Log player block breaks" });
+        HEADERS.put("natural-break", new String[] { "# Log natural breaks when supporting blocks are removed (required for doors/beds/signs/torches rollback)" });
+        HEADERS.put("block-movement", new String[] { "# Log gravity-affected falling blocks (sand/gravel/concrete powder)" });
+        HEADERS.put("pistons", new String[] { "# Log piston block movement" });
+        HEADERS.put("dispensers", new String[] { "# Log dispenser block and liquid placement/removal" });
+        HEADERS.put("block-burn", new String[] { "# Log blocks burned by fire" });
+        HEADERS.put("block-ignite", new String[] { "# Log blocks ignited by fire spread" });
+        HEADERS.put("fire-extinguish", new String[] { "# Log natural fire extinguishment" });
+        HEADERS.put("explosions", new String[] { "# Log blocks destroyed by explosions" });
+        HEADERS.put("entity-change", new String[] { "# Log blocks changed by entities (fine-grained options under logging.entity-change)" });
+        HEADERS.put("entity-kills", new String[] { "# Log entity deaths and kills (fine-grained options under logging.mob-farms)" });
+        HEADERS.put("entity-spawns", new String[] { "# Log player-placed or spawned entities" });
+        HEADERS.put("sign-text", new String[] { "# Log sign text, colors, and waxing" });
+        HEADERS.put("buckets", new String[] { "# Log water/lava/powder snow bucket usage" });
+        HEADERS.put("leaf-decay", new String[] { "# Log natural leaf decay" });
+        HEADERS.put("tree-growth", new String[] { "# Log tree growth" });
+        HEADERS.put("mushroom-growth", new String[] { "# Log mushroom growth" });
+        HEADERS.put("vine-growth", new String[] { "# Log vine, bamboo, kelp, and chorus flower growth" });
+        HEADERS.put("sculk-spread", new String[] { "# Log sculk spread" });
+        HEADERS.put("portals", new String[] { "# Log portal generation" });
+        HEADERS.put("water-flow", new String[] { "# Log water flow" });
+        HEADERS.put("lava-flow", new String[] { "# Log lava flow" });
+        HEADERS.put("liquid-tracking", new String[] { "# Attribute flowing liquid to the player who placed the source" });
+        HEADERS.put("item-transactions", new String[] { "# Log player container item transactions" });
+        HEADERS.put("item-drops", new String[] { "# Log player item drops" });
+        HEADERS.put("item-pickups", new String[] { "# Log player item pickups" });
+        HEADERS.put("hopper-transactions", new String[] { "# Log hopper/dropper container transfers (fine-grained options under logging.hopper-*)" });
+        HEADERS.put("player-interactions", new String[] { "# Log player block and entity interactions" });
+        HEADERS.put("player-messages", new String[] { "# Log player chat messages" });
+        HEADERS.put("player-commands", new String[] { "# Log player commands (sensitive password commands are redacted automatically)" });
+        HEADERS.put("player-sessions", new String[] { "# Log player logins and logouts" });
+        HEADERS.put("username-changes", new String[] { "# Log player username changes" });
+        HEADERS.put("worldedit", new String[] { "# Log WorldEdit / FAWE selection edits" });
     }
 
     private void readValues() {
@@ -947,7 +947,7 @@ public class Config {
 
         if (writeHeader) {
             additions.append(LINE_SEPARATOR)
-                    .append("# 内存").append(LINE_SEPARATOR)
+                    .append("# Memory").append(LINE_SEPARATOR)
                     .append("memory:").append(LINE_SEPARATOR)
                     .append("  profile: auto").append(LINE_SEPARATOR)
                     .append("  queue: auto").append(LINE_SEPARATOR)
@@ -955,7 +955,7 @@ public class Config {
                     .append("  cache: auto").append(LINE_SEPARATOR)
                     .append("  dedup-cache: auto").append(LINE_SEPARATOR)
                     .append(LINE_SEPARATOR)
-                    .append("# 机器与生物细粒度开关").append(LINE_SEPARATOR)
+                    .append("# Fine-grained machine & mob logging toggles").append(LINE_SEPARATOR)
                     .append("logging:").append(LINE_SEPARATOR)
                     .append("  hopper-container-transfer: false").append(LINE_SEPARATOR)
                     .append("  hopper-pickup: false").append(LINE_SEPARATOR)
@@ -994,7 +994,7 @@ public class Config {
                     .append("    mob-farm-drops-pickup: false").append(LINE_SEPARATOR)
                     .append("    protect-equipped-mobs: true").append(LINE_SEPARATOR)
                     .append(LINE_SEPARATOR)
-                    .append("# 机器容器合并（x9999）与连点去重").append(LINE_SEPARATOR)
+                    .append("# Machine container coalescing (x9999) & interaction deduplication").append(LINE_SEPARATOR)
                     .append("farm-control:").append(LINE_SEPARATOR)
                     .append("  enabled: true").append(LINE_SEPARATOR)
                     .append("  container-coalescing:").append(LINE_SEPARATOR)

@@ -93,9 +93,7 @@ public class ChatUtils {
                     }
                     else {
                         String suggestCmd = "/" + command + " l ";
-                        String hover = Color.GREY + (net.coreprotect.language.LocalizedNames.isChineseMode()
-                                ? "点击输入页码: "
-                                : "Click to jump to page: ") + Color.WHITE + suggestCmd + "<page>";
+                        String hover = Color.GREY + Phrase.build(Phrase.LOOKUP_PAGE_JUMP_HOVER, Color.WHITE + suggestCmd);
                         pagination.append(Color.GREY + Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_SUGGEST
                                 + "|" + Chat.escapeComponent(suggestCmd)
                                 + "|" + Chat.escapeComponent(hover)

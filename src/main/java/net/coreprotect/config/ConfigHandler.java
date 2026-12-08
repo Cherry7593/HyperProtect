@@ -1066,7 +1066,7 @@ public class ConfigHandler {
             Integer storedId = names.get(value);
             String storedValue = identifiers.get(id);
             if ((storedId != null && storedId != id) || (storedValue != null && !storedValue.equals(value))) {
-                throw new IllegalStateException("CoreProtect " + kind.name().toLowerCase(Locale.ROOT) + " identifier " + id + "='" + value + "' conflicts with cached " + storedId + "='" + storedValue + "'");
+                throw new IllegalStateException("HyperProtect " + kind.name().toLowerCase(Locale.ROOT) + " identifier " + id + "='" + value + "' conflicts with cached " + storedId + "='" + storedValue + "'");
             }
             return true;
         }
@@ -1623,7 +1623,7 @@ public class ConfigHandler {
                 return false;
             }
             if (Database.hasIncompleteMigrationMarker()) {
-                throw new IllegalStateException("Database contains an incomplete CoreProtect migration and cannot be activated");
+                throw new IllegalStateException("Database contains an incomplete HyperProtect migration and cannot be activated");
             }
             ConfigHandler.databaseReachable = true;
             return true;
@@ -1632,7 +1632,7 @@ public class ConfigHandler {
             Database.closeConnection();
             ConfigHandler.databaseReachable = false;
             if (isIncompleteMigrationException(exception)) {
-                throw new IllegalStateException("Database contains an incomplete CoreProtect migration and cannot be activated", exception);
+                throw new IllegalStateException("Database contains an incomplete HyperProtect migration and cannot be activated", exception);
             }
             if (exception instanceof RuntimeException) {
                 throw (RuntimeException) exception;
@@ -3585,7 +3585,7 @@ public class ConfigHandler {
         }
         List<String> notes = new ArrayList<>();
         if (previous.databaseType != null && next.databaseType != null && previous.databaseType != next.databaseType) {
-            notes.add("Database type changed (" + previous.databaseType.getDisplayName() + " \u2192 " + next.databaseType.getDisplayName() + ").");
+            notes.add(Phrase.build(Phrase.RELOAD_NOTE_DATABASE_TYPE, previous.databaseType.getDisplayName(), next.databaseType.getDisplayName()));
         }
         if (previous.databaseType != null && next.databaseType != null && previous.databaseType.isPostgreSQL() && next.databaseType.isPostgreSQL()
                 && (!Objects.equals(previous.postgresHost, next.postgresHost)
@@ -3593,10 +3593,10 @@ public class ConfigHandler {
                         || !Objects.equals(previous.postgresDatabase, next.postgresDatabase)
                         || !Objects.equals(previous.postgresSchema, next.postgresSchema)
                         || !Objects.equals(previous.postgresSslMode, next.postgresSslMode))) {
-            notes.add("PostgreSQL endpoint settings changed.");
+            notes.add(Phrase.build(Phrase.RELOAD_NOTE_POSTGRES_ENDPOINT));
         }
         if (!Objects.equals(previous.tablePrefix, next.tablePrefix)) {
-            notes.add("Table prefix changed (" + previous.tablePrefix + " \u2192 " + next.tablePrefix + ").");
+            notes.add(Phrase.build(Phrase.RELOAD_NOTE_TABLE_PREFIX, previous.tablePrefix, next.tablePrefix));
         }
         return notes.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(notes);
     }

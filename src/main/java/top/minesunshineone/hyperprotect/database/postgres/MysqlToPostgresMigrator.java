@@ -165,7 +165,7 @@ public final class MysqlToPostgresMigrator {
         catch (Throwable t) {
             lastError = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
             if (logger != null) {
-                logger.accept("迁移失败：" + lastError);
+                logger.accept("Migration failed: " + lastError);
             }
         }
         finally {
@@ -209,7 +209,7 @@ public final class MysqlToPostgresMigrator {
             migrateSkullTable(mysql, pg, src, dst, dedup, options.batchSize(), checkpoint, options.checkpointFile());
 
             if (logger != null) {
-                logger.accept("字典表与实体追踪表迁移完成，开始流式迁移事件表...");
+                logger.accept("Lookup and entity tracking tables migrated; streaming event tables...");
             }
 
             // 2. High-volume append-only event tables
@@ -233,14 +233,14 @@ public final class MysqlToPostgresMigrator {
                 if (logger != null) {
                     ProgressSnapshot snap = snapshot();
                     logger.accept(String.format(Locale.ROOT,
-                            "迁移完成！共迁入 %,d 条，过滤跳过 %,d 条，耗时 %.1fs（平均 %,d 条/秒）。请执行 /hp reload 刷新缓存。",
+                            "Migration completed! Migrated %,d rows, skipped %,d filtered rows in %.1fs (avg %,d rows/s). Run /hp reload to refresh caches.",
                             snap.migratedRows(), snap.skippedRows(), snap.elapsedMillis() / 1000.0, snap.rowsPerSecond()));
                 }
             }
             else if (logger != null) {
                 ProgressSnapshot snap = snapshot();
                 logger.accept(String.format(Locale.ROOT,
-                        "迁移已暂停并保存断点（当前表 %s，已迁入 %,d 条）。稍后执行 /hp migrate start 可断点续传。",
+                        "Migration paused with checkpoint saved (current table: %s, migrated: %,d rows). Run /hp migrate start later to resume.",
                         snap.currentTable(), snap.migratedRows()));
             }
         }
@@ -1437,7 +1437,7 @@ public final class MysqlToPostgresMigrator {
         if (logger != null && now - lastReportAt >= 5_000L) {
             ProgressSnapshot snap = snapshot();
             logger.accept(String.format(Locale.ROOT,
-                    "迁移进度 [%s]：已迁入 %,d 条，过滤 %,d 条（%,d 条/秒）",
+                    "Migration progress [%s]: migrated %,d rows, filtered %,d rows (%,d rows/s)",
                     snap.currentTable(), snap.migratedRows(), snap.skippedRows(), snap.rowsPerSecond()));
             return now;
         }
