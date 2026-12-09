@@ -364,6 +364,10 @@ public class CacheHandler implements Runnable {
                     // Never run catalog sampling or partition DDL on the expiry worker or a Folia region thread.
                     dispatchPeriodicPostgresMaintenance(tick, ConfigHandler.databaseType,
                             task -> Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), task));
+                    if (tick % 60 == 0) {
+                        Database.dispatchColdMergeIfDue(System.currentTimeMillis() / 1000L,
+                                task -> Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), task));
+                    }
                     MachineContainerCoalescer.active().flushExpired();
 
                     if (tick % 5 == 0) {

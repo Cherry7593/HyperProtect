@@ -22,6 +22,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 import java.util.function.BooleanSupplier;
@@ -31,6 +32,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 
+import net.coreprotect.config.ColdChunkMergePolicy;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
@@ -39,6 +41,7 @@ import net.coreprotect.consumer.Queue;
 import net.coreprotect.consumer.process.Process;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
@@ -1280,10 +1283,67 @@ public class Database extends Queue {
         }
     }
 
+    private record ColdMergeTarget(com.zaxxer.hikari.HikariDataSource pool, String schema, String prefix,
+            ColdChunkMergePolicy policy, long retention) {}
+    private static final AtomicLong LAST_COLD_MERGE_UTC_DAY = new AtomicLong(Long.MIN_VALUE);
+    private static final AtomicBoolean COLD_MERGE_RUNNING = new AtomicBoolean();
+
+    private static boolean coldMergeAllowed() {
+        return ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
+                && !ConfigHandler.purgeRunning && !AUTO_PURGE_RUNNING.get() && !ConfigHandler.converterRunning
+                && !ConfigHandler.migrationRunning && !isMigrationLeaseActive() && !indexWorkerRunning
+                && !Consumer.isDatabaseReloadBlocked() && !Consumer.isPersistenceHalted();
+    }
+
+    /** Called by the expiry worker once a minute; database work is always asynchronous. */
+    public static void dispatchColdMergeIfDue(long now, java.util.function.Consumer<Runnable> executor) {
+        Config global = Config.getGlobal();
+        ColdChunkMergePolicy policy = global == null ? null : global.TIMESCALE_COLD_MERGE;
+        long day = Math.floorDiv(now, 86400L);
+        long previousDay = LAST_COLD_MERGE_UTC_DAY.get();
+        if (policy == null || !policy.inWindow(now) || day <= previousDay || !coldMergeAllowed()
+                || ConfigHandler.hikariDataSource == null || !LAST_COLD_MERGE_UTC_DAY.compareAndSet(previousDay, day)) return;
+        ColdMergeTarget target = new ColdMergeTarget(ConfigHandler.hikariDataSource, ConfigHandler.postgresSchema,
+                ConfigHandler.prefix, policy, global.autoPurgeRetentionSeconds());
+        try {
+            executor.accept(() -> runColdMerge(target, day));
+        }
+        catch (RuntimeException e) {
+            LAST_COLD_MERGE_UTC_DAY.compareAndSet(day, previousDay);
+            throw e;
+        }
+    }
+
+    private static void runColdMerge(ColdMergeTarget target, long scheduledDay) {
+        if (!COLD_MERGE_RUNNING.compareAndSet(false, true)) return;
+        try {
+            Connection connection;
+            Consumer.lockDatabaseAccess();
+            try {
+                Config global = Config.getGlobal();
+                long now = System.currentTimeMillis() / 1000L;
+                if (Math.floorDiv(now, 86400L) != scheduledDay || !coldMergeAllowed() || global == null || !target.policy().equals(global.TIMESCALE_COLD_MERGE)
+                        || global.autoPurgeRetentionSeconds() != target.retention() || ConfigHandler.hikariDataSource != target.pool()
+                        || !target.schema().equals(ConfigHandler.postgresSchema) || !target.prefix().equals(ConfigHandler.prefix)
+                        || !target.policy().inWindow(now)) return;
+                connection = openMaintenanceConnection(false);
+            }
+            finally { Consumer.unlockDatabaseAccess(); }
+            try (connection) {
+                if (connection != null) LOGGER.info("TimescaleDB cold merge: " + PostgresColdChunkMerge.mergeOne(connection,
+                        target.schema(), target.prefix(), target.policy(), System.currentTimeMillis() / 1000L, target.retention()));
+            }
+        }
+        catch (SQLException e) {
+            LOGGER.warning("TimescaleDB cold merge did not complete (SQLSTATE " + e.getSQLState() + "): " + e.getMessage());
+        }
+        finally { COLD_MERGE_RUNNING.set(false); }
+    }
+
     private record IndexMaintenanceTarget(com.zaxxer.hikari.HikariDataSource pool, String prefix) {}
     private static final Object INDEX_WORKER_MONITOR = new Object();
     private static IndexMaintenanceTarget requestedIndexMaintenance;
-    private static boolean indexWorkerRunning;
+    private static volatile boolean indexWorkerRunning;
 
     /** Re-inspect the activated target, not a process-global pending flag from a previous schema. */
     public static boolean scheduleDeferredPostgresUpgradesIfNeeded() {

@@ -74,6 +74,7 @@ public class Config {
     public String MYSQL_PASSWORD;
     public int TIMESCALE_HOT_WINDOW_SECONDS;
     public boolean TIMESCALE_INDEX_MAINTENANCE;
+    public ColdChunkMergePolicy TIMESCALE_COLD_MERGE; // null when disabled
     public String POSTGRES_HOST;
     public String POSTGRES_DATABASE;
     public String POSTGRES_SCHEMA;
@@ -156,6 +157,11 @@ public class Config {
         DEFAULT_VALUES.put("mysql-password", "");
         DEFAULT_VALUES.put("timescaledb-hot-window", "auto");
         DEFAULT_VALUES.put("timescaledb-index-maintenance", "false");
+        DEFAULT_VALUES.put("timescaledb-cold-merge", "false");
+        DEFAULT_VALUES.put("timescaledb-cold-merge-after-days", "30");
+        DEFAULT_VALUES.put("timescaledb-cold-merge-span-days", "7");
+        DEFAULT_VALUES.put("timescaledb-cold-merge-hour-utc", "4");
+        DEFAULT_VALUES.put("timescaledb-cold-merge-max-mib", "4096");
         DEFAULT_VALUES.put("postgresql-host", "127.0.0.1");
         DEFAULT_VALUES.put("postgresql-port", "5432");
         DEFAULT_VALUES.put("postgresql-database", "hyperprotect");
@@ -213,6 +219,11 @@ public class Config {
 
         HEADERS.put("database-type", new String[] { "# Database engine: timescaledb | postgresql | mysql" });
         HEADERS.put("timescaledb-index-maintenance", new String[] { "# Enable heavy compressed-index upgrades only during a maintenance window; writes may wait." });
+        HEADERS.put("timescaledb-cold-merge", new String[] { "# Opt in to merging one group of old compressed block chunks in the UTC window." });
+        HEADERS.put("timescaledb-cold-merge-after-days", new String[] { "# Minimum age of the newest edge of a cold group (days)." });
+        HEADERS.put("timescaledb-cold-merge-span-days", new String[] { "# Target width of one full UTC/epoch-aligned group (2..28 days)." });
+        HEADERS.put("timescaledb-cold-merge-hour-utc", new String[] { "# Maintenance hour in UTC (0..23)." });
+        HEADERS.put("timescaledb-cold-merge-max-mib", new String[] { "# Skip groups exceeding this recorded compressed input size (MiB); not a disk-space limit." });
         HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto or a fixed duration such as 12h, 3d" });
         HEADERS.put("table-prefix", new String[] { "# Database table prefix" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)" });
@@ -288,6 +299,17 @@ public class Config {
         this.MYSQL_USERNAME = this.getCredentialString("mysql-username");
         this.MYSQL_PASSWORD = this.getCredentialString("mysql-password");
         this.TIMESCALE_INDEX_MAINTENANCE = this.getBoolean("timescaledb-index-maintenance", false);
+        this.TIMESCALE_COLD_MERGE = null;
+        if (this.getBoolean("timescaledb-cold-merge", false)) {
+            try {
+                this.TIMESCALE_COLD_MERGE = new ColdChunkMergePolicy(
+                        this.getInt("timescaledb-cold-merge-after-days", -1), this.getInt("timescaledb-cold-merge-span-days", -1),
+                        this.getInt("timescaledb-cold-merge-hour-utc", -1), this.getInt("timescaledb-cold-merge-max-mib", -1));
+            }
+            catch (IllegalArgumentException invalid) {
+                java.util.logging.Logger.getLogger("HyperProtect").warning("Invalid timescaledb-cold-merge settings; merge disabled: " + invalid.getMessage());
+            }
+        }
         this.TIMESCALE_HOT_WINDOW_SECONDS = WindowSetting.parse("timescaledb-hot-window", this.getString("timescaledb-hot-window", "auto"), 3600, 365 * 86400);
         this.POSTGRES_HOST = this.getString("postgresql-host");
         int postgresPort = this.getInt("postgresql-port", 5432);

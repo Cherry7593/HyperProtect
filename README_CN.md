@@ -87,7 +87,7 @@
 > - [Timescale 文档 | 在 Linux 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
 1. 从 [Modrinth](https://modrinth.com/plugin/hyperprotect) 或 [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) 下载最新 JAR 放入 `plugins/`。
-2. 首次启动生成 `plugins/HyperProtect/config.yml`（默认 `database-type: timescaledb`），按需填写数据库连接（详见 [config.yml](src/main/resources/config.yml) 与 [docs/config.md](docs/config.md)）：
+2. 首次启动生成 `plugins/HyperProtect/config.yml`（默认 `database-type: timescaledb`），按需填写数据库连接（详见 [config.yml](src/main/resources/config.yml) 与 [中文配置指南](docs/config_CN.md)）：
 
 ```yaml
 # timescaledb | postgresql | mysql

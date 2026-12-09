@@ -24,6 +24,16 @@ postgres-async-commit: true
 timescaledb-hot-window: auto
 # Enable only during a maintenance window: compressed-index DDL may block database writes.
 timescaledb-index-maintenance: false
+# Opt in to merging one group of old compressed block chunks in the UTC window.
+timescaledb-cold-merge: false
+# Minimum age of the newest edge of a cold group (days).
+timescaledb-cold-merge-after-days: 30
+# Target width of one full UTC/epoch-aligned group (2..28 days).
+timescaledb-cold-merge-span-days: 7
+# Maintenance hour in UTC (0..23).
+timescaledb-cold-merge-hour-utc: 4
+# Skip groups exceeding this recorded compressed input size (MiB); not a disk-space limit.
+timescaledb-cold-merge-max-mib: 4096
 
 # MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)
 mysql-host: 127.0.0.1
