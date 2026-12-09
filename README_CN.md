@@ -66,6 +66,12 @@
 | **NBT / 头颅存储** | 每行重复存储 | LZ4 压缩 + SHA-256 字典去重 | LZ4 压缩 + SHA-256 字典去重 |
 | **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 在同一事务中分离并删除分区 | 按块安全秒级 `drop_chunks` |
 
+### 真实生产大库压测（55 亿行，335 天历史）
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-zh.svg" alt="HyperProtect vs 旧 MySQL 55 亿行真实生产大库压测耗时对比" width="100%" />
+</p>
+
 ## 运行要求与快速开始
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4**

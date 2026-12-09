@@ -66,6 +66,12 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 | **NBT & Skull Storage** | Duplicated per row | LZ4 + SHA-256 deduplication dictionaries | LZ4 + SHA-256 deduplication dictionaries |
 | **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Atomic partition detach and drop | Instant per-chunk `drop_chunks` |
 
+### Real-World Benchmark (5.5B Rows, 335 Days History)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-en.svg" alt="HyperProtect vs Legacy MySQL Benchmark (5.5B Rows, 335 Days)" width="100%" />
+</p>
+
 ## Requirements & Quick Start
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.4**
