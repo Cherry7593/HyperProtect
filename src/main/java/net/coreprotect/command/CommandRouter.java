@@ -268,7 +268,8 @@ public final class CommandRouter {
             if (canUse(sender)) {
                 return true;
             }
-            return (sender.hasPermission("coreprotect.inspect") || sender.hasPermission("coreprotect.lookup.near"))
+            return LookupCommand.hasPaginationPermission(sender, false)
+                    && !ParserUtils.isCommandLengthExceeded(fullArgs)
                     && LookupCommand.isPaginationRequest(fullArgs);
         }
 
@@ -291,9 +292,7 @@ public final class CommandRouter {
 
         @Override
         public boolean canUse(CommandSender sender) {
-            return sender.hasPermission("coreprotect.lookup")
-                    || sender.hasPermission("coreprotect.inspect")
-                    || sender.hasPermission("coreprotect.lookup.near");
+            return LookupCommand.hasPaginationPermission(sender);
         }
 
         @Override

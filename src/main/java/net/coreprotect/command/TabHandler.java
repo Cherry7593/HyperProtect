@@ -206,7 +206,7 @@ public class TabHandler implements TabCompleter {
     }
 
     private boolean hasPagePermission(CommandSender sender) {
-        return sender.hasPermission("coreprotect.lookup") || sender.hasPermission("coreprotect.lookup.near") || sender.hasPermission("coreprotect.inspect");
+        return LookupCommand.hasPaginationPermission(sender);
     }
 
     private boolean hasLookupCommand(String cmd, CommandSender sender) {
