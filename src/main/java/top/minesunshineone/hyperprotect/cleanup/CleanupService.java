@@ -184,6 +184,8 @@ public final class CleanupService {
     }
 
     private static final class Job implements Runnable, CleanupEngine.Control {
+        private static final int MAX_RECONNECTS_PER_RULE = 2;
+        private static final long RECONNECT_PAUSE_MS = 2_000L;
         final CleanupSettings config;
         final List<CleanupRule> rules;
         final boolean dry;
@@ -193,6 +195,7 @@ public final class CleanupService {
         volatile boolean cancelled;
         long rows;
         long compressed;
+        long busy;
 
         Job(CleanupSettings config, List<CleanupRule> rules, boolean dry, java.util.function.Consumer<String> feedback) {
             this.config = config;
@@ -227,6 +230,8 @@ public final class CleanupService {
 
         public void skippedCompressed(long count) { compressed += count; }
 
+        public void skippedBusy(long count) { busy += count; }
+
         public void committed(long count) {
             rows += count;
             ConfigHandler.autoPurgeRowsPurged.addAndGet(count);
@@ -254,33 +259,46 @@ public final class CleanupService {
                 String prefix = ConfigHandler.prefix;
                 // The cleanup may sleep for minutes. Use a dedicated maintenance connection on PostgreSQL
                 // (or a dedicated lock connection on MySQL) so we never monopolize the pooled sessions.
-                try (Connection c = (type != null && type.isPostgreSQL())
-                        ? Database.openMaintenanceConnection(false)
-                        : Database.openRelationalLockConnection()) {
-                    if (c == null) throw new IllegalStateException("无法取得数据库连接");
-                    c.setNetworkTimeout(Runnable::run, 30_000); // bound a stalled JDBC batch during shutdown
-                    if (dry) {
-                        c.setReadOnly(true);
-                        if (type.isTimescaleDB()) report.add(hotWindow());
-                    }
+                Connection c = openConnection(type);
+                try {
+                    if (dry && type != null && type.isTimescaleDB()) report.add(hotWindow());
                     long now = Instant.now().getEpochSecond();
                     for (CleanupRule rule : rules) {
                         check();
                         attempted++;
                         compressed = 0;
+                        busy = 0;
                         long since = System.nanoTime();
                         long before = rows;
                         long cutoff = now - rule.retain().getSeconds();
+                        int reconnects = 0;
                         String outcome;
-                        try {
-                            outcome = CleanupEngine.run(c, prefix, type, config, rule, cutoff, dry, this);
-                        } catch (Exception ex) {
-                            report.add(rule.name() + "：已提交 " + (rows - before) + " 行，耗时 " + elapsed(since)
-                                    + "；已跳过压缩块 " + compressed + "；中止：" + ex.getMessage());
-                            throw ex;
+                        for (;;) {
+                            try {
+                                outcome = CleanupEngine.run(c, prefix, type, config, rule, cutoff, dry, this);
+                                break;
+                            } catch (Exception ex) {
+                                if (reconnects < MAX_RECONNECTS_PER_RULE && CleanupEngine.isConnectionFailure(ex)) {
+                                    reconnects++;
+                                    LOG.warning("scheduled-cleanup 连接中断（" + rule.name() + "，第 " + reconnects + "/"
+                                            + MAX_RECONNECTS_PER_RULE + " 次重连）：" + ex.getMessage());
+                                    closeQuietly(c);
+                                    c = null;
+                                    pause(RECONNECT_PAUSE_MS);
+                                    c = openConnection(type);
+                                    continue;
+                                }
+                                String busyNote = busy > 0 ? "；遇锁跳过 " + busy : "";
+                                report.add(rule.name() + "：已提交 " + (rows - before) + " 行，耗时 " + elapsed(since)
+                                        + "；已跳过压缩块 " + compressed + busyNote + "；中止：" + ex.getMessage());
+                                throw ex;
+                            }
                         }
-                        report.add(outcome + "；耗时 " + elapsed(since));
+                        String reconnectNote = reconnects > 0 ? "（重连 " + reconnects + " 次，累计提交 " + (rows - before) + " 行）" : "";
+                        report.add(outcome + reconnectNote + "；耗时 " + elapsed(since));
                     }
+                } finally {
+                    closeQuietly(c);
                 }
             } catch (Exception ex) {
                 report.add("任务未完成：" + ex.getMessage());
@@ -298,6 +316,21 @@ public final class CleanupService {
                 }
             }
             report.forEach(feedback);
+        }
+
+        private Connection openConnection(DatabaseType type) throws Exception {
+            Connection c = (type != null && type.isPostgreSQL())
+                    ? Database.openMaintenanceConnection(false)
+                    : Database.openRelationalLockConnection();
+            if (c == null) throw new IllegalStateException("无法取得数据库连接");
+            c.setNetworkTimeout(Runnable::run, 30_000); // bound a stalled JDBC batch during shutdown
+            if (dry) c.setReadOnly(true);
+            return c;
+        }
+
+        private static void closeQuietly(Connection c) {
+            if (c == null) return;
+            try { c.close(); } catch (Exception ignored) {}
         }
 
         private static String elapsed(long since) {

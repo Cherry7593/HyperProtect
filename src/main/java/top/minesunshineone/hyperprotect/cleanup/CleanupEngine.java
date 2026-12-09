@@ -57,6 +57,8 @@ public final class CleanupEngine {
             "block", "container", "item", "entity_container", "sign", "entity_interaction");
     /** Dry runs stop counting a table after this many rows to keep the read cheap. */
     public static final long DRY_RUN_COUNT_CAP = 1_000_000L;
+    /** Per-batch PostgreSQL lock timeout so cleanup yields to compression or live writes instead of deadlocking. */
+    static final String PG_LOCK_TIMEOUT = "3s";
 
     /** Caller hooks for cancellation, pauses and progress reporting. */
     public interface Control {
@@ -68,6 +70,8 @@ public final class CleanupEngine {
         }
 
         default void skippedCompressed(long count) {}
+
+        default void skippedBusy(long count) {}
 
         /** Reports rows deleted by a batch that has just been committed. */
         void committed(long rows);
@@ -90,14 +94,14 @@ public final class CleanupEngine {
 
     /** Per-table outcome. In a dry run {@code rows} counts matches and {@code slicesDropped} counts would-be drops. */
     public record TableResult(String table, long rows, boolean capped, long batches, long slicesDropped,
-            long compressedChunksSkipped) {
+            long compressedChunksSkipped, long busyChunksSkipped) {
     }
 
     /** Outcome of one rule. {@code skippedReason} is non-null when the actor or world filter matched nothing. */
     public record Result(String rule, boolean dryRun, long cutoff, String mode, int actorsMatched,
             List<String> excludeActors, int actorsExcluded, int worldsMatched, List<String> missingWorlds,
             boolean timescale, long rows, long rollbackStateRows, long slicesDropped, long compressedChunksSkipped,
-            List<TableResult> tables, String skippedReason) {
+            long busyChunksSkipped, List<TableResult> tables, String skippedReason) {
 
         public String describe() {
             StringBuilder out = new StringBuilder("规则 ").append(rule).append(dryRun ? "（演练）" : "").append("：");
@@ -144,6 +148,9 @@ public final class CleanupEngine {
                 if (compressedChunksSkipped > 0) {
                     out.append("（建议把 timescaledb-hot-window 设为略大于保留期）");
                 }
+            }
+            if (busyChunksSkipped > 0) {
+                out.append("；遇锁跳过 ").append(busyChunksSkipped).append(" 个块");
             }
             if (rollbackStateRows > 0) {
                 out.append("；rollback_state 清理 ").append(rollbackStateRows).append(" 行");
@@ -372,27 +379,29 @@ public final class CleanupEngine {
                     windows = windowsOutside(expired, cutoff);
                 }
                 control.skippedCompressed(compressed);
-                long[] counts = { 0L, 0L };
+                long[] counts = { 0L, 0L, 0L, 0L };
                 if (skippedReason == null) {
                     String condition = rowCondition(table, actorFilter, worldFilter);
                     counts = dryRun ? countRows(table, condition, windows)
                             : deleteRows(table, condition, windows, type.isTimescaleDB() && skipCompressed);
                 }
                 results.add(new TableResult(table, counts[0], dryRun && counts[1] > 0, dryRun ? 0L : counts[1], slices,
-                        compressed));
+                        compressed + counts[2], counts[3]));
             }
 
             long rows = 0L;
             long slices = 0L;
             long compressed = 0L;
+            long busy = 0L;
             for (TableResult r : results) {
                 rows += r.rows();
                 slices += r.slicesDropped();
                 compressed += r.compressedChunksSkipped();
+                busy += r.busyChunksSkipped();
             }
             return new Result(rule.name(), dryRun, cutoff, mode, actorsMatched, rule.excludeActors(), actorsExcluded,
                     worldsMatched, List.copyOf(missingWorlds), type.isTimescaleDB(), rows, rollbackStateRows, slices,
-                    compressed, List.copyOf(results), skippedReason);
+                    compressed, busy, List.copyOf(results), skippedReason);
         }
 
         /** Returns the actor SQL restriction on alias {@code t}, "" for none, or null when nothing may be deleted. */
@@ -557,14 +566,14 @@ public final class CleanupEngine {
                     }
                 }
             }
-            return new long[] { total, total >= DRY_RUN_COUNT_CAP ? 1L : 0L };
+            return new long[] { total, total >= DRY_RUN_COUNT_CAP ? 1L : 0L, 0L, 0L };
         }
 
-        /** Returns {deletedRows, batches}. */
+        /** Returns {deletedRows, batches, concurrentlyCompressedChunksSkipped, busyChunksSkipped}. */
         private long[] deleteRows(String table, String condition, List<TimeWindow> windows, boolean noDecompression)
                 throws SQLException, InterruptedException {
             c.setAutoCommit(false);
-            long[] totals = new long[2];
+            long[] totals = new long[4];
             for (TimeWindow window : windows) {
                 if (type.isPostgreSQL()) {
                     deletePostgres(table, condition, window, noDecompression, totals);
@@ -594,40 +603,58 @@ public final class CleanupEngine {
             try (PreparedStatement ps = c.prepareStatement(sql)) {
                 for (;;) {
                     control.check();
-                    if (noDecompression) {
-                        // Fail the batch rather than decompress a chunk that was compressed after it was checked.
+                    try {
                         try (Statement guard = c.createStatement()) {
-                            guard.execute("SET LOCAL timescaledb.enable_dml_decompression = off");
-                        }
-                    }
-                    int next = bindActors(ps);
-                    ps.setLong(next, keyTime);
-                    ps.setLong(next + 1, keyRow);
-                    List<Long> rowIds = new ArrayList<>();
-                    List<Long> times = new ArrayList<>();
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            long time = rs.getLong(1);
-                            long rowId = rs.getLong(2);
-                            rowIds.add(rowId);
-                            if (rollbackState != null) {
-                                times.add(time);
-                            }
-                            if (time > keyTime || time == keyTime && rowId > keyRow) {
-                                keyTime = time;
-                                keyRow = rowId;
+                            guard.execute("SET LOCAL lock_timeout = '" + PG_LOCK_TIMEOUT + "'");
+                            if (noDecompression) {
+                                // Fail the batch rather than decompress a chunk that was compressed after it was checked.
+                                guard.execute("SET LOCAL timescaledb.enable_dml_decompression = off");
                             }
                         }
+                        int next = bindActors(ps);
+                        ps.setLong(next, keyTime);
+                        ps.setLong(next + 1, keyRow);
+                        List<Long> rowIds = new ArrayList<>();
+                        List<Long> times = new ArrayList<>();
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                long time = rs.getLong(1);
+                                long rowId = rs.getLong(2);
+                                rowIds.add(rowId);
+                                if (rollbackState != null) {
+                                    times.add(time);
+                                }
+                                if (time > keyTime || time == keyTime && rowId > keyRow) {
+                                    keyTime = time;
+                                    keyRow = rowId;
+                                }
+                            }
+                        }
+                        if (rollbackState != null && !rowIds.isEmpty()) {
+                            rollbackStateRows += deleteRollbackState(rollbackState, rowIds, times);
+                        }
+                        if (!rowIds.isEmpty()) {
+                            control.verifyWrite();
+                        }
+                        c.commit();
+                        if (!finishBatch(totals, rowIds.size(), rowIds.size())) {
+                            return;
+                        }
                     }
-                    if (rollbackState != null && !rowIds.isEmpty()) {
-                        rollbackStateRows += deleteRollbackState(rollbackState, rowIds, times);
-                    }
-                    if (!rowIds.isEmpty()) {
-                        control.verifyWrite();
-                    }
-                    c.commit();
-                    if (!finishBatch(totals, rowIds.size(), rowIds.size())) {
-                        return;
+                    catch (SQLException ex) {
+                        if (isLockOrDeadlock(ex)) {
+                            c.rollback();
+                            totals[3]++;
+                            control.skippedBusy(1);
+                            return;
+                        }
+                        if (noDecompression && isCompressedChunkRefusal(ex)) {
+                            c.rollback();
+                            totals[2]++;
+                            control.skippedCompressed(1);
+                            return;
+                        }
+                        throw ex;
                     }
                 }
             }
@@ -765,5 +792,47 @@ public final class CleanupEngine {
 
     private static String escapeLike(String value) {
         return value.replace("!", "!!").replace("%", "!%").replace("_", "!_");
+    }
+
+    static boolean isLockOrDeadlock(SQLException ex) {
+        for (SQLException cur = ex; cur != null; cur = cur.getNextException()) {
+            String state = cur.getSQLState();
+            if ("55P03".equals(state) || "40P01".equals(state)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isCompressedChunkRefusal(SQLException ex) {
+        for (SQLException cur = ex; cur != null; cur = cur.getNextException()) {
+            if ("0A000".equals(cur.getSQLState())) {
+                String msg = cur.getMessage();
+                if (msg != null) {
+                    String lower = msg.toLowerCase(Locale.ROOT);
+                    if (lower.contains("compress") || lower.contains("columnstore")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean isConnectionFailure(Throwable ex) {
+        for (Throwable cur = ex; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.io.IOException) {
+                return true;
+            }
+            if (cur instanceof SQLException sqlEx) {
+                for (SQLException next = sqlEx; next != null; next = next.getNextException()) {
+                    String state = next.getSQLState();
+                    if (state != null && state.startsWith("08")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 }
