@@ -72,6 +72,10 @@
   <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-zh.svg" alt="HyperProtect vs 旧 MySQL 55 亿行真实生产大库压测耗时对比" width="100%" />
 </p>
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-zh.svg" alt="HyperProtect vs 旧 MySQL 55 亿行真实生产大服存储占用与压缩率实测" width="100%" />
+</p>
+
 ## 运行要求与快速开始
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4**

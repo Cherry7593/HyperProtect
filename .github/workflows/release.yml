@@ -1,4 +1,4 @@
-name: Release & Modrinth Publish
+name: Release & Multi-Platform Publish
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version_type:
-        description: 'Modrinth release channel'
+        description: 'Release channel (Modrinth: release/beta/alpha; Hangar: Release/Snapshot/Alpha)'
         required: true
         default: 'release'
         type: choice
@@ -17,10 +17,15 @@ on:
           - release
           - beta
           - alpha
-      sync_modrinth_readme:
-        description: 'Sync README.md to Modrinth project description'
+      sync_readme:
+        description: 'Sync README.md to Modrinth and Hangar project descriptions'
         required: false
         default: true
+        type: boolean
+      sync_docs_only:
+        description: 'Only sync README.md to Modrinth and Hangar (skip build and version upload)'
+        required: false
+        default: false
         type: boolean
       force_release:
         description: 'Update/re-upload even if tag already exists'
@@ -37,17 +42,19 @@ permissions:
 
 jobs:
   release:
-    name: Auto Release & Modrinth Publish
+    name: Auto Release & Multi-Platform Publish
     runs-on: ubuntu-latest
     env:
       MODRINTH_PROJECT_ID: 6QK7S0oH
+      HANGAR_OWNER: MineSunshineone
+      HANGAR_SLUG: HyperProtect
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve version and check if release is needed
+      - name: Resolve version and check release / README sync flags
         id: meta
         run: |
           POM_VERSION=$(python3 -c 'import xml.etree.ElementTree as ET; root = ET.parse("pom.xml").getroot(); ns = {"m": "http://maven.apache.org/POM/4.0.0"}; print(root.find("m:version", ns).text.strip())')
@@ -59,8 +66,12 @@ jobs:
             TAG_NAME="v${POM_VERSION}"
           fi
 
+          SYNC_DOCS_ONLY="${{ inputs.sync_docs_only }}"
           SHOULD_RELEASE="true"
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+          if [[ "${SYNC_DOCS_ONLY}" == "true" ]]; then
+            SHOULD_RELEASE="false"
+            echo "sync_docs_only=true; skipping build and release creation."
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
             if git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
               SHOULD_RELEASE="false"
               echo "Tag ${TAG_NAME} already exists; skipping auto-release on branch push. Bump <version> in pom.xml to trigger a new automatic release."
@@ -68,6 +79,18 @@ jobs:
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.force_release }}" != "true" ]]; then
             if git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
               echo "Tag ${TAG_NAME} exists; updating release assets via workflow_dispatch."
+            fi
+          fi
+
+          SHOULD_SYNC_README="false"
+          if [[ "${SYNC_DOCS_ONLY}" == "true" ]]; then
+            SHOULD_SYNC_README="true"
+          elif [[ "${SHOULD_RELEASE}" == "true" && ( "${GITHUB_EVENT_NAME}" == "push" || "${{ inputs.sync_readme }}" == "true" ) ]]; then
+            SHOULD_SYNC_README="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+            if git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -qx "README.md"; then
+              SHOULD_SYNC_README="true"
+              echo "README.md changed on main; enabling automatic Modrinth/Hangar description sync."
             fi
           fi
 
@@ -82,11 +105,21 @@ jobs:
             fi
           fi
 
+          if [[ "${VERSION_TYPE}" == "alpha" ]]; then
+            HANGAR_CHANNEL="Alpha"
+          elif [[ "${VERSION_TYPE}" == "beta" ]]; then
+            HANGAR_CHANNEL="Snapshot"
+          else
+            HANGAR_CHANNEL="Release"
+          fi
+
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_sync_readme=${SHOULD_SYNC_README}" >> "$GITHUB_OUTPUT"
           echo "pom_version=${POM_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_type=${VERSION_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "hangar_channel=${HANGAR_CHANNEL}" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 25
         if: steps.meta.outputs.should_release == 'true'
@@ -139,20 +172,26 @@ jobs:
           make_latest: ${{ steps.meta.outputs.version_type == 'release' && 'true' || 'false' }}
           files: target/HyperProtect-${{ steps.meta.outputs.pom_version }}.jar
 
-      - name: Check Modrinth token availability
-        if: steps.meta.outputs.should_release == 'true'
-        id: modrinth_auth
+      - name: Check publish tokens availability
+        if: steps.meta.outputs.should_release == 'true' || steps.meta.outputs.should_sync_readme == 'true'
+        id: tokens
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          HANGAR_TOKEN: ${{ secrets.HANGAR_TOKEN }}
         run: |
           if [[ -n "${MODRINTH_TOKEN}" ]]; then
-            echo "has_token=true" >> "$GITHUB_OUTPUT"
+            echo "has_modrinth=true" >> "$GITHUB_OUTPUT"
           else
-            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "has_modrinth=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "${HANGAR_TOKEN}" ]]; then
+            echo "has_hangar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_hangar=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish to Modrinth
-        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token == 'true'
+        if: steps.meta.outputs.should_release == 'true' && steps.tokens.outputs.has_modrinth == 'true'
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           modrinth-id: ${{ env.MODRINTH_PROJECT_ID }}
@@ -184,9 +223,10 @@ jobs:
             26.1.2
             26.2
             26.3
+            26.4
 
       - name: Sync README.md to Modrinth project description
-        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token == 'true' && (github.event_name == 'push' || inputs.sync_modrinth_readme)
+        if: steps.meta.outputs.should_sync_readme == 'true' && steps.tokens.outputs.has_modrinth == 'true'
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
         run: |
@@ -205,11 +245,147 @@ jobs:
                   "User-Agent": "MineSunshineone/HyperProtect (GitHub Actions)",
               },
           )
-          with urllib.request.urlopen(req) as resp:
+          with urllib.request.urlopen(req, timeout=30) as resp:
               print("Modrinth description sync status:", resp.status)
           PY
 
-      - name: Notice if MODRINTH_TOKEN is not configured
-        if: steps.meta.outputs.should_release == 'true' && steps.modrinth_auth.outputs.has_token != 'true'
+      - name: Publish to Hangar
+        if: steps.meta.outputs.should_release == 'true' && steps.tokens.outputs.has_hangar == 'true'
+        env:
+          HANGAR_TOKEN: ${{ secrets.HANGAR_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          POM_VERSION: ${{ steps.meta.outputs.pom_version }}
+          HANGAR_CHANNEL: ${{ steps.meta.outputs.hangar_channel }}
         run: |
-          echo "::warning::MODRINTH_TOKEN secret is not set. GitHub Release was created, and Modrinth publishing was skipped. Add MODRINTH_TOKEN in Repository Settings -> Secrets and variables -> Actions to enable automatic Modrinth uploads."
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.parse, urllib.request, uuid
+          from pathlib import Path
+
+          owner = os.environ["HANGAR_OWNER"]
+          slug = os.environ["HANGAR_SLUG"]
+          version = os.environ["RELEASE_VERSION"]
+          channel = os.environ["HANGAR_CHANNEL"]
+          jar_path = Path(f"target/HyperProtect-{os.environ['POM_VERSION']}.jar")
+          changelog = Path("changelog.md").read_text(encoding="utf-8")
+          ua = "MineSunshineone/HyperProtect (GitHub Actions)"
+
+          # 1. Exchange API key for JWT
+          auth_url = "https://hangar.papermc.io/api/v1/authenticate?apiKey=" + urllib.parse.quote(os.environ["HANGAR_TOKEN"], safe="")
+          auth_req = urllib.request.Request(auth_url, data=b"", method="POST", headers={"User-Agent": ua})
+          with urllib.request.urlopen(auth_req, timeout=30) as resp:
+              jwt = json.loads(resp.read().decode("utf-8"))["token"]
+          auth_headers = {"Authorization": f"HangarAuth {jwt}", "User-Agent": ua}
+
+          # 2. Skip cleanly if version already exists on Hangar
+          list_url = f"https://hangar.papermc.io/api/v1/projects/{owner}/{slug}/versions?limit=25"
+          with urllib.request.urlopen(urllib.request.Request(list_url, headers=auth_headers), timeout=30) as resp:
+              existing = {v.get("name") for v in json.loads(resp.read().decode("utf-8")).get("result", [])}
+          if version in existing:
+              print(f"Hangar version {version} already exists; skipping duplicate upload.")
+              raise SystemExit(0)
+
+          # 3. Upload multipart/form-data (versionUpload JSON + JAR binary)
+          # Explicitly define pluginDependencies so Hangar does not reject CraftEngine (not hosted on Hangar)
+          version_upload = {
+              "version": version,
+              "channel": channel,
+              "description": changelog,
+              "files": [{"platforms": ["PAPER"], "externalUrl": None}],
+              "platformDependencies": {
+                  "PAPER": [
+                      "1.21", "1.21.1", "1.21.2", "1.21.3", "1.21.4", "1.21.5",
+                      "1.21.6", "1.21.7", "1.21.8", "1.21.9", "1.21.10", "1.21.11",
+                      "26.1", "26.1.1", "26.1.2", "26.2", "26.3", "26.4",
+                  ]
+              },
+              "pluginDependencies": {
+                  "PAPER": [
+                      {
+                          "name": "WorldEdit",
+                          "projectId": 6,
+                          "required": False,
+                          "externalUrl": None,
+                          "platform": "PAPER",
+                      }
+                  ]
+              },
+          }
+
+          boundary = f"----HyperProtectBoundary{uuid.uuid4().hex}"
+          parts = []
+          parts.append(
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="versionUpload"\r\n'
+              f"Content-Type: application/json\r\n\r\n"
+              f"{json.dumps(version_upload)}\r\n".encode("utf-8")
+          )
+          parts.append(
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="files"; filename="{jar_path.name}"\r\n'
+              f"Content-Type: application/java-archive\r\n\r\n".encode("utf-8")
+              + jar_path.read_bytes()
+              + b"\r\n"
+          )
+          parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+          body = b"".join(parts)
+
+          upload_url = f"https://hangar.papermc.io/api/v1/projects/{owner}/{slug}/upload"
+          upload_req = urllib.request.Request(
+              upload_url,
+              data=body,
+              method="POST",
+              headers={
+                  **auth_headers,
+                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+              },
+          )
+          try:
+              with urllib.request.urlopen(upload_req, timeout=120) as resp:
+                  print("Hangar upload status:", resp.status, resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              print("Hangar upload error:", e.code, e.read().decode("utf-8", errors="replace"))
+              raise
+          PY
+
+      - name: Sync README.md to Hangar project description
+        if: steps.meta.outputs.should_sync_readme == 'true' && steps.tokens.outputs.has_hangar == 'true'
+        env:
+          HANGAR_TOKEN: ${{ secrets.HANGAR_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+
+          owner = os.environ["HANGAR_OWNER"]
+          slug = os.environ["HANGAR_SLUG"]
+          ua = "MineSunshineone/HyperProtect (GitHub Actions)"
+
+          auth_url = "https://hangar.papermc.io/api/v1/authenticate?apiKey=" + urllib.parse.quote(os.environ["HANGAR_TOKEN"], safe="")
+          with urllib.request.urlopen(urllib.request.Request(auth_url, data=b"", method="POST", headers={"User-Agent": ua}), timeout=30) as resp:
+              jwt = json.loads(resp.read().decode("utf-8"))["token"]
+
+          with open("README.md", "r", encoding="utf-8") as f:
+              content = f.read()
+
+          req = urllib.request.Request(
+              f"https://hangar.papermc.io/api/v1/pages/editmain/{owner}/{slug}",
+              data=json.dumps({"content": content}).encode("utf-8"),
+              method="PATCH",
+              headers={
+                  "Authorization": f"HangarAuth {jwt}",
+                  "Content-Type": "application/json",
+                  "User-Agent": ua,
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print("Hangar description sync status:", resp.status)
+          PY
+
+      - name: Notice if publish tokens are missing
+        if: (steps.meta.outputs.should_release == 'true' || steps.meta.outputs.should_sync_readme == 'true') && (steps.tokens.outputs.has_modrinth != 'true' || steps.tokens.outputs.has_hangar != 'true')
+        run: |
+          if [[ "${{ steps.tokens.outputs.has_modrinth }}" != "true" ]]; then
+            echo "::warning::MODRINTH_TOKEN secret is not set; Modrinth steps were skipped."
+          fi
+          if [[ "${{ steps.tokens.outputs.has_hangar }}" != "true" ]]; then
+            echo "::warning::HANGAR_TOKEN secret is not set; Hangar steps were skipped."
+          fi

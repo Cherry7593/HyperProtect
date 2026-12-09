@@ -69,7 +69,11 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 ### Real-World Benchmark (5.5B Rows, 335 Days History)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-en.svg" alt="HyperProtect vs Legacy MySQL Benchmark (5.5B Rows, 335 Days)" width="100%" />
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-en.svg" alt="HyperProtect vs Legacy MySQL Latency Benchmark (5.5B Rows, 335 Days)" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-en.svg" alt="HyperProtect vs Legacy MySQL Storage & Compression Benchmark (5.5B Rows, 335 Days)" width="100%" />
 </p>
 
 ## Requirements & Quick Start
