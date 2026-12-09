@@ -519,15 +519,32 @@ public class LookupCommand {
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
     }
 
-    private static boolean handlePagination(CommandSender player, Command command, String label, boolean permission, String[] args) {
+    static boolean isPaginationRequest(String[] args) {
+        if (args == null || args.length == 0) {
+            return false;
+        }
         List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
         PageRequest page = PageRequest.fromArgs(subArgs);
+        return isPaginationRequest(args, subArgs, page);
+    }
+
+    private static boolean isPaginationRequest(String[] args, List<String> subArgs, PageRequest page) {
         String commandKey = args[0] == null ? "" : args[0];
         String argument = args.length > 1 && args[1] != null ? args[1].trim() : "";
         boolean explicitPage = (args.length == 2 || isPaginationOnlyTokens(subArgs))
                 && argument.regionMatches(true, 0, PAGE_PREFIX, 0, PAGE_PREFIX.length());
-        if (!commandKey.equalsIgnoreCase("page") && !commandKey.equalsIgnoreCase("pg") && !explicitPage && !page.pageOnly
-                && (args.length != 2 || !looksLikePage(argument))) {
+        return commandKey.equalsIgnoreCase("page")
+                || commandKey.equalsIgnoreCase("pg")
+                || explicitPage
+                || page.pageOnly
+                || (args.length == 2 && looksLikePage(argument));
+    }
+
+    private static boolean handlePagination(CommandSender player, Command command, String label, boolean permission, String[] args) {
+        List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
+        PageRequest page = PageRequest.fromArgs(subArgs);
+        String commandKey = args[0] == null ? "" : args[0];
+        if (!isPaginationRequest(args, subArgs, page)) {
             return false;
         }
 

@@ -43,8 +43,7 @@ public final class CommandRouter {
                 (sender, command, label, fullArgs) -> PurgeCommand.runCommand(sender, label, sender.hasPermission("coreprotect.purge"), fullArgs)));
         router.register(new SimpleSubcommand("inspect", Set.of("i", "inspector"), "coreprotect.inspect",
                 (sender, command, label, fullArgs) -> InspectCommand.runCommand(sender, command, label, sender.hasPermission("coreprotect.inspect"), fullArgs)));
-        router.register(new SimpleSubcommand("lookup", Set.of("l"), "coreprotect.lookup",
-                (sender, command, label, fullArgs) -> LookupCommand.runCommand(sender, command, label, sender.hasPermission("coreprotect.lookup"), fullArgs)));
+        router.register(new LookupSubcommand());
         router.register(new PageSubcommand());
         router.register(new NearSubcommand());
         router.register(new SimpleSubcommand("teleport", Set.of("tp"), "coreprotect.teleport",
@@ -109,7 +108,7 @@ public final class CommandRouter {
         }
 
         // M1: Enforce permission check BEFORE any argument parsing, world resolution, or maintenance state leaks.
-        if (!subcommand.canUse(sender)) {
+        if (!subcommand.canUse(sender, safeArgs)) {
             Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             return true;
         }
@@ -245,6 +244,37 @@ public final class CommandRouter {
         @Override
         public void execute(CommandSender sender, Command command, String label, String[] fullArgs) {
             executor.execute(sender, command, label, fullArgs);
+        }
+    }
+
+    private static final class LookupSubcommand implements Subcommand {
+        @Override
+        public String name() {
+            return "lookup";
+        }
+
+        @Override
+        public Set<String> aliases() {
+            return Set.of("l");
+        }
+
+        @Override
+        public String permission() {
+            return "coreprotect.lookup";
+        }
+
+        @Override
+        public boolean canUse(CommandSender sender, String[] fullArgs) {
+            if (canUse(sender)) {
+                return true;
+            }
+            return (sender.hasPermission("coreprotect.inspect") || sender.hasPermission("coreprotect.lookup.near"))
+                    && LookupCommand.isPaginationRequest(fullArgs);
+        }
+
+        @Override
+        public void execute(CommandSender sender, Command command, String label, String[] fullArgs) {
+            LookupCommand.runCommand(sender, command, label, sender.hasPermission("coreprotect.lookup"), fullArgs);
         }
     }
 
