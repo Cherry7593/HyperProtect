@@ -22,5 +22,9 @@ public interface Subcommand {
         return perm == null || perm.isEmpty() || sender.hasPermission(perm);
     }
 
+    default boolean canUse(CommandSender sender, String[] fullArgs) {
+        return canUse(sender);
+    }
+
     void execute(CommandSender sender, Command command, String label, String[] fullArgs);
 }

@@ -519,26 +519,52 @@ public class LookupCommand {
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
     }
 
-    private static boolean handlePagination(CommandSender player, Command command, String label, boolean permission, String[] args) {
+    static boolean hasPaginationPermission(CommandSender sender) {
+        return hasPaginationPermission(sender, sender.hasPermission("coreprotect.lookup"));
+    }
+
+    static boolean hasPaginationPermission(CommandSender sender, boolean lookupPermission) {
+        return lookupPermission
+                || sender.hasPermission("coreprotect.inspect")
+                || sender.hasPermission("coreprotect.lookup.near");
+    }
+
+    static boolean isPaginationRequest(String[] args) {
+        if (args == null || args.length == 0) {
+            return false;
+        }
         List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
-        PageRequest page = PageRequest.fromArgs(subArgs);
+        return isPaginationRequest(args, subArgs, PageRequest.fromArgs(subArgs));
+    }
+
+    private static boolean isPaginationRequest(String[] args, List<String> subArgs, PageRequest page) {
         String commandKey = args[0] == null ? "" : args[0];
         String argument = args.length > 1 && args[1] != null ? args[1].trim() : "";
         boolean explicitPage = (args.length == 2 || isPaginationOnlyTokens(subArgs))
                 && argument.regionMatches(true, 0, PAGE_PREFIX, 0, PAGE_PREFIX.length());
-        if (!commandKey.equalsIgnoreCase("page") && !commandKey.equalsIgnoreCase("pg") && !explicitPage && !page.pageOnly
-                && (args.length != 2 || !looksLikePage(argument))) {
+        return commandKey.equalsIgnoreCase("page")
+                || commandKey.equalsIgnoreCase("pg")
+                || explicitPage
+                || page.pageOnly
+                || (args.length == 2 && looksLikePage(argument));
+    }
+
+    private static boolean handlePagination(CommandSender player, Command command, String label, boolean permission, String[] args) {
+        List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
+        PageRequest page = PageRequest.fromArgs(subArgs);
+        if (!isPaginationRequest(args, subArgs, page)) {
             return false;
         }
 
-        if (!permission && !player.hasPermission("coreprotect.inspect") && !player.hasPermission("coreprotect.lookup.near")) {
-            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.NO_PERMISSION)).build());
+        if (!hasPaginationPermission(player, permission)) {
+            sendNoPermission(player);
             return true;
         }
         if (!page.pageOnly) {
             sendPageUsage(player, label);
         }
         else if (checkMaintenance(player) && checkLookupThrottle(player)) {
+            String commandKey = args[0] == null ? "" : args[0];
             resumeLookup(player, command, label, page, "near".equalsIgnoreCase(commandKey));
         }
         return true;
