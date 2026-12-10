@@ -557,7 +557,13 @@ public class StandardLookupThread implements Runnable {
                                 ? Phrase.build(Phrase.LOOKUP_TOTAL_LOWER_BOUND, formatCountLowerBound(rows))
                                 : Phrase.build(Phrase.LOOKUP_TOTAL_EXACT, formatCount(rows));
                         String totalBadge = Color.GREY + " (" + totalText + ")";
-                        Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
+                        if (totalRowsLowerBound) {
+                            totalBadge = top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.formatLowerBoundTotalBadge(totalBadge, rows);
+                            Chat.sendComponent(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
+                        }
+                        else {
+                            Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
+                        }
                         if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)) {
                             for (String[] data : lookupList) {
                                 if (!senderConnection.isConnected()) {
@@ -876,6 +882,11 @@ public class StandardLookupThread implements Runnable {
                                 Chat.sendMessage(player, "-----");
                             }
                             Chat.sendComponent(player, ChatUtils.getPageNavigation(command.getName(), page, total_pages, totalRowsLowerBound));
+                            if (top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.shouldShowOlderWindowHint(
+                                    outputMode, totalRowsLowerBound, cursor, pageStart + lookupList.size())) {
+                                Chat.sendComponent(player, top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.formatOlderWindowHint(
+                                        command.getName(), LookupRaw.MAX_OFFSET_ROWS, cursor.getTime(), unixtimestamp));
+                            }
                         }
                     }
                     else if (rows > 0 || (outputMode == LookupOutputMode.SUMMARY && recordRows > 0)) {

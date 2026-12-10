@@ -106,7 +106,12 @@ public class ChatUtils {
             pagination.append(Color.GREY + ")");
         }
 
-        return message.append(Color.WHITE + backArrow + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_PAGE, Color.WHITE + page + "/" + totalPages + (lowerBound ? "+" : "")) + nextArrow + pagination).toString();
+        String pageDisplay = Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_PAGE, Color.WHITE + page + "/" + totalPages + (lowerBound ? "+" : ""));
+        if (lowerBound) {
+            pageDisplay = top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.formatLowerBoundPageDisplay(pageDisplay, totalPages);
+        }
+
+        return message.append(Color.WHITE + backArrow + pageDisplay + nextArrow + pagination).toString();
     }
 
     public static List<Integer> buildPageNumbers(int page, int totalPages) {

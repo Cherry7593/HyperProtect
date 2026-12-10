@@ -7,16 +7,22 @@ import net.coreprotect.command.CommandArguments;
 import net.coreprotect.command.parser.TimeParser;
 
 public final class PageRequest {
-    public static final PageRequest INVALID = new PageRequest(false, 0, 0);
+    public static final PageRequest INVALID = new PageRequest(false, 0, 0, false);
 
     public final boolean pageOnly;
     public final int page;
     public final int rows;
+    public final boolean older;
 
     private PageRequest(boolean pageOnly, int page, int rows) {
+        this(pageOnly, page, rows, false);
+    }
+
+    private PageRequest(boolean pageOnly, int page, int rows, boolean older) {
         this.pageOnly = pageOnly;
         this.page = page;
         this.rows = rows;
+        this.older = older;
     }
 
     public static PageRequest fromArgs(List<String> args) {
@@ -31,6 +37,7 @@ public final class PageRequest {
 
         int page = 0;
         int rows = 0;
+        boolean older = false;
         int index = 0;
         for (String raw : merged) {
             String trimmed = raw == null ? "" : raw.trim();
@@ -39,7 +46,18 @@ public final class PageRequest {
                 index++;
                 continue;
             }
+            if (top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.isOlderContinuationToken(lower)) {
+                if (older || page > 0) {
+                    return INVALID;
+                }
+                older = true;
+                index++;
+                continue;
+            }
             if (isPageKey(lower)) {
+                if (older) {
+                    return INVALID;
+                }
                 String value = trimmed.substring("page:".length()).trim();
                 if (value.contains(":")) {
                     String[] parts = value.split(":", -1);
@@ -97,7 +115,7 @@ public final class PageRequest {
             return INVALID;
         }
 
-        return page > 0 || rows > 0 ? new PageRequest(true, page, rows) : INVALID;
+        return older || page > 0 || rows > 0 ? new PageRequest(true, page, rows, older) : INVALID;
     }
 
     public static PageRequest extractFilteredPage(List<String> args) {

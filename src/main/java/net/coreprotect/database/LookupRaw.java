@@ -1705,9 +1705,13 @@ public class LookupRaw extends Queue {
         List<Integer> includeBlockIds = new ArrayList<>();
         List<Integer> includeEntityIds = new ArrayList<>();
         net.coreprotect.model.lookup.RowAmountRange amountRange = null;
+        LookupCursor windowTail = null;
         boolean restrictTypes = false;
         for (Object restrictTarget : restrictList) {
-            if (restrictTarget instanceof net.coreprotect.model.lookup.RowAmountRange range) {
+            if (restrictTarget instanceof top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.WindowBoundary boundary) {
+                windowTail = boundary.tail();
+            }
+            else if (restrictTarget instanceof net.coreprotect.model.lookup.RowAmountRange range) {
                 amountRange = range;
             }
             else if (restrictTarget instanceof Material) {
@@ -1866,6 +1870,7 @@ public class LookupRaw extends Queue {
                 currentEntityRadius, crossWorldOnly, loadedCandidatesArr, loadedUuidsArr, resolvedEntitySpawns, messageFilters,
                 effectiveCursor, multiArmSplitBlock, blockIndexHint);
         ctx.amountRange = amountRange;
+        ctx.windowTail = windowTail;
 
         boolean pgRollbackState = useRollbackStateTable(type);
         boolean pgPerArmSummary = summary && type.isPostgreSQL();
@@ -3614,6 +3619,13 @@ public class LookupRaw extends Queue {
     private static void appendCommonNonLocationPredicates(SqlBuilder sb, String baseTable, FilterContext ctx,
             boolean forceBlockPlaceForInventory, boolean applyItemActionExclude, LateralKeyMode lateralKeyMode,
             boolean skipActionPredicate) {
+        if (ctx.windowTail != null) {
+            int source = top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.resolveWindowSource(
+                    baseTable, ctx.inventoryQuery || ctx.actionList.isEmpty(), ctx.actionList.contains(LookupActions.CHAT));
+            boolean driven = isDrivenByRollbackState(baseTable, ctx);
+            sb.append(" AND ");
+            appendUnionArmCursor(sb, source, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.windowTail, ctx.type);
+        }
         if (ctx.amountRange != null) {
             switch (baseTable) {
                 case "container", "entity_container", "item" -> sb.append(" AND amount BETWEEN ? AND ?").addInt(ctx.amountRange.min()).addInt(ctx.amountRange.max());
@@ -5005,6 +5017,7 @@ public class LookupRaw extends Queue {
         net.coreprotect.model.lookup.RowAmountRange amountRange;
         final List<String> messageFilters;
         final LookupCursor cursor;
+        LookupCursor windowTail;
         final boolean multiArmSplitBlock;
         final String blockIndexHint;
 

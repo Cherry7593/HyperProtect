@@ -50,6 +50,7 @@ import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
 import net.coreprotect.utility.Color;
+import top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance;
 import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
@@ -650,6 +651,34 @@ public class LookupCommand {
             return;
         }
 
+        if (page.older) {
+            if (lookupSession == null || (inspectSession != null && shouldUseInspect(lookupSession, inspectSession, name))) {
+                sendNoSavedLookup(player);
+                return;
+            }
+            LookupSession session = lookupSession.session();
+            if (!canResumeStandardLookup(player, session.request)) {
+                sendNoPermission(player);
+                return;
+            }
+            int rows = pageRows(player, page, session.request.pageSize);
+            if (rows == 0) {
+                return;
+            }
+            if (session.request.outputMode != LookupOutputMode.DETAIL || session.cursor == null || session.cursor.getTime() <= 0L) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
+                return;
+            }
+            long nextEndTime = LookupPaginationGuidance.resolveOlderWindowEndTime(
+                    session.request.scope.startTime, session.request.scope.endTime, session.cursor.getTime());
+            if (nextEndTime <= 0L) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
+                return;
+            }
+            startStandardLookup(player, command, LookupPaginationGuidance.olderWindow(session.request, session.cursor, rows), null);
+            return;
+        }
+
         if (inspectSession != null && (lookupSession == null || shouldUseInspect(lookupSession, inspectSession, name))) {
             int type = inspectSession.type();
             if (type == 9) {
@@ -676,7 +705,7 @@ public class LookupCommand {
         }
         boolean sequentialNext = session.cursor != null && targetPage == session.cursor.getNextPage() && rows == session.cursor.getPageSize();
         if ((!sequentialNext && exceedsDirectOffsetLimit(targetPage, rows)) || (long) targetPage * rows > Integer.MAX_VALUE) {
-            sendOffsetLimitMessage(player, rows);
+            sendOffsetLimitMessage(player, resolveLabel(label, command), rows, session);
             return;
         }
         startStandardLookup(player, command, session.request.forPage(targetPage, rows), session);
@@ -947,9 +976,19 @@ public class LookupCommand {
     }
 
     private static void sendOffsetLimitMessage(CommandSender player, int rows) {
+        sendOffsetLimitMessage(player, null, rows, null);
+    }
+
+    private static void sendOffsetLimitMessage(CommandSender player, String label, int rows, LookupSession session) {
         int maxPage = 1 + (LookupRaw.MAX_OFFSET_ROWS / Math.max(1, rows));
         String message = Phrase.build(Phrase.LOOKUP_OFFSET_LIMIT, Integer.toString(LookupRaw.MAX_OFFSET_ROWS), Integer.toString(maxPage), Integer.toString(rows));
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
+        if (label != null && session != null
+                && session.request.outputMode == LookupOutputMode.DETAIL
+                && session.cursor != null && session.cursor.getTime() > 0L) {
+            Chat.sendComponent(player, LookupPaginationGuidance.formatOlderWindowHint(label, LookupRaw.MAX_OFFSET_ROWS,
+                    session.cursor.getTime(), System.currentTimeMillis() / 1000L));
+        }
     }
 
     private static String resolveLabel(String label, Command command) {

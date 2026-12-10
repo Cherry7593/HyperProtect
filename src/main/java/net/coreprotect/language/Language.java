@@ -231,8 +231,11 @@ public class Language {
         defaults.put(Phrase.LOOKUP_ITEM, "{0} {picked up|dropped} {1} {2}.");
         defaults.put(Phrase.LOOKUP_LOGIN, "{0} logged {in|out}.");
         defaults.put(Phrase.LOOKUP_OFFSET_LIMIT, "Direct page jump is capped at {0} rows (max page {1} at {2}/page); use t: to narrow the time range.");
+        defaults.put(Phrase.LOOKUP_OLDER_WINDOW_BUTTON, "[Continue older ⏭]");
+        defaults.put(Phrase.LOOKUP_OLDER_WINDOW_HINT, "Reached the {0}-row jump cap. Click {1} to continue from {2} as Page 1, or narrow with t: / #summary.");
         defaults.put(Phrase.LOOKUP_PAGE, "Page {0}");
         defaults.put(Phrase.LOOKUP_PAGE_JUMP_HOVER, "Click to jump to page: {0}<page>");
+        defaults.put(Phrase.LOOKUP_PAGE_LOWER_BOUND_HOVER, "At least {0} pages — results exceed the current preview cap (not a hard limit). Keep paging to explore further, or use t: / #summary.");
         defaults.put(Phrase.LOOKUP_PREVIOUS_MISSING, "No previous lookup data found.");
         defaults.put(Phrase.LOOKUP_PROJECTILE, "{0} {threw|shot} {1} {2}.");
         defaults.put(Phrase.LOOKUP_ROWS_FOUND, "{0} {row|rows} found.");
@@ -247,6 +250,7 @@ public class Language {
         defaults.put(Phrase.LOOKUP_TOOLTIP_TYPE, "Type: {0}");
         defaults.put(Phrase.LOOKUP_TOTAL_EXACT, "{0}");
         defaults.put(Phrase.LOOKUP_TOTAL_LOWER_BOUND, "{0}");
+        defaults.put(Phrase.LOOKUP_TOTAL_LOWER_BOUND_HOVER, "At least {0} matching rows (not a hard limit). Keep paging, narrow with t:, or use #summary.");
         defaults.put(Phrase.LOOKUP_UNKNOWN_USER, "unknown");
         defaults.put(Phrase.LOOKUP_USERNAME, "{0} logged in as {1}.");
         defaults.put(Phrase.MAXIMUM_PURGE_RADIUS, "The maximum purge radius is {0}.");
