@@ -3,6 +3,8 @@
 # === Database ===
 # Database engine: timescaledb | postgresql | mysql
 database-type: timescaledb
+# Opt in to background online index creation on existing MySQL tables during maintenance.
+mysql-index-maintenance: false
 # Database table prefix
 table-prefix: hp_
 # Maximum database connection pool size
@@ -49,6 +51,9 @@ language: en
 auto-purge: false
 # Check for updates on startup
 check-updates: true
+
+# Show a reminder in the action bar while the inspector is enabled.
+inspector-action-bar: true
 # Log detailed exception stack traces locally
 error-reporting: true
 # Enable plugin API (CoreProtectAPI compatible)

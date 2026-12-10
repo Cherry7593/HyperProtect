@@ -10,6 +10,8 @@ HyperProtect supports `timescaledb` (the bundled default for new installations),
 
 Start with an empty database/schema. HyperProtect creates its current tables using the configured prefix (`hp_` by default) and 32-bit audit type IDs. Changing the backend, database, schema or prefix selects a different dataset; it does not migrate history.
 
+Existing MySQL databases are checked in the background for the entity lookup index on `entity_spawn(block_rowid, removed)`. To create a missing index, set `mysql-index-maintenance: true` during a maintenance window and run `/hp reload` or restart. The worker requests online DDL only (4-second lock wait, 60-second JDBC query timeout); if unsuccessful, retry later or use the SQL from the warning. Disable the option afterwards. New tables already include the index.
+
 `timescaledb-index-maintenance` defaults to `false`. Enable it only during a maintenance window when audit writes can briefly wait, then run `/hp reload`. The task checks only the active database, schema and table prefix. If an upgrade fails, retry in a later maintenance window. Turn the option off and reload when finished. It does not change retention and has no effect on native PostgreSQL or MySQL.
 
 ## Optional: merge old compressed block chunks

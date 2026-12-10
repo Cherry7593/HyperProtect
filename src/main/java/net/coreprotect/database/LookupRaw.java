@@ -1704,9 +1704,13 @@ public class LookupRaw extends Queue {
 
         List<Integer> includeBlockIds = new ArrayList<>();
         List<Integer> includeEntityIds = new ArrayList<>();
+        net.coreprotect.model.lookup.RowAmountRange amountRange = null;
         boolean restrictTypes = false;
         for (Object restrictTarget : restrictList) {
-            if (restrictTarget instanceof Material) {
+            if (restrictTarget instanceof net.coreprotect.model.lookup.RowAmountRange range) {
+                amountRange = range;
+            }
+            else if (restrictTarget instanceof Material) {
                 restrictTypes = true;
                 addMaterialTypeIds(includeBlockIds, (Material) restrictTarget);
             }
@@ -1861,6 +1865,7 @@ public class LookupRaw extends Queue {
                 entityContainerId, entitySpawnLocation, entityContainerLocation, entityInteractionLocation,
                 currentEntityRadius, crossWorldOnly, loadedCandidatesArr, loadedUuidsArr, resolvedEntitySpawns, messageFilters,
                 effectiveCursor, multiArmSplitBlock, blockIndexHint);
+        ctx.amountRange = amountRange;
 
         boolean pgRollbackState = useRollbackStateTable(type);
         boolean pgPerArmSummary = summary && type.isPostgreSQL();
@@ -3609,6 +3614,16 @@ public class LookupRaw extends Queue {
     private static void appendCommonNonLocationPredicates(SqlBuilder sb, String baseTable, FilterContext ctx,
             boolean forceBlockPlaceForInventory, boolean applyItemActionExclude, LateralKeyMode lateralKeyMode,
             boolean skipActionPredicate) {
+        if (ctx.amountRange != null) {
+            switch (baseTable) {
+                case "container", "entity_container", "item" -> sb.append(" AND amount BETWEEN ? AND ?").addInt(ctx.amountRange.min()).addInt(ctx.amountRange.max());
+                case "block" -> {
+                    if (ctx.amountRange.min() > 1) sb.append(" AND 1=0");
+                    else sb.append(" AND action IN (0,1)");
+                }
+                default -> sb.append(" AND 1=0");
+            }
+        }
         // 2. Action predicate
         if (!skipActionPredicate && !"entity_interaction".equals(baseTable)) {
             if (forceBlockPlaceForInventory) {
@@ -4987,6 +5002,7 @@ public class LookupRaw extends Queue {
         final UUID[] loadedCandidatesArr;
         final UUID[] loadedUuidsArr;
         final ResolvedEntitySpawns resolvedEntitySpawns;
+        net.coreprotect.model.lookup.RowAmountRange amountRange;
         final List<String> messageFilters;
         final LookupCursor cursor;
         final boolean multiArmSplitBlock;

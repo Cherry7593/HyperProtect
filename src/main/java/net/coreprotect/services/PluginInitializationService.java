@@ -117,6 +117,7 @@ public class PluginInitializationService {
 
                 // Mark runtime activated only after listeners and background services are live
                 runtime.markEnabled();
+                net.coreprotect.database.Database.scheduleDeferredIndexMaintenance();
                 displayStartupMessages(plugin);
 
                 // Start metrics
@@ -320,7 +321,6 @@ public class PluginInitializationService {
 
         EntitySpawnTracking.initializeLoadedEntities();
         Consumer.startConsumer();
-        net.coreprotect.database.Database.scheduleDeferredPostgresUpgradesIfNeeded();
     }
 
     /**

@@ -110,6 +110,24 @@ public class LookupCommand {
         MessageFilterParser.ParseResult messageFilterResult = CommandParser.parseMessageFilters(args);
         args = messageFilterResult.getArguments();
         List<String> argFilters = messageFilterResult.getFilters();
+        net.coreprotect.model.lookup.RowAmountRange amountRange = null;
+        List<String> remaining = new java.util.ArrayList<>();
+        for (String arg : args) {
+            String token = ParserUtils.normalize(arg);
+            // The existing c:x,z and c:x,y,z coordinate syntax remains unchanged.
+            if (token.startsWith("count:") || (token.startsWith("c:") && token.length() > 2 && !token.contains(","))) {
+                try {
+                    if (amountRange != null) throw new IllegalArgumentException();
+                    amountRange = net.coreprotect.model.lookup.RowAmountRange.parse(token.substring(token.indexOf(':') + 1));
+                }
+                catch (IllegalArgumentException invalid) {
+                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, arg));
+                    return;
+                }
+            }
+            else remaining.add(arg);
+        }
+        args = remaining.toArray(String[]::new);
         String unknownArgument = CommandParser.findUnknownKeyValueArgument(args, true, true);
         if (unknownArgument != null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unknownArgument));
@@ -284,7 +302,11 @@ public class LookupCommand {
             }
         }
 
-        if (startTime <= 0 && argRadius == null && !pageLookup && (argBlocks.size() > 0 || argUsers.size() > 0)) {
+        if (amountRange != null && (pageLookup || args[0].equalsIgnoreCase("near"))) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "count:"));
+            return;
+        }
+        if (startTime <= 0 && argRadius == null && !pageLookup && (argBlocks.size() > 0 || argUsers.size() > 0 || amountRange != null)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_TIME, Selector.FIRST));
             return;
         }
@@ -316,7 +338,7 @@ public class LookupCommand {
             }
         }
 
-        if (g == 1 && (pageLookup || argBlocks.size() > 0 || argUsers.size() > 0 || (argUsers.size() == 0 && argRadius != null))) {
+        if (g == 1 && (pageLookup || amountRange != null || argBlocks.size() > 0 || argUsers.size() > 0 || (argUsers.size() == 0 && argRadius != null))) {
             Integer MAX_RADIUS = Config.getGlobal().MAX_RADIUS;
             if (argRadius != null) {
                 int radiusValue = argRadius[0];
@@ -402,6 +424,10 @@ public class LookupCommand {
                 long now = System.currentTimeMillis() / 1000L;
                 long timeStart = startTime > 0 ? now - startTime : 0;
                 long timeEnd = endTime > 0 ? now - endTime : 0;
+                if (amountRange != null) {
+                    argBlocks = new java.util.ArrayList<>(argBlocks);
+                    argBlocks.add(amountRange);
+                }
                 StandardLookupRequest.Filters filters = new StandardLookupRequest.Filters(rollbackusers, argBlocks, argExclude, argExcludeUsers, argAction, argEntityActionFilter, argFilters, implicitNearBlocks);
                 StandardLookupRequest.Scope scope = new StandardLookupRequest.Scope(lo, x, y, z, wid, argWid, pendingWorldName, timeStart, timeEnd, argRadius);
                 StandardLookupRequest.Origin origin = nearCommand ? StandardLookupRequest.Origin.NEAR

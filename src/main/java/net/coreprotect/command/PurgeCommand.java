@@ -162,7 +162,7 @@ public class PurgeCommand {
             }
             String argument = token.toLowerCase(Locale.ROOT);
 
-            if (argument.equals("#optimize")) {
+            if (argument.equals("#optimize") || argument.equals("#preview")) {
                 continue;
             }
 
@@ -403,7 +403,12 @@ public class PurgeCommand {
                 else if (restrictTarget instanceof EntityType) {
                     EntityType type = (EntityType) restrictTarget;
                     targetName = type.name().toLowerCase(Locale.ROOT);
-                    includeEntityIds.addAll(EntityUtils.getEntityIds(type));
+                    List<Integer> ids = type == EntityType.PLAYER ? List.of(0) : EntityUtils.getEntityIds(type);
+                    if (ids.isEmpty()) {
+                        Chat.sendMessage(player, Phrase.build(Phrase.INVALID_PARAMETER, "i:" + targetName));
+                        return;
+                    }
+                    includeEntityIds.addAll(ids);
                     entity = true;
                 }
                 else if (restrictTarget instanceof String) {
@@ -441,8 +446,8 @@ public class PurgeCommand {
             }
             EntityType type = (EntityType) excludeTarget;
             String targetName = type.name().toLowerCase(Locale.ROOT);
-            List<Integer> ids = EntityUtils.getEntityIds(type);
-            if (ids.isEmpty() && ConfigHandler.databaseType.isMySQL() && !Config.getGlobal().DATABASE_LOCK) {
+            List<Integer> ids = type == EntityType.PLAYER ? List.of(0) : EntityUtils.getEntityIds(type);
+            if (ids.isEmpty()) {
                 Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + targetName));
                 return;
             }
@@ -459,8 +464,12 @@ public class PurgeCommand {
         }
 
         boolean killsOnly = argAction.contains(LookupActions.ENTITY_KILL);
-        boolean excludeWithoutKills = !excludeEntityIds.isEmpty() && hasBlock && !entity; // a block restriction keeps every kill
-        if ((killsOnly && hasBlock) || excludeWithoutKills) {
+        // An exclusion alone must never turn “keep these mobs” into “delete everything else”.
+        if (!excludeEntityIds.isEmpty() && !entity && !killsOnly) {
+            Chat.sendMessage(player, Phrase.build(Phrase.USAGE_PURGE_ENTITY_FILTER));
+            return;
+        }
+        if (killsOnly && hasBlock) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ACTION_NOT_SUPPORTED));
             return;
         }
@@ -507,7 +516,45 @@ public class PurgeCommand {
                 : argRadius != null ? location.getWorld().getName() : "#global";
         Runnable announce = () -> announcePurge(player, worldName, argRadius, restrictCountFinal, restrictTargets.toString(),
                 restrictKind, excludeEntityIdsFinal, excludeTargets.toString());
+        if (optimize && (filter.isEventTargeted() || filter.worldId() > 0)) {
+            Chat.sendMessage(player, Phrase.build(Phrase.INCOMPATIBLE_ACTION, "#optimize"));
+            return;
+        }
+        boolean preview = java.util.Arrays.stream(args).anyMatch(arg -> arg != null && "#preview".equalsIgnoreCase(arg.trim()));
+        if (preview) {
+            if (optimize || (!hasBlock && !entity && !killsOnly)) {
+                Chat.sendMessage(player, Phrase.build(Phrase.USAGE_PURGE_ENTITY_FILTER));
+                return;
+            }
+            String prefix = ConfigHandler.prefix;
+            var dialect = ConfigHandler.databaseType;
+            String sql = "SELECT COUNT(*) FROM (SELECT 1 FROM " + prefix + "block WHERE "
+                    + filter.deleteCondition("block", prefix, dialect) + " LIMIT 1001) matched";
+            CommandExecutorPool.submitLookup(player, () -> previewFilteredEvents(player, sql));
+            return;
+        }
         new Thread(() -> runPurge(player, filter, optimize, announce)).start();
+    }
+
+    private static void previewFilteredEvents(CommandSender player, String sql) {
+        try (Connection connection = Database.getReadOnlyConnection()) {
+            if (connection == null) {
+                Chat.sendMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+                return;
+            }
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setQueryTimeout(10);
+                try (ResultSet rows = statement.executeQuery()) {
+                    if (!rows.next()) throw new SQLException("Missing purge preview count");
+                    int count = rows.getInt(1);
+                    Chat.sendMessage(player, Phrase.build(Phrase.PURGE_PREVIEW_EVENTS, count > 1000 ? "1000+" : Integer.toString(count)));
+                }
+            }
+        }
+        catch (SQLException failure) {
+            ErrorReporter.report(failure);
+            Chat.sendMessage(player, Phrase.build(Phrase.PURGE_FAILED));
+        }
     }
 
     static void runPurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
@@ -615,7 +662,11 @@ public class PurgeCommand {
                                 connection, retainedPrefix, filter, PurgeCommand::requirePurgeNotCancelled);
                     }
                 }
-                removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
+                // The orphan sweep cannot select by mob/material/radius. Leave unrelated tracking
+                // records alone on a targeted purge; a subsequent retention purge can collect them.
+                if (!filter.isEventTargeted()) {
+                    removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
+                }
                 boolean pgDedupGcRan = false;
                 if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL() && consumerPaused) {
                     removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(

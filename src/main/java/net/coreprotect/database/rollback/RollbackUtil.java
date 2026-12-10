@@ -8,6 +8,8 @@ import org.bukkit.FireworkEffect;
 import org.bukkit.FireworkEffect.Builder;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import net.coreprotect.utility.HorseContainerUtils;
+import org.bukkit.entity.EntityType;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.block.Block;
@@ -349,6 +351,83 @@ public class RollbackUtil extends Lookup {
             }
         }
         return result;
+    }
+
+    static ContainerReplayResult replayStorageItems(ItemStack[] contents, ItemStack item, boolean add, int limit, EntityType type) {
+        if (!HorseContainerUtils.isHorseContainer(type)) return replayStorageItems(contents, item, add, limit);
+        ItemStack[] staged = ItemUtils.getContainerState(contents);
+        if (!modifyTransactionContents(staged, item, add ? 1 : 0, limit, type)) return ContainerReplayResult.REJECTED;
+        System.arraycopy(staged, 0, contents, 0, contents.length);
+        return new ContainerReplayResult(true, item.getAmount(), -1);
+    }
+
+    private static boolean modifyTransactionContents(ItemStack[] contents, ItemStack itemStack, int action, int inventoryMaxStackSize, EntityType entityType) {
+        int remaining = itemStack.getAmount();
+        if (action == 0) {
+            for (int index = contents.length - 1; index >= 0 && remaining > 0; index--) {
+                ItemStack current = contents[index];
+                if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current == null || !current.isSimilar(itemStack)) {
+                    continue;
+                }
+                int removed = Math.min(remaining, current.getAmount());
+                remaining -= removed;
+                if (removed == current.getAmount()) {
+                    contents[index] = null;
+                }
+                else {
+                    current.setAmount(current.getAmount() - removed);
+                }
+            }
+            return remaining == 0;
+        }
+
+        int maxStackSize = itemStack.getMaxStackSize();
+        if (inventoryMaxStackSize > 0 && (maxStackSize < 0 || inventoryMaxStackSize < maxStackSize)) {
+            maxStackSize = inventoryMaxStackSize;
+        }
+        if (maxStackSize < 1) {
+            maxStackSize = 1;
+        }
+        for (int index = 0; index < contents.length; index++) {
+            ItemStack current = contents[index];
+            int slotMaxStackSize = transactionSlotLimit(entityType, index, maxStackSize);
+            if (remaining <= 0) {
+                return true;
+            }
+            if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current == null || !current.isSimilar(itemStack) || current.getAmount() >= slotMaxStackSize) {
+                continue;
+            }
+            int added = Math.min(remaining, slotMaxStackSize - current.getAmount());
+            current.setAmount(current.getAmount() + added);
+            remaining -= added;
+        }
+        for (int index = 0; index < contents.length && remaining > 0; index++) {
+            ItemStack current = contents[index];
+            if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current != null && current.getType() != Material.AIR) {
+                continue;
+            }
+            int added = Math.min(remaining, transactionSlotLimit(entityType, index, maxStackSize));
+            ItemStack addedItem = itemStack.clone();
+            addedItem.setAmount(added);
+            contents[index] = addedItem;
+            remaining -= added;
+        }
+        return remaining == 0;
+    }
+
+    private static boolean acceptsTransactionItem(EntityType type, int slot, Material material) {
+        if (!HorseContainerUtils.isHorseContainer(type) || slot >= 2) {
+            return true;
+        }
+        if (slot == 0) {
+            return (type == EntityType.DONKEY || type == EntityType.MULE) && material == Material.SADDLE;
+        }
+        String name = material.name();
+        return (type == EntityType.LLAMA || type == EntityType.TRADER_LLAMA) && name.endsWith("_CARPET") && !name.equals("MOSS_CARPET") && !name.equals("PALE_MOSS_CARPET");
+    }
+
+    private static int transactionSlotLimit(EntityType type, int slot, int storageLimit) {
+        return HorseContainerUtils.isHorseContainer(type) && slot < 2 ? 1 : storageLimit;
     }
 
     static ContainerReplayResult replayStorageItems(ItemStack[] contents, ItemStack item, boolean add, int inventoryMaxStackSize) {

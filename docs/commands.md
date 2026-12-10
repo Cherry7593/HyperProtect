@@ -90,8 +90,12 @@ Perform a restore. Uses the same [parameters](#parameters) as /co lookup.
 
 ---
 
+**Per-row quantities (lookup only):** `/hp lookup t:1d a:container count:1-32` includes a one-item transfer but not a 48-item transfer. Bounds are inclusive; `count:8` means exactly eight. `c:1-32` is the short form; `c:10,64,20` still means coordinates. Block placements/breaks count as one. Filtering happens before pagination, counting or aggregation. `#count` still selects the count output mode.
+
+**Inspector indicator:** while `/hp inspect` is on, the action bar reminds the player every two seconds. Set `inspector-action-bar: false` to disable this reminder.
+
 ### /co purge
-Purge old block data. Useful for freeing up space on your HDD if you don't need the older data.
+Purge historical events, not world blocks or live entities. Back up the database before deleting history.
 
 | Command | Parameters |
 | --- | --- |
@@ -115,14 +119,15 @@ You can optionally specify block types in CoreProtect v23+.
 For example, `/co purge t:30d i:stone,dirt` will delete all stone and dirt data older than one month, without removing other block data.
 
 **Purging Entity Kills**  
-Entity kill logs can be purged separately from other data on SQLite, MySQL, and DuckDB. Each kill also removes the saved entity data used to restore the mob on rollback.
+Entity kill logs can be purged separately on MySQL, PostgreSQL and TimescaleDB. Each kill also removes the saved entity data used to restore the mob on rollback.
 
+* `/hp purge t:30d a:kill i:zombie r:#world #preview` runs a read-only preview of the same event predicate used for deletion. `1000+` is a lower bound; auxiliary records are not counted. Remove `#preview` to execute against the then-current data. This deletes history, not live mobs. Preview never runs `#optimize`. Targeted purges leave general orphan collection to a later retention purge; world- or target-filtered purges reject `#optimize`.
 * `/co purge t:30d a:kill` deletes all entity kills older than one month, and keeps all other data.
 * `/co purge t:30d i:zombie,skeleton` deletes zombie and skeleton kills older than one month. Entity and block types can be combined in `i:`.
-* `/co purge t:30d e:villager,wolf` deletes all data older than one month, but keeps villager and wolf kills.
+* `/hp purge t:30d a:kill e:villager,wolf` removes old kill history except those two types. An exclusion alone is rejected.
 * `/co purge t:30d a:kill e:villager r:#world` deletes entity kills older than one month in the overworld, except villager kills.
 
-`e:` only accepts entity types. It cannot be combined with entity types in `i:`, or with only block types in `i:`, because a block restriction already keeps every kill. `a:kill` cannot be combined with block types in `i:`.
+`e:` only accepts entity types. Use it with `a:kill` or an entity inclusion; exclusions win when a type is in both lists. Unknown exclusion IDs abort the command rather than widening the deletion. `a:kill` cannot be combined with block types in `i:`.
 
 **Database Optimization**
 

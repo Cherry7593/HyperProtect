@@ -1962,7 +1962,7 @@ public final class CoreProtectRuntime {
             resumePersistence = true;
             Consumer.endDatabaseReload(true);
             endedReload = true;
-            Database.scheduleDeferredPostgresUpgradesIfNeeded();
+            Database.scheduleDeferredIndexMaintenance();
             if (beforeCompletionOutput != null) {
                 beforeCompletionOutput.run();
             }
@@ -2042,7 +2042,7 @@ public final class CoreProtectRuntime {
         }
         if (outcome.result() == ReloadResult.SUCCESS && syncLegacyGlobals) {
             // The claim and write lock are released: the worker can now open the activated target.
-            Database.scheduleDeferredPostgresUpgradesIfNeeded();
+            Database.scheduleDeferredIndexMaintenance();
         }
         return outcome;
     }

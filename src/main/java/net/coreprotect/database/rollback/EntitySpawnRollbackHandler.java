@@ -21,6 +21,7 @@ import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.entity.ChestedHorse;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.Inventory;
@@ -45,6 +46,7 @@ import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.HorseContainerUtils;
 import net.coreprotect.utility.ItemUtils;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.WorldUtils;
@@ -736,6 +738,10 @@ public final class EntitySpawnRollbackHandler {
                     return;
                 }
 
+                // Kill-only rollback retains legacy drop semantics; seed storage only when replaying inventory rows.
+                if (entity instanceof ChestedHorse horse && work.originalTransactionContents != null) {
+                    HorseContainerUtils.restoreKillInventory(horse, work.originalTransactionContents);
+                }
                 completeFrom(completion, completeRestoredEntity(context, work, entity));
             }
             catch (Exception e) {
@@ -912,7 +918,7 @@ public final class EntitySpawnRollbackHandler {
             }
 
             Inventory inventory = ((InventoryHolder) entity).getInventory();
-            work.initializeTransactionContents(inventory);
+            work.initializeTransactionContents(entity, inventory);
             applyTransactionStep(context, work, entity, inventory, completion);
         }
         catch (Exception e) {
@@ -950,12 +956,12 @@ public final class EntitySpawnRollbackHandler {
         }
 
         Inventory inventory = ((InventoryHolder) entity).getInventory();
-        ItemStack[] currentContents = inventory.getStorageContents();
+        ItemStack[] currentContents = HorseContainerUtils.replaySnapshot(entity, inventory);
         if (currentContents.length != work.originalTransactionContents.length || inventory.getMaxStackSize() != work.inventoryMaxStackSize || !ItemUtils.compareContainers(work.originalTransactionContents, currentContents)) {
             context.reportFailure("Restored entity inventory does not match its recorded contents, size, or stack limit", work);
             return false;
         }
-        work.commitTransactionContents(inventory);
+        work.commitTransactionContents(entity, inventory);
         return true;
     }
 
@@ -981,14 +987,14 @@ public final class EntitySpawnRollbackHandler {
                 scheduleTransactionContinuation(context, work, entity, inventory, completion);
                 return;
             }
-            if (context.isCancelled() || !entity.isValid() || !ItemUtils.compareContainers(work.originalTransactionContents, inventory.getStorageContents())) {
+            if (context.isCancelled() || !entity.isValid() || !ItemUtils.compareContainers(work.originalTransactionContents, HorseContainerUtils.replaySnapshot(entity, inventory))) {
                 if (!context.isCancelled()) {
                     context.reportFailure("Entity became invalid or its inventory changed during replay", work);
                 }
                 completion.complete(false);
                 return;
             }
-            work.commitTransactionContents(inventory);
+            work.commitTransactionContents(entity, inventory);
             completion.complete(true);
         }
         catch (Exception e) {
@@ -1046,7 +1052,7 @@ public final class EntitySpawnRollbackHandler {
                     context.reportFailure("Invalid entity inventory transaction (rowid: " + row[0] + ", material: " + row[6] + ", amount: " + row[11] + ")", work);
                     return TransactionStep.FAILED;
                 }
-                ContainerReplayResult result = RollbackUtil.replayStorageItems(work.transactionContents, item, rowAction == context.rollbackType, work.inventoryMaxStackSize);
+                ContainerReplayResult result = RollbackUtil.replayStorageItems(work.transactionContents, item, rowAction == context.rollbackType, work.inventoryMaxStackSize, work.transactionEntityType);
                 if (result.applied()) {
                     work.appliedTransactions.add(row);
                     work.appliedItemCount += result.modifiedAmount();
@@ -1865,6 +1871,7 @@ public final class EntitySpawnRollbackHandler {
         private int transactionIndex;
         private int appliedItemCount;
         private int inventoryMaxStackSize;
+        private EntityType transactionEntityType;
         private boolean transactionContentsApplied;
         private ItemStack[] originalTransactionContents;
         private ItemStack[] transactionContents;
@@ -1909,18 +1916,20 @@ public final class EntitySpawnRollbackHandler {
             return new Work(0, 0, -1L, -1L, 0, record, operation, null, location, null, transactions);
         }
 
-        private void initializeTransactionContents(Inventory inventory) {
+        private void initializeTransactionContents(Entity entity, Inventory inventory) {
             if (transactionContents != null) {
                 return;
             }
-            originalTransactionContents = ItemUtils.getContainerState(inventory.getStorageContents());
+            originalTransactionContents = HorseContainerUtils.replaySnapshot(entity, inventory);
             transactionContents = ItemUtils.getContainerState(originalTransactionContents);
             inventoryMaxStackSize = inventory.getMaxStackSize();
+            transactionEntityType = entity.getType();
         }
 
-        private void commitTransactionContents(Inventory inventory) {
+        private void commitTransactionContents(Entity entity, Inventory inventory) {
             if (appliedItemCount > 0) {
-                inventory.setStorageContents(ItemUtils.getContainerState(transactionContents));
+                if (HorseContainerUtils.isHorseContainer(entity.getType())) HorseContainerUtils.setContents(entity, transactionContents);
+                else inventory.setStorageContents(ItemUtils.getContainerState(transactionContents));
             }
             transactionContentsApplied = true;
         }
@@ -1930,23 +1939,28 @@ public final class EntitySpawnRollbackHandler {
                 return true;
             }
 
-            List<Object> state = record.getState();
+            ItemStack[] contents;
             if (operation == WorkOperation.KILL_ROLLBACK || operation == WorkOperation.COMPOSITE_ROLLBACK) {
-                if (killData == null || killData.size() <= 2 || !(killData.get(2) instanceof List<?>)) {
-                    return false;
+                if (HorseContainerUtils.isHorseContainer(type)) {
+                    contents = HorseContainerUtils.decodeKillInventory(killData);
                 }
-                @SuppressWarnings("unchecked")
-                List<Object> killState = (List<Object>) killData.get(2);
-                state = killState;
+                else {
+                    if (killData == null || killData.size() <= 2 || !(killData.get(2) instanceof List<?>)) return false;
+                    @SuppressWarnings("unchecked")
+                    List<Object> killState = (List<Object>) killData.get(2);
+                    contents = EntitySpawnTracking.deserializeInventoryState(killState);
+                }
             }
-
-            ItemStack[] contents = EntitySpawnTracking.deserializeInventoryState(state);
+            else {
+                contents = EntitySpawnTracking.deserializeInventoryState(record.getState());
+            }
             if (contents == null) {
                 return false;
             }
-            originalTransactionContents = ItemUtils.getContainerState(contents);
-            transactionContents = ItemUtils.getContainerState(contents);
+            originalTransactionContents = HorseContainerUtils.normalizeContents(type, contents);
+            transactionContents = ItemUtils.getContainerState(originalTransactionContents);
             inventoryMaxStackSize = DEFAULT_INVENTORY_MAX_STACK_SIZE;
+            transactionEntityType = type;
             return true;
         }
 

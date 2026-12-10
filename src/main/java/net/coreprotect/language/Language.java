@@ -217,6 +217,7 @@ public class Language {
         defaults.put(Phrase.INVENTORY_FULL, "Your inventory does not have enough space for that item.");
         defaults.put(Phrase.LATEST_VERSION, "Latest Version: {0}");
         defaults.put(Phrase.LOGGING_ITEMS, "{0} items left to log. Please wait...");
+        defaults.put(Phrase.SHUTDOWN_INCOMPLETE_CONTAINERS, "Shutdown logging incomplete: {0} pending entity container changes had no safe final inventory snapshot.");
         defaults.put(Phrase.LOGGING_TIME_LIMIT, "Logging time limit reached. Discarding data and shutting down.");
         defaults.put(Phrase.LOOKUP_BLOCK, "{0} {placed|broke} {1}.");
         defaults.put(Phrase.LOOKUP_CONTAINER, "{0} {added|removed} {1} {2}.");
@@ -312,6 +313,8 @@ public class Language {
         defaults.put(Phrase.PURGE_ABORTED, "Purge failed. Database may be corrupt.");
         defaults.put(Phrase.PURGE_COMMIT_UNKNOWN, "Unable to confirm whether the data purge committed. Check the database before retrying.");
         defaults.put(Phrase.PURGE_ERROR, "Unable to process {0} data!");
+        defaults.put(Phrase.USAGE_PURGE_ENTITY_FILTER, "Use a:kill or an explicit i: target for a filtered purge. #preview requires a target and cannot be combined with #optimize.");
+        defaults.put(Phrase.PURGE_PREVIEW_EVENTS, "Preview: {0} matching block/kill history rows. Nothing deleted. Auxiliary records are not counted.");
         defaults.put(Phrase.PURGE_FAILED, "Purge failed. Please try again later.");
         defaults.put(Phrase.PURGE_INCOMPLETE, "Data purge incomplete. Some rows may already have been deleted.");
         defaults.put(Phrase.PURGE_IN_PROGRESS, "Purge in progress. Please try again later.");

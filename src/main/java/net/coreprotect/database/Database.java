@@ -595,24 +595,28 @@ public class Database extends Queue {
         }
     }
 
+    private static Connection openDirectMySQLConnection(int socketTimeoutMs) throws SQLException {
+        Properties properties = ConfigHandler.mysqlConnectionProperties();
+        if (ConfigHandler.username != null) {
+            properties.setProperty("user", ConfigHandler.username);
+        }
+        String mysqlPassword = ConfigHandler.getMysqlPassword();
+        if (mysqlPassword != null && !mysqlPassword.isEmpty()) {
+            properties.setProperty("password", mysqlPassword);
+        }
+        properties.setProperty("connectTimeout", "5000");
+        properties.setProperty("socketTimeout", Integer.toString(socketTimeoutMs));
+        properties.setProperty("sessionVariables", "innodb_lock_wait_timeout=4,lock_wait_timeout=4");
+        return DriverManager.getConnection(ConfigHandler.mysqlJdbcUrl(), properties);
+    }
+
     public static Connection openRelationalLockConnection() throws SQLException {
         DatabaseType type = ConfigHandler.databaseType;
         if (type == null) {
             return null;
         }
         if (type.isMySQL()) {
-            Properties properties = ConfigHandler.mysqlConnectionProperties();
-            if (ConfigHandler.username != null) {
-                properties.setProperty("user", ConfigHandler.username);
-            }
-            String mysqlPassword = ConfigHandler.getMysqlPassword();
-            if (mysqlPassword != null && !mysqlPassword.isEmpty()) {
-                properties.setProperty("password", mysqlPassword);
-            }
-            properties.setProperty("connectTimeout", "5000");
-            properties.setProperty("socketTimeout", "5000");
-            properties.setProperty("sessionVariables", "innodb_lock_wait_timeout=4,lock_wait_timeout=4");
-            return DriverManager.getConnection(ConfigHandler.mysqlJdbcUrl(), properties);
+            return openDirectMySQLConnection(5000);
         }
         if (type.isPostgreSQL()) {
             Properties properties = ConfigHandler.postgresConnectionProperties();
@@ -1134,7 +1138,7 @@ public class Database extends Queue {
         ConfigHandler.databaseTables.addAll(DATABASE_TABLES);
 
         if (databaseType.isMySQL()) {
-            createMySQLTables(prefix, forceConnection, purge, createIndexes);
+            createMySQLTables(prefix, forceConnection, purge);
         }
         else if (databaseType.isPostgreSQL()) {
             createPostgreSQLTables(prefix, forceConnection, databaseType, purge, createIndexes);
@@ -1340,19 +1344,20 @@ public class Database extends Queue {
         finally { COLD_MERGE_RUNNING.set(false); }
     }
 
-    private record IndexMaintenanceTarget(com.zaxxer.hikari.HikariDataSource pool, String prefix) {}
+    private record IndexMaintenanceTarget(com.zaxxer.hikari.HikariDataSource pool, String prefix, DatabaseType type, boolean mysqlDdl) {}
     private static final Object INDEX_WORKER_MONITOR = new Object();
     private static IndexMaintenanceTarget requestedIndexMaintenance;
     private static volatile boolean indexWorkerRunning;
 
     /** Re-inspect the activated target, not a process-global pending flag from a previous schema. */
-    public static boolean scheduleDeferredPostgresUpgradesIfNeeded() {
+    public static boolean scheduleDeferredIndexMaintenance() {
         synchronized (INDEX_WORKER_MONITOR) {
             if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource == null) {
                 requestedIndexMaintenance = null;
                 return false;
             }
-            requestedIndexMaintenance = new IndexMaintenanceTarget(ConfigHandler.hikariDataSource, ConfigHandler.prefix);
+            requestedIndexMaintenance = new IndexMaintenanceTarget(ConfigHandler.hikariDataSource, ConfigHandler.prefix,
+                    ConfigHandler.databaseType, Config.getGlobal().MYSQL_INDEX_MAINTENANCE);
             if (indexWorkerRunning) return true;
             Thread worker = new Thread(Database::drainIndexMaintenanceRequests, "HyperProtect-SchemaUpgrade");
             worker.setDaemon(true);
@@ -1364,8 +1369,8 @@ public class Database extends Queue {
 
     private static boolean indexMaintenanceEnabled() {
         Config global = Config.getGlobal();
-        return ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && global != null && global.TIMESCALE_INDEX_MAINTENANCE;
+        return ConfigHandler.serverRunning && global != null && (ConfigHandler.databaseType == DatabaseType.MYSQL
+                || (ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB && global.TIMESCALE_INDEX_MAINTENANCE));
     }
 
     private static void drainIndexMaintenanceRequests() {
@@ -1381,6 +1386,10 @@ public class Database extends Queue {
             }
             try (Connection connection = openIndexMaintenanceConnection(target)) {
                 if (connection == null) continue;
+                if (target.type().isMySQL()) {
+                    ensureMySQLSpawnBlockIndex(target.prefix(), connection, target.mysqlDdl());
+                    continue;
+                }
                 LOGGER.info(Phrase.build(Phrase.UPGRADE_INDEX_STARTED));
                 long startNanos = System.nanoTime();
                 int executed = PostgresSchema.runDeferredCompressedUpgrades(connection, target.prefix(),
@@ -1394,13 +1403,20 @@ public class Database extends Queue {
         }
     }
 
-    private static Connection openIndexMaintenanceConnection(IndexMaintenanceTarget target) {
+    private static Connection openIndexMaintenanceConnection(IndexMaintenanceTarget target) throws SQLException {
         // Protect target validation + borrowing as a unit. Once registered, reload must drain this
         // connection before cutover. A queued request for a replaced pool must never open the new DB.
         Consumer.lockDatabaseAccess();
         try {
             if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource != target.pool()
-                    || !target.prefix().equals(ConfigHandler.prefix)) return null;
+                    || !target.prefix().equals(ConfigHandler.prefix) || target.type() != ConfigHandler.databaseType) return null;
+            if (target.type().isMySQL()) {
+                if (!databaseAccessAllowed(false) || target.mysqlDdl() != Config.getGlobal().MYSQL_INDEX_MAINTENANCE) return null;
+                // Disposable session: timeout settings cannot leak to pooled audit writers.
+                Connection connection = openDirectMySQLConnection(70000);
+                registerConnection(connection);
+                return connection;
+            }
             return openMaintenanceConnection(false);
         }
         finally {
@@ -1416,7 +1432,7 @@ public class Database extends Queue {
         return Database.getConnection(true, true, true, 0);
     }
 
-    private static void createMySQLTables(String prefix, Connection forceConnection, boolean purge, boolean createIndexes) {
+    private static void createMySQLTables(String prefix, Connection forceConnection, boolean purge) {
         try (Connection openedConnection = forceConnection == null ? Database.getConnection(true, true, true, 0) : null) {
             Connection connection = forceConnection == null ? openedConnection : forceConnection;
             if (connection == null) {
@@ -1427,9 +1443,6 @@ public class Database extends Queue {
                     RelationalDatabaseLock.LeaseScope leaseScope = manageLock ? beginInProcessLeaseWork() : null;
                     Statement statement = connection.createStatement()) {
                 createMySQLTableStructures(prefix, statement);
-                if (createIndexes) {
-                    ensureMySQLSpawnBlockIndex(prefix, connection);
-                }
                 if (!purge && forceConnection == null) {
                     ensureDatabaseLockRow(prefix, statement);
                 }
@@ -1443,20 +1456,27 @@ public class Database extends Queue {
         }
     }
 
-    private static void ensureMySQLSpawnBlockIndex(String prefix, Connection connection) throws SQLException {
+    static void ensureMySQLSpawnBlockIndex(String prefix, Connection connection, boolean allowDdl) throws SQLException {
         String table = prefix + "entity_spawn";
+        String ddlSql = "ALTER TABLE `" + table.replace("`", "``") + "` ADD INDEX entity_spawn_block_rowid_index(block_rowid,removed), ALGORITHM=INPLACE, LOCK=NONE";
         String query = "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? "
                 + "GROUP BY index_name HAVING MAX(CASE WHEN seq_in_index=1 AND column_name='block_rowid' THEN 1 ELSE 0 END)=1 "
                 + "AND MAX(CASE WHEN seq_in_index=2 AND column_name='removed' THEN 1 ELSE 0 END)=1";
         try (PreparedStatement check = connection.prepareStatement(query)) {
+            check.setQueryTimeout(5);
             check.setString(1, table);
             try (ResultSet rs = check.executeQuery()) {
                 if (rs.next()) {
                     return;
                 }
             }
+            if (!allowDdl) {
+                LOGGER.warning("Missing MySQL entity lookup index. During maintenance, enable mysql-index-maintenance and /hp reload, or run: " + ddlSql);
+                return;
+            }
             try (Statement ddl = connection.createStatement()) {
-                ddl.executeUpdate("ALTER TABLE " + table + " ADD INDEX entity_spawn_block_rowid_index(block_rowid,removed)");
+                ddl.setQueryTimeout(60);
+                ddl.executeUpdate(ddlSql);
             }
             catch (SQLException failure) {
                 // Another server sharing this schema may have created the index concurrently.
@@ -1466,6 +1486,10 @@ public class Database extends Queue {
                     }
                 }
             }
+        }
+        catch (SQLException e) {
+            LOGGER.warning("MySQL index maintenance incomplete; check privileges and retry during maintenance with /hp reload. Manual SQL if the index is missing: " + ddlSql);
+            throw e;
         }
     }
 

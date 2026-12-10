@@ -81,7 +81,10 @@ public class ShutdownService {
 
                 VehicleDestroyListener.flushPendingRemovalsForShutdown();
                 EntityInteractionListener.flushPendingInteractions();
-                InventoryChangeListener.flushPendingTransactionsForShutdown();
+                int incompleteContainers = InventoryChangeListener.flushPendingTransactionsForShutdown();
+                if (incompleteContainers != 0) {
+                    plugin.getLogger().warning(Phrase.build(Phrase.SHUTDOWN_INCOMPLETE_CONTAINERS, Integer.toString(incompleteContainers)));
+                }
 
                 long shutdownTime = System.currentTimeMillis();
                 top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.requestStop();
@@ -98,7 +101,7 @@ public class ShutdownService {
                     Chat.console(Phrase.build(Phrase.FINISHING_LOGGING));
                 }
 
-                loggingComplete = waitForPendingOperations(shutdownTime, nextAlertTime);
+                loggingComplete = waitForPendingOperations(shutdownTime, nextAlertTime) && incompleteContainers == 0;
             }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

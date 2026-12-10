@@ -13,6 +13,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.DoubleChest;
 import org.bukkit.block.Hopper;
+import org.bukkit.entity.ChestedHorse;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.HumanEntity;
@@ -21,6 +22,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
@@ -47,6 +49,8 @@ import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.HopperTransactionUtils;
+import net.coreprotect.listener.entity.EntityDeathListener;
+import net.coreprotect.utility.HorseContainerUtils;
 import net.coreprotect.utility.ItemUtils;
 import net.coreprotect.utility.Validate;
 import us.lynuxcraft.deadsilenceiv.advancedchests.AdvancedChestsAPI;
@@ -165,13 +169,45 @@ public final class InventoryChangeListener implements Listener {
         ContainerTransactionDispatcher.submitBoundary(canonical, null);
     }
 
-    public static void flushPendingTransactionsForShutdown() {
+    public static int flushPendingTransactionsForShutdown() {
         ContainerCapture.finishForShutdown();
+        int incomplete = flushPendingEntityTransactionsForShutdown(ConfigHandler.isFolia);
         HopperPullListener.flushPendingPullsForShutdown();
         MachineContainerCoalescer.active().flushAll();
         ContainerTransactionDispatcher.drainForShutdown();
         // Flush once more in case any in-flight dispatcher task populated a coalescer bucket before drain completed
         MachineContainerCoalescer.active().flushAll();
+        return incomplete;
+    }
+
+    static int flushPendingEntityTransactionsForShutdown(boolean regionThreaded) {
+        Map<UUID, PendingEntityContainerTransaction> pending;
+        synchronized (pendingEntityTransactions) {
+            // Claim the pending work once; a previously scheduled tick must not log it again.
+            pending = new HashMap<>(pendingEntityTransactions);
+            pendingEntityTransactions.clear();
+        }
+        int incomplete = 0;
+        for (var entry : pending.entrySet()) {
+            PendingEntityContainerTransaction transaction = entry.getValue();
+            Entity entity = transaction.entity;
+            try {
+                // onDisable cannot depend on another region ticking again. The captured before-image
+                // alone isn't a transaction, so never guess its delta or read a foreign inventory.
+                if (regionThreaded && !org.bukkit.Bukkit.isOwnedByCurrentRegion(entity)) {
+                    incomplete++;
+                    continue;
+                }
+                MachineContainerCoalescer.active().flushEntity(entry.getKey());
+                Inventory inventory = ((InventoryHolder) entity).getInventory();
+                transaction.log(entity, HorseContainerUtils.getContents(entity, inventory.getContents()));
+            }
+            catch (Exception e) {
+                incomplete++;
+                ErrorReporter.report(e);
+            }
+        }
+        return incomplete;
     }
 
     public static void flushCapturedContainerTransactions(Location location) {
@@ -322,8 +358,11 @@ public final class InventoryChangeListener implements Listener {
         }
 
         InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
-        Entity entityContainer = getTrackedEntityContainer(holder);
+        Entity entityContainer = getEntityContainer(holder);
         if (entityContainer != null) {
+            if (entityContainer instanceof ChestedHorse) {
+                return;
+            }
             captureEntityContainerTransaction(player.getName(), entityContainer, inventory);
             return;
         }
@@ -401,6 +440,8 @@ public final class InventoryChangeListener implements Listener {
             return;
         }
 
+        currentContents = HorseContainerUtils.getContents(entity, currentContents);
+
         PendingEntityContainerTransaction pending;
         synchronized (pendingEntityTransactions) {
             pending = pendingEntityTransactions.get(entity.getUniqueId());
@@ -423,31 +464,28 @@ public final class InventoryChangeListener implements Listener {
             return;
         }
 
-        ItemStack[] oldContents = inventory.getContents();
+        ItemStack[] oldContents = HorseContainerUtils.getContents(entity, inventory.getContents());
         PendingEntityContainerTransaction previous = null;
         Object scheduleToken = null;
         synchronized (pendingEntityTransactions) {
-            PendingEntityContainerTransaction pending = pendingEntityTransactions.get(entity.getUniqueId());
-            if (pending == null) {
-                pending = new PendingEntityContainerTransaction(user, oldContents);
-                pendingEntityTransactions.put(entity.getUniqueId(), pending);
-                scheduleToken = pending.scheduleToken;
+            previous = pendingEntityTransactions.get(entity.getUniqueId());
+            if (previous != null && previous.user.equals(user) && !(entity instanceof ChestedHorse)) {
+                return;
             }
-            else if (!pending.user.equals(user)) {
-                previous = pending;
-                pendingEntityTransactions.put(entity.getUniqueId(), new PendingEntityContainerTransaction(user, oldContents, pending.scheduleToken));
-            }
+            scheduleToken = previous == null ? new Object() : previous.scheduleToken;
+            pendingEntityTransactions.put(entity.getUniqueId(), new PendingEntityContainerTransaction(user, entity, oldContents, scheduleToken));
         }
 
         if (previous != null) {
             previous.log(entity, oldContents);
         }
-        if (scheduleToken != null) {
+        if (previous == null) {
             scheduleEntityContainerFlush(entity, scheduleToken);
         }
     }
 
     private static void scheduleEntityContainerFlush(Entity entity, Object scheduleToken) {
+        UUID uuid = entity.getUniqueId();
         Runnable flush = () -> {
             try {
                 if (entity instanceof InventoryHolder) {
@@ -455,11 +493,11 @@ public final class InventoryChangeListener implements Listener {
                 }
             }
             catch (Exception e) {
-                discardEntityContainerSchedule(entity.getUniqueId(), scheduleToken);
+                discardEntityContainerSchedule(uuid, scheduleToken);
                 ErrorReporter.report(e);
             }
         };
-        Runnable retired = () -> discardEntityContainerSchedule(entity.getUniqueId(), scheduleToken);
+        Runnable retired = () -> discardEntityContainerSchedule(uuid, scheduleToken);
         try {
             if (!PaperAdapter.ADAPTER.executeEntityTask(CoreProtect.getInstance(), entity, flush, retired, 1L)) {
                 if (ConfigHandler.isFolia) {
@@ -479,7 +517,8 @@ public final class InventoryChangeListener implements Listener {
     private static void discardEntityContainerSchedule(UUID uuid, Object scheduleToken) {
         synchronized (pendingEntityTransactions) {
             PendingEntityContainerTransaction pending = pendingEntityTransactions.get(uuid);
-            if (pending != null && pending.scheduleToken == scheduleToken) {
+            // Leave a retired callback during disable to the shutdown drain for explicit accounting.
+            if (!ConfigHandler.shutdownDrainRunning && pending != null && pending.scheduleToken == scheduleToken) {
                 pendingEntityTransactions.remove(uuid);
             }
         }
@@ -505,7 +544,7 @@ public final class InventoryChangeListener implements Listener {
     }
 
     private static void queueEntityContainerDelta(String user, Entity entity, ItemStack[] oldContents, ItemStack[] newContents, boolean bypassMachineSwitch) {
-        if (!EntitySpawnTracking.isTracked(entity)) {
+        if (!(entity instanceof ChestedHorse) && !isEntityContainer(entity)) {
             return;
         }
         if (oldContents == null || newContents == null || ItemUtils.compareContainers(oldContents, newContents)) {
@@ -528,35 +567,94 @@ public final class InventoryChangeListener implements Listener {
         else {
             MachineContainerCoalescer.active().flushEntity(entity.getUniqueId());
         }
-        Queue.queueEntityContainerTransaction(user, entity.getUniqueId(), entityType, currentLocation, oldContents, newContents);
+        Queue.queueEntityContainerTransaction(user, entity, oldContents, newContents);
     }
 
-    private static Entity getTrackedEntityContainer(InventoryHolder holder) {
+    private static Entity getEntityContainer(InventoryHolder holder) {
         if (!(holder instanceof Entity)) {
             return null;
         }
 
         Entity entity = (Entity) holder;
-        return EntitySpawnTracking.isPlacedEntity(entity) && EntitySpawnTracking.isTracked(entity) ? entity : null;
+        return isEntityContainer(entity) ? entity : null;
+    }
+
+    public static boolean isEntityContainer(Entity entity) {
+        if (!(entity instanceof InventoryHolder)) {
+            return false;
+        }
+        if (EntitySpawnTracking.isPlacedEntity(entity)) {
+            return EntitySpawnTracking.isTracked(entity);
+        }
+        return entity instanceof ChestedHorse && ((ChestedHorse) entity).isCarryingChest();
     }
 
     private static boolean isSupportedContainer(InventoryHolder holder) {
-        return Validate.isContainer(holder) || getTrackedEntityContainer(holder) != null || CraftEngineBridge.isVirtualContainer(holder);
+        return Validate.isContainer(holder) || getEntityContainer(holder) != null || CraftEngineBridge.isVirtualContainer(holder);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    protected void onHorseInventoryClose(InventoryCloseEvent event) {
+        Inventory inventory = event.getInventory();
+        InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
+        if (holder instanceof ChestedHorse) {
+            flushEntityContainer((Entity) holder, inventory.getContents());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    protected void onHorseDamage(EntityDamageEvent event) {
+        if (event.getEntity() instanceof ChestedHorse horse) {
+            // Flush before damage can kill the animal and empty its inventory into drops.
+            flushEntityContainer(horse);
+            EntityDeathListener.captureHorseDamage(horse, event);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    protected void onHorseInventoryClick(InventoryClickEvent event) {
+        if (!event.isCancelled() && event.getAction() != InventoryAction.NOTHING && event.getWhoClicked() instanceof Player) {
+            captureHorseTransaction((Player) event.getWhoClicked(), event.getInventory());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    protected void onHorseInventoryDrag(InventoryDragEvent event) {
+        if (event.isCancelled() || !(event.getWhoClicked() instanceof Player)) {
+            return;
+        }
+        Inventory inventory = event.getInventory();
+        Entity entity = getEntityContainer(PaperAdapter.ADAPTER.getHolder(inventory, false));
+        if (!(entity instanceof ChestedHorse)) {
+            return;
+        }
+        int viewSize = HorseContainerUtils.getViewSize(inventory);
+        for (Integer slot : event.getRawSlots()) {
+            if (slot >= 0 && slot < viewSize) {
+                captureEntityContainerTransaction(event.getWhoClicked().getName(), entity, inventory);
+                return;
+            }
+        }
+    }
+
+    private static void captureHorseTransaction(Player player, Inventory inventory) {
+        Entity entity = getEntityContainer(PaperAdapter.ADAPTER.getHolder(inventory, false));
+        if (entity instanceof ChestedHorse) {
+            captureEntityContainerTransaction(player.getName(), entity, inventory);
+        }
     }
 
     private static final class PendingEntityContainerTransaction {
         private final String user;
+        private final Entity entity;
         private final ItemStack[] oldContents;
         private final Object scheduleToken;
         private final List<ItemStack> removedItems = new ArrayList<>();
         private final List<ItemStack> loggedRemovedItems = new ArrayList<>();
 
-        private PendingEntityContainerTransaction(String user, ItemStack[] oldContents) {
-            this(user, oldContents, new Object());
-        }
-
-        private PendingEntityContainerTransaction(String user, ItemStack[] oldContents, Object scheduleToken) {
+        private PendingEntityContainerTransaction(String user, Entity entity, ItemStack[] oldContents, Object scheduleToken) {
             this.user = user;
+            this.entity = entity;
             this.oldContents = ItemUtils.getContainerState(oldContents);
             this.scheduleToken = scheduleToken;
         }
@@ -693,8 +791,8 @@ public final class InventoryChangeListener implements Listener {
             return;
         }
 
-        Entity sourceEntity = getTrackedEntityContainer(sourceHolder);
-        Entity destinationEntity = getTrackedEntityContainer(destinationHolder);
+        Entity sourceEntity = getEntityContainer(sourceHolder);
+        Entity destinationEntity = getEntityContainer(destinationHolder);
         String actor = transferActor(event, sourceHolder);
         if (sourceEntity != null || destinationEntity != null) {
             processEntityInventoryMove(location, sourceHolder, destinationHolder, sourceEntity, destinationEntity, event.getItem(), hopperTransactions, actor);
@@ -858,7 +956,7 @@ public final class InventoryChangeListener implements Listener {
         }
 
         InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
-        Entity entityContainer = getTrackedEntityContainer(holder);
+        Entity entityContainer = getEntityContainer(holder);
         if (!(holder instanceof Hopper) && (entityContainer == null || !Validate.isHopper(holder))) {
             return;
         }

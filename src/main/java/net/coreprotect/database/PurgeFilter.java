@@ -76,7 +76,7 @@ public final class PurgeFilter {
     /**
      * Returns whether the purge is limited to selected co_block rows, which leaves the other tables untouched.
      */
-    private boolean restrictsTables() {
+    public boolean isEventTargeted() {
         return radius != null || !blockTypes.isEmpty() || !entityTypes.isEmpty() || !excludedEntityTypes.isEmpty() || killsOnly;
     }
 
@@ -92,7 +92,7 @@ public final class PurgeFilter {
      * is purged, because a co_entity row always has the same time as its kill row.
      */
     public boolean purgesEntitiesByTime() {
-        return worldId <= 0 && !restrictsTables();
+        return worldId <= 0 && !isEventTargeted();
     }
 
     /**
@@ -121,7 +121,7 @@ public final class PurgeFilter {
             }
             return timeCondition("") + " AND " + activeEntityNotExists(safePrefix, safePrefix + "entity.rowid");
         }
-        if (!PurgePolicy.isPurgeable(table) || restrictsTables()) {
+        if (!PurgePolicy.isPurgeable(table) || isEventTargeted()) {
             return null;
         }
         if (worldId <= 0) {

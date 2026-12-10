@@ -1,5 +1,9 @@
 package net.coreprotect.command;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.UUID;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -9,6 +13,11 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.coreprotect.CoreProtect;
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
@@ -17,6 +26,38 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 
 public class InspectCommand {
+    private static final ConcurrentMap<UUID, AtomicReference<ScheduledTask>> indicators = new ConcurrentHashMap<>();
+
+    private static void updateIndicator(Player player, boolean enabled) {
+        var id = player.getUniqueId();
+        if (id == null) return;
+        if (!enabled) {
+            var slot = indicators.remove(id);
+            ScheduledTask previous = slot == null ? null : slot.get();
+            if (previous != null) previous.cancel();
+            return;
+        }
+        CoreProtect plugin = CoreProtect.getInstance();
+        if (plugin == null) return;
+        var slot = new AtomicReference<ScheduledTask>();
+        if (indicators.putIfAbsent(id, slot) != null) return;
+        try {
+            slot.set(player.getScheduler().runAtFixedRate(plugin, task -> {
+                if (indicators.get(id) != slot || !Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) || !player.hasPermission("coreprotect.inspect")) {
+                    indicators.remove(id, slot);
+                    task.cancel();
+                }
+                else if (Config.getGlobal().INSPECTOR_ACTION_BAR) {
+                    player.sendActionBar(Component.text("HyperProtect", NamedTextColor.DARK_AQUA)
+                            .append(Component.text(" - " + Phrase.build(Phrase.INSPECTOR_TOGGLED, Selector.FIRST), NamedTextColor.WHITE)));
+                }
+            }, () -> indicators.remove(id, slot), 1L, 40L));
+        }
+        finally {
+            if (slot.get() == null) indicators.remove(id, slot);
+        }
+    }
+
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
         runCommand(player, null, "hp", permission, args);
     }
@@ -90,6 +131,7 @@ public class InspectCommand {
             enabled = commandValue < 0 ? !wasEnabled : commandValue == 1;
             inspecting.put(playerName, enabled);
         }
+        updateIndicator((Player) player, enabled);
         Phrase phrase = enabled == wasEnabled ? Phrase.INSPECTOR_ERROR : Phrase.INSPECTOR_TOGGLED;
         Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(phrase, enabled ? Selector.FIRST : Selector.SECOND));
     }

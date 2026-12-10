@@ -73,6 +73,7 @@ public class Config {
     public String MYSQL_USERNAME;
     public String MYSQL_PASSWORD;
     public int TIMESCALE_HOT_WINDOW_SECONDS;
+    public boolean MYSQL_INDEX_MAINTENANCE;
     public boolean TIMESCALE_INDEX_MAINTENANCE;
     public ColdChunkMergePolicy TIMESCALE_COLD_MERGE; // null when disabled
     public String POSTGRES_HOST;
@@ -97,6 +98,7 @@ public class Config {
     public boolean NETWORK_DEBUG;
     public volatile boolean MYSQL;
     public boolean CHECK_UPDATES;
+    public boolean INSPECTOR_ACTION_BAR;
     public boolean ERROR_REPORTING;
     public boolean API_ENABLED;
     public boolean VERBOSE;
@@ -156,6 +158,7 @@ public class Config {
         DEFAULT_VALUES.put("mysql-username", "root");
         DEFAULT_VALUES.put("mysql-password", "");
         DEFAULT_VALUES.put("timescaledb-hot-window", "auto");
+        DEFAULT_VALUES.put("mysql-index-maintenance", "false");
         DEFAULT_VALUES.put("timescaledb-index-maintenance", "false");
         DEFAULT_VALUES.put("timescaledb-cold-merge", "false");
         DEFAULT_VALUES.put("timescaledb-cold-merge-after-days", "30");
@@ -172,6 +175,7 @@ public class Config {
         DEFAULT_VALUES.put("postgres-async-commit", "true");
         DEFAULT_VALUES.put("language", "en");
         DEFAULT_VALUES.put("auto-purge", "false");
+        DEFAULT_VALUES.put("inspector-action-bar", "true");
         DEFAULT_VALUES.put("check-updates", "true");
         DEFAULT_VALUES.put("error-reporting", "true");
         DEFAULT_VALUES.put("api-enabled", "true");
@@ -218,6 +222,7 @@ public class Config {
         DEFAULT_VALUES.put("worldedit", "true");
 
         HEADERS.put("database-type", new String[] { "# Database engine: timescaledb | postgresql | mysql" });
+        HEADERS.put("mysql-index-maintenance", new String[] { "# Enable online index creation on existing MySQL tables during a maintenance window." });
         HEADERS.put("timescaledb-index-maintenance", new String[] { "# Enable heavy compressed-index upgrades only during a maintenance window; writes may wait." });
         HEADERS.put("timescaledb-cold-merge", new String[] { "# Opt in to merging one group of old compressed block chunks in the UTC window." });
         HEADERS.put("timescaledb-cold-merge-after-days", new String[] { "# Minimum age of the newest edge of a cold group (days)." });
@@ -231,6 +236,7 @@ public class Config {
         HEADERS.put("postgres-async-commit", new String[] { "# Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default." });
         HEADERS.put("language", new String[] { "# Language: en | zh-cn | zh-tw" });
         HEADERS.put("auto-purge", new String[] { "# Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)" });
+        HEADERS.put("inspector-action-bar", new String[] { "# Remind players while inspection mode is active" });
         HEADERS.put("check-updates", new String[] { "# Check for updates on startup" });
         HEADERS.put("error-reporting", new String[] { "# Log detailed exception stack traces locally" });
         HEADERS.put("api-enabled", new String[] { "# Enable plugin API (CoreProtectAPI compatible)" });
@@ -298,6 +304,7 @@ public class Config {
         this.MYSQL_DATABASE = this.getString("mysql-database");
         this.MYSQL_USERNAME = this.getCredentialString("mysql-username");
         this.MYSQL_PASSWORD = this.getCredentialString("mysql-password");
+        this.MYSQL_INDEX_MAINTENANCE = this.getBoolean("mysql-index-maintenance", false);
         this.TIMESCALE_INDEX_MAINTENANCE = this.getBoolean("timescaledb-index-maintenance", false);
         this.TIMESCALE_COLD_MERGE = null;
         if (this.getBoolean("timescaledb-cold-merge", false)) {
@@ -330,6 +337,7 @@ public class Config {
         this.AUTO_PURGE = this.getString("auto-purge");
         this.AUTO_PURGE_TIME = this.getString("auto-purge-time");
         this.AUTO_PURGE_RETENTION_SECONDS = parseAutoPurgeRetentionSeconds(this.AUTO_PURGE, this.AUTO_PURGE_TIME);
+        this.INSPECTOR_ACTION_BAR = this.getBoolean("inspector-action-bar");
         this.CHECK_UPDATES = this.getBoolean("check-updates");
         this.ERROR_REPORTING = this.getBoolean("error-reporting");
         this.API_ENABLED = this.getBoolean("api-enabled");

@@ -55,7 +55,7 @@ public final class PlayerInteractEntityListener implements Listener {
                 containerInspector.performHangingLookup(player, entity.getLocation());
             }
         }
-        else if (entity instanceof InventoryHolder && config.CONTAINER_TRANSACTIONS && EntitySpawnTracking.isPlacedEntity(entity)) {
+        else if (config.CONTAINER_TRANSACTIONS && InventoryChangeListener.isEntityContainer(entity)) {
             containerInspector.performEntityContainerLookup(player, entity.getUniqueId(), entity.getLocation());
         }
         else {

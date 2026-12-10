@@ -10,6 +10,8 @@ HyperProtect 支持 `timescaledb`（新安装的默认值）、`postgresql` 和 
 
 新安装请使用空数据库或空 schema。插件使用配置的表前缀（默认 `hp_`）建表，审计类型 ID 为 32 位。更换数据库引擎、数据库、schema 或表前缀会切换到另一份数据，不会迁移已有历史。
 
+后台会检查现有 MySQL 库的 `entity_spawn(block_rowid, removed)` 索引。若缺失，在维护窗口设置 `mysql-index-maintenance: true` 后执行 `/hp reload` 或重启。后台仅请求在线建索引，等锁上限 4 秒，JDBC 语句超时 60 秒；失败可稍后重试，或由管理员执行警告中的 SQL。完成后关闭开关。新建的表已包含此索引。
+
 `timescaledb-index-maintenance` 默认 `false`。仅在允许审计写入短时等待的维护窗口开启，并执行 `/hp reload`。任务只检查当前生效的目标；失败项可在下一个维护窗口重试。结束后关闭并重载。该选项不改变数据保留期限，也不适用于原生 PostgreSQL 或 MySQL。
 
 ## 可选：把旧的已压缩 `block` 块合成较大的冷块

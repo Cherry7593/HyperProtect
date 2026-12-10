@@ -16,6 +16,7 @@ public final class TrackedEntityRemoveListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onEntityRemove(EntityRemoveEvent event) {
         Entity entity = event.getEntity();
+        InventoryChangeListener.flushEntityContainer(entity);
         if (entity instanceof ExplosiveMinecart) {
             ExplosiveMinecart minecart = (ExplosiveMinecart) entity;
             switch (event.getCause()) {
@@ -56,7 +57,6 @@ public final class TrackedEntityRemoveListener implements Listener {
         }
 
         if (EntitySpawnTracking.isTrackedOrPendingIdentity(entity)) {
-            InventoryChangeListener.flushEntityContainer(entity);
             EntityInteractionListener.flushPendingInteractions(entity);
             EntitySpawnTracking.recordRemoval(entity);
         }

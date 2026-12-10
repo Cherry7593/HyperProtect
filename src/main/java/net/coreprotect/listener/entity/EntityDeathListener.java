@@ -73,12 +73,15 @@ import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
 import net.coreprotect.listener.player.EntityInteractionListener;
+import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.AttributeUtils;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.EntityUtils;
+import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.HorseContainerUtils;
 import net.coreprotect.utility.entity.EntityUtil;
 import net.coreprotect.utility.entity.LivingEntityDetails;
 import net.coreprotect.utility.ItemUtils;
@@ -96,6 +99,19 @@ public final class EntityDeathListener implements Listener {
         MemoryKey.LAST_WORKED_AT_POI
     };
     private static final Map<UUID, ArmorStandBreak> pendingArmorStandBreaks = new ConcurrentHashMap<>();
+
+    private record HorseDamage(EntityDamageEvent event, ItemStack[] contents) {}
+    private static final Map<UUID, HorseDamage> horseDamage = new ConcurrentHashMap<>();
+
+    public static void captureHorseDamage(ChestedHorse horse, EntityDamageEvent event) {
+        if (!HorseContainerUtils.isHorseContainer(horse.getType()) || !Config.getConfig(horse.getWorld()).ENTITY_KILLS
+                || !EntitySpawnTracking.isTrackedOrPendingIdentity(horse)) return;
+        UUID uuid = horse.getUniqueId();
+        HorseDamage capture = new HorseDamage(event, HorseContainerUtils.getContents(horse, horse.getInventory().getContents()));
+        horseDamage.put(uuid, capture);
+        Runnable discard = () -> horseDamage.remove(uuid, capture);
+        Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), discard, discard, horse, 0);
+    }
 
     private static final class ArmorStandBreak {
         private final EntityDamageEvent damage;
@@ -457,10 +473,23 @@ public final class EntityDeathListener implements Listener {
             data.add(entity.getCustomName());
             data.add(attributes);
             data.add(details);
-            data.add(EntitySpawnTracking.isTracked(entity) ? entity.getUniqueId().toString() : null);
+            boolean tracked = entity instanceof ChestedHorse ? EntitySpawnTracking.isTrackedOrPendingIdentity(entity) : EntitySpawnTracking.isTracked(entity);
+            data.add(tracked ? entity.getUniqueId().toString() : null);
             data.add(null); // kill location, only stored for placed entities
             data.add(EntityUtil.BASELINE_ATTRIBUTES);
             data.add(baselineBits);
+            if (tracked && entity instanceof ChestedHorse) {
+                HorseDamage capture = horseDamage.remove(entity.getUniqueId());
+                if (capture != null && capture.event() == entity.getLastDamageCause()) {
+                    try {
+                        data.add(HorseContainerUtils.encodeKillInventory(capture.contents()));
+                    }
+                    catch (RuntimeException e) {
+                        // Keep the kill audit even if an item cannot be serialized. Combined replay fails closed.
+                        ErrorReporter.report(e);
+                    }
+                }
+            }
 
             Queue.queueEntityKill(user, entity.getLocation(), data, entity.getType());
         }
@@ -572,6 +601,7 @@ public final class EntityDeathListener implements Listener {
         }
 
         boolean clearTracked = false;
+        InventoryChangeListener.flushEntityContainer(entity);
         if (EntitySpawnTracking.isTrackedOrPendingIdentity(entity)) {
             EntityInteractionListener.flushPendingInteractions(entity);
             Queue.queueEntitySpawnRemoved(entity);
