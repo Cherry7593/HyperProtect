@@ -9,6 +9,22 @@ import java.util.StringJoiner;
 
 /** Age of a closed chunk before compression, not a chunk interval or deletion policy. */
 record HotWindows(long large, long small) {
+    static final String SHORT_SCHEDULE_INTERVAL = "1 hour";
+    static final String MEDIUM_SCHEDULE_INTERVAL = "6 hours";
+    static final String LONG_SCHEDULE_INTERVAL = "1 day";
+    static String scheduleInterval(long compressAfterSeconds) {
+        if (compressAfterSeconds <= 86_400L) return SHORT_SCHEDULE_INTERVAL;
+        if (compressAfterSeconds <= 3L * 86_400L) return MEDIUM_SCHEDULE_INTERVAL;
+        return LONG_SCHEDULE_INTERVAL;
+    }
+
+    String largeSchedule() {
+        return scheduleInterval(large);
+    }
+
+    String smallSchedule() {
+        return scheduleInterval(small);
+    }
     static HotWindows resolve(Connection connection, String prefix, int configured) throws SQLException {
         if (configured > 0) return new HotWindows(configured, configured);
         StringJoiner tables = new StringJoiner(",");
@@ -57,12 +73,38 @@ record HotWindows(long large, long small) {
         String p = PostgresSchema.validatePrefix(prefix).toLowerCase(Locale.ROOT);
         StringJoiner targets = new StringJoiner(",");
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
-            targets.add("('" + p + table + "'," + (PostgresSchema.LARGE_EVENT_TABLES.contains(table) ? large : small) + "::bigint)");
+            long seconds = PostgresSchema.LARGE_EVENT_TABLES.contains(table) ? large : small;
+            targets.add("('" + p + table + "'," + seconds + "::bigint,INTERVAL '" + scheduleInterval(seconds) + "')");
         }
-        // Keep the original job ID, schedule, disabled flag and unrelated config keys on restart.
-        return "SELECT alter_job(j.job_id, config => jsonb_set(j.config, '{compress_after}', to_jsonb(w.seconds))) "
-                + "FROM timescaledb_information.jobs j JOIN (VALUES " + targets + ") w(name,seconds) ON j.hypertable_name=w.name "
-                + "WHERE j.hypertable_schema=current_schema() AND j.proc_name='policy_compression' "
-                + "AND j.config ? 'compress_after' AND j.config->>'compress_after' IS DISTINCT FROM w.seconds::text";
+        // A job with no receipt, a replaced job or a manually changed interval belongs
+        // to the administrator. Keep updating its hot window, but not its schedule.
+        return """
+                WITH policies AS MATERIALIZED (
+                    SELECT j.job_id, j.hypertable_name, j.scheduled, j.config, js.next_start,
+                           j.schedule_interval, w.seconds, w.desired,
+                           m.job_id IS NOT NULL AND m.last_interval = j.schedule_interval AS managed
+                    FROM timescaledb_information.jobs j
+                    LEFT JOIN timescaledb_information.job_stats js ON js.job_id=j.job_id
+                    JOIN (VALUES %s) w(name,seconds,desired) ON j.hypertable_name=w.name
+                    LEFT JOIN %scompression_schedule m ON m.table_name=j.hypertable_name AND m.job_id=j.job_id
+                    WHERE j.hypertable_schema=current_schema() AND j.proc_name='policy_compression'
+                ), changed AS MATERIALIZED (
+                    SELECT job_id, managed, desired, alter_job(job_id,
+                        schedule_interval => CASE WHEN managed AND schedule_interval <> desired THEN desired END,
+                        config => CASE WHEN config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text
+                            THEN jsonb_set(config, '{compress_after}', to_jsonb(seconds)) END,
+                        next_start => CASE WHEN scheduled AND managed AND schedule_interval > desired
+                            AND next_start > CURRENT_TIMESTAMP + desired THEN CURRENT_TIMESTAMP + desired END) AS result
+                    FROM policies
+                    WHERE (config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text)
+                       OR (managed AND schedule_interval <> desired)
+                ), remember AS (
+                    UPDATE %scompression_schedule m SET last_interval=c.desired FROM changed c
+                    WHERE c.managed AND m.job_id=c.job_id AND m.last_interval <> c.desired
+                ), release AS (
+                    DELETE FROM %scompression_schedule m USING policies p
+                    WHERE m.table_name=p.hypertable_name AND NOT p.managed
+                ) SELECT job_id FROM changed
+                """.formatted(targets, p, p, p);
     }
 }

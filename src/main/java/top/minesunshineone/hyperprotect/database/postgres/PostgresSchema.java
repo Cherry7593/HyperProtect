@@ -448,7 +448,8 @@ public final class PostgresSchema {
                 }
                 HotWindows windows = configuredHotSeconds == null ? new HotWindows(options.compressAfterSeconds(), options.smallChunkSeconds())
                         : HotWindows.resolve(connection, safePrefix, configuredHotSeconds);
-                LOGGER.info("TimescaleDB hot window: large=" + windows.large() + "s, small=" + windows.small() + "s");
+                LOGGER.info("TimescaleDB hot window: large=" + windows.large() + "s (managed schedule=" + windows.largeSchedule()
+                        + "), small=" + windows.small() + "s (managed schedule=" + windows.smallSchedule() + ")");
                 for (String policyDdl : buildTimescaleCompressionPolicyStatements(safePrefix, windows)) {
                     statement.execute(policyDdl);
                     executed++;
@@ -1241,7 +1242,10 @@ public final class PostgresSchema {
     public static void refreshHotWindow(Connection connection, String prefix, int configuredSeconds) throws SQLException {
         HotWindows windows = HotWindows.resolve(connection, prefix, configuredSeconds);
         try (Statement s = connection.createStatement(); ResultSet updates = s.executeQuery(windows.reconcileSql(prefix))) {
-            if (updates.next()) LOGGER.info("TimescaleDB updated hot window: large=" + windows.large() + "s, small=" + windows.small() + "s");
+            if (updates.next()) {
+                LOGGER.info("TimescaleDB updated hot window: large=" + windows.large() + "s (managed schedule=" + windows.largeSchedule()
+                        + "), small=" + windows.small() + "s (managed schedule=" + windows.smallSchedule() + ")");
+            }
         }
     }
 
@@ -1256,13 +1260,18 @@ public final class PostgresSchema {
         for (String table : ALL_EVENT_TABLES) {
             sql.add("SELECT set_integer_now_func('" + p + table + "', '" + clock + "', replace_if_exists => TRUE)");
         }
-        for (String table : LARGE_EVENT_TABLES) {
-            sql.add("SELECT add_compression_policy('" + p + table + "', compress_after => BIGINT '"
-                    + windows.large() + "', if_not_exists => TRUE)");
-        }
-        for (String table : SMALL_EVENT_TABLES) {
-            sql.add("SELECT add_compression_policy('" + p + table + "', compress_after => BIGINT '"
-                    + windows.small() + "', if_not_exists => TRUE)");
+        // Only a positive return value identifies a policy we just created. Never claim
+        // ownership of an existing job merely because its interval looks familiar.
+        sql.add("CREATE TABLE IF NOT EXISTS " + p + "compression_schedule ("
+                + "table_name name PRIMARY KEY, job_id integer NOT NULL, last_interval interval NOT NULL)");
+        for (String table : ALL_EVENT_TABLES) {
+            long seconds = LARGE_EVENT_TABLES.contains(table) ? windows.large() : windows.small();
+            String interval = HotWindows.scheduleInterval(seconds);
+            sql.add("WITH added AS (SELECT add_compression_policy('" + p + table + "', compress_after => BIGINT '"
+                    + seconds + "', schedule_interval => INTERVAL '" + interval + "', if_not_exists => TRUE) AS id) "
+                    + "INSERT INTO " + p + "compression_schedule (table_name,job_id,last_interval) "
+                    + "SELECT '" + p + table + "',id,INTERVAL '" + interval + "' FROM added WHERE id > 0 "
+                    + "ON CONFLICT (table_name) DO UPDATE SET job_id=excluded.job_id,last_interval=excluded.last_interval");
         }
         sql.add(windows.reconcileSql(p));
         return sql;
