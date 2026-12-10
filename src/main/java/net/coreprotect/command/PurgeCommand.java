@@ -42,6 +42,7 @@ import net.coreprotect.utility.Color;
 import net.coreprotect.utility.EntityUtils;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.MaterialUtils;
+import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.VersionUtils;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
@@ -530,10 +531,34 @@ public class PurgeCommand {
             var dialect = ConfigHandler.databaseType;
             String sql = "SELECT COUNT(*) FROM (SELECT 1 FROM " + prefix + "block WHERE "
                     + filter.deleteCondition("block", prefix, dialect) + " LIMIT 1001) matched";
-            CommandExecutorPool.submitLookup(player, () -> previewFilteredEvents(player, sql));
+            OperationTiming.AsyncTimer previewTiming = OperationTiming.handoff(player, "/hp purge");
+            if (!CommandExecutorPool.submitLookup(player, () -> {
+                try {
+                    previewFilteredEvents(player, sql);
+                }
+                finally {
+                    previewTiming.finish();
+                }
+            })) {
+                previewTiming.finish();
+            }
             return;
         }
-        new Thread(() -> runPurge(player, filter, optimize, announce)).start();
+        OperationTiming.AsyncTimer purgeTiming = OperationTiming.handoff(player, "/hp purge");
+        try {
+            new Thread(() -> {
+                try {
+                    runPurge(player, filter, optimize, announce);
+                }
+                finally {
+                    purgeTiming.finish();
+                }
+            }).start();
+        }
+        catch (RuntimeException | Error e) {
+            purgeTiming.finish();
+            throw e;
+        }
     }
 
     private static void previewFilteredEvents(CommandSender player, String sql) {

@@ -34,6 +34,8 @@ DATABASE_RECOVERY_STARTED: "数据库暂时不可用，正在尝试自动恢复�
 DATABASE_RECOVERY_SUCCESS: "数据库连接恢复成功，队列中的写入将继续进行。"
 DATABASE_TYPE_OVERRIDE: "选项 \"database-type\"（支持 timescaledb / postgresql / mysql）已覆盖 \"use-mysql\"。"
 DATABASE_UNREACHABLE: "数据库无法连接，正在丢弃数据并关闭。"
+DEBUG_TIMING: "调试：{0} 耗时 {1} ms。"
+DEBUG_TIMING_INSPECT: "检查"
 DIRT_BLOCK: "已在你的脚下放置了一个临时安全方块。"
 DISABLE_SUCCESS: "已成功禁用 {0}！"
 ENABLE_FAILED: "无法启动 {0}。"

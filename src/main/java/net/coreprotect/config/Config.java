@@ -100,6 +100,7 @@ public class Config {
     public boolean CHECK_UPDATES;
     public boolean INSPECTOR_ACTION_BAR;
     public boolean ERROR_REPORTING;
+    public boolean DEBUG_TIMING;
     public boolean API_ENABLED;
     public boolean VERBOSE;
     public boolean ROLLBACK_ITEMS;
@@ -178,6 +179,7 @@ public class Config {
         DEFAULT_VALUES.put("inspector-action-bar", "true");
         DEFAULT_VALUES.put("check-updates", "true");
         DEFAULT_VALUES.put("error-reporting", "true");
+        DEFAULT_VALUES.put("debug-timing", "false");
         DEFAULT_VALUES.put("api-enabled", "true");
         DEFAULT_VALUES.put("verbose", "true");
         DEFAULT_VALUES.put("default-radius", "10");
@@ -239,6 +241,7 @@ public class Config {
         HEADERS.put("inspector-action-bar", new String[] { "# Remind players while inspection mode is active" });
         HEADERS.put("check-updates", new String[] { "# Check for updates on startup" });
         HEADERS.put("error-reporting", new String[] { "# Log detailed exception stack traces locally" });
+        HEADERS.put("debug-timing", new String[] { "# Show elapsed execution time (in ms) for every command and inspector operation" });
         HEADERS.put("api-enabled", new String[] { "# Enable plugin API (CoreProtectAPI compatible)" });
         HEADERS.put("verbose", new String[] { "# Show detailed progress during rollbacks and restores by default" });
         HEADERS.put("default-radius", new String[] { "# Default radius for rollbacks and restores (0 disables default radius)" });
@@ -340,6 +343,7 @@ public class Config {
         this.INSPECTOR_ACTION_BAR = this.getBoolean("inspector-action-bar");
         this.CHECK_UPDATES = this.getBoolean("check-updates");
         this.ERROR_REPORTING = this.getBoolean("error-reporting");
+        this.DEBUG_TIMING = this.getBoolean("debug-timing", false);
         this.API_ENABLED = this.getBoolean("api-enabled");
         this.VERBOSE = this.getBoolean("verbose");
         this.DEFAULT_RADIUS = this.getInt("default-radius");

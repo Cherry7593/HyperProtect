@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -118,10 +119,16 @@ public class Teleport {
         performSafeTeleport(player, location, enforceTeleport, folia, null);
     }
 
-    static void performSafeTeleport(Player player, Location location, boolean enforceTeleport, boolean folia, PlayerTeleportState preCapturedState) {
+    /** Completes after destination validation and the actual Folia teleport, including failed attempts. */
+    public static CompletableFuture<?> teleportCompletion(Player player, Location location, PlayerTeleportState state) {
+        return performSafeTeleport(player, location, true, ConfigHandler.isFolia, state);
+    }
+
+    static CompletableFuture<?> performSafeTeleport(Player player, Location location, boolean enforceTeleport,
+            boolean folia, PlayerTeleportState preCapturedState) {
         try {
             if (player == null || location == null || location.getWorld() == null) {
-                return;
+                return CompletableFuture.completedFuture(null);
             }
 
             // C3 (Folia): Never touch player.getGameMode()/isFlying() on a foreign Region thread.
@@ -152,7 +159,7 @@ public class Teleport {
             int playerY = targetLocation.getBlockY();
             int playerZ = targetLocation.getBlockZ();
             if (!enforceTeleport && playerY > maxFeetY) {
-                return;
+                return CompletableFuture.completedFuture(null);
             }
 
             int targetY = Math.min(playerY, maxFeetY);
@@ -209,7 +216,7 @@ public class Teleport {
                         double oldY = targetLocation.getY();
                         targetLocation.setY(checkY);
                         if (folia) {
-                            PaperAdapter.ADAPTER.teleportAsync(player, targetLocation).whenComplete((teleported, failure) -> {
+                            return PaperAdapter.ADAPTER.teleportAsync(player, targetLocation).whenComplete((teleported, failure) -> {
                                 if (failure != null) {
                                     ErrorReporter.report(failure);
                                 }
@@ -236,6 +243,7 @@ public class Teleport {
         catch (Exception e) {
             ErrorReporter.report(e);
         }
+        return CompletableFuture.completedFuture(null);
     }
 
     private static void sendTeleportSuccess(Player player, Location destination, double oldY, boolean enforceTeleport) {

@@ -33,6 +33,8 @@ DATABASE_RECOVERY_STARTED: "Database became unavailable. Attempting database rec
 DATABASE_RECOVERY_SUCCESS: "Database recovery completed. Queued writes will resume."
 DATABASE_TYPE_OVERRIDE: "Option \"database-type\" overrides \"use-mysql\"."
 DATABASE_UNREACHABLE: "Database is unreachable. Discarding data and shutting down."
+DEBUG_TIMING: "Debug: {0} took {1} ms."
+DEBUG_TIMING_INSPECT: "Inspect"
 DIRT_BLOCK: "Placed a temporary safety block under you."
 DISABLE_SUCCESS: "Success! Disabled {0}"
 ENABLE_FAILED: "{0} was unable to start."

@@ -94,6 +94,8 @@ public class Language {
         defaults.put(Phrase.DATABASE_RECOVERY_SUCCESS, "Database recovery completed. Queued writes will resume.");
         defaults.put(Phrase.DATABASE_TYPE_OVERRIDE, "Option \"database-type\" overrides \"use-mysql\".");
         defaults.put(Phrase.DATABASE_UNREACHABLE, "Database is unreachable. Discarding data and shutting down.");
+        defaults.put(Phrase.DEBUG_TIMING, "Debug: {0} took {1} ms.");
+        defaults.put(Phrase.DEBUG_TIMING_INSPECT, "Inspect");
         defaults.put(Phrase.DIRT_BLOCK, "Placed a temporary safety block under you.");
         defaults.put(Phrase.DISABLE_SUCCESS, "Success! Disabled {0}");
         defaults.put(Phrase.ENABLE_FAILED, "{0} was unable to start.");

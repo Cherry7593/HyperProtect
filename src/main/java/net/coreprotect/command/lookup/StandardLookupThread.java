@@ -75,6 +75,7 @@ import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.LookupThrottle;
+import net.coreprotect.utility.OperationTiming;
 
 public class StandardLookupThread implements Runnable {
     private static final int SUMMARY_QUERY_TIMEOUT_SECONDS = 30;
@@ -114,6 +115,7 @@ public class StandardLookupThread implements Runnable {
     private final long sessionGeneration;
     private final LookupSessionStore.Session expectedStoreEntry;
     private final Integer capturedEntityContainerId;
+    private final OperationTiming.AsyncTimer timing;
 
     public StandardLookupThread(CommandSender player, Command command, StandardLookupRequest request, LookupSession previousSession) {
         this.player = player;
@@ -122,6 +124,7 @@ public class StandardLookupThread implements Runnable {
         this.previousSession = previousSession;
         this.claim = LookupThrottle.acquire(player, 50);
         this.senderConnection = Util.captureSenderConnection(player);
+        this.timing = OperationTiming.handoff(player, "/hp lookup");
         String identity = ConfigHandler.sessionIdentity(player);
         synchronized (ConfigHandler.lookupThrottle) {
             this.sessionGeneration = ConfigHandler.lookupSessionStore().generation();
@@ -142,16 +145,26 @@ public class StandardLookupThread implements Runnable {
 
     @Override
     public void run() {
-        if (claim == null) {
-            sendLookupThrottled();
-            return;
+        try {
+            if (claim == null) {
+                sendLookupThrottled();
+                return;
+            }
+            claim.runLookup(this::execute);
         }
-        claim.runLookup(this::execute);
+        finally {
+            timing.finish();
+        }
     }
 
     public void cancel() {
-        if (claim != null) {
-            claim.close();
+        try {
+            if (claim != null) {
+                claim.close();
+            }
+        }
+        finally {
+            timing.finish();
         }
     }
 

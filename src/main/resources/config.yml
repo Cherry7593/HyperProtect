@@ -56,6 +56,8 @@ check-updates: true
 inspector-action-bar: true
 # Log detailed exception stack traces locally
 error-reporting: true
+# Show elapsed execution time (in ms) for every command and inspector operation
+debug-timing: false
 # Enable plugin API (CoreProtectAPI compatible)
 api-enabled: true
 # Show detailed progress during rollbacks and restores by default

@@ -18,6 +18,7 @@ import top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrato
 import net.coreprotect.language.Phrase;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.OperationTiming;
 
 /**
  * {@code /hp migrate <start|status|stop|reset> [prefix:co_] [t:90d] [filter:clean|none]}
@@ -158,8 +159,14 @@ public final class MigrateCommand {
         }
 
         Options options = new Options(sourcePrefix, minEpochSeconds, filterMode, 5_000, checkpointFile());
-        boolean started = MysqlToPostgresMigrator.startRelativeWindowAsync(options, msg ->
-                Chat.console(msg));
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(sender, "/hp migrate");
+        boolean started = false;
+        try {
+            started = MysqlToPostgresMigrator.startRelativeWindowAsync(options, Chat::console, timing::finish);
+        }
+        finally {
+            if (!started) timing.finish();
+        }
         if (!started) {
             Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
                     + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING));

@@ -42,6 +42,7 @@ import net.coreprotect.model.rollback.SavedRollbackEntry;
 import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
@@ -392,9 +393,19 @@ public class RollbackRestoreCommand {
                             }
                         };
 
+                        final OperationTiming.AsyncTimer timing = OperationTiming.handoff(player2, finalAction == 0 ? "/hp rollback" : "/hp restore");
                         class BasicThread2 implements Runnable {
                             @Override
                             public void run() {
+                                try {
+                                    execute();
+                                }
+                                finally {
+                                    timing.finish();
+                                }
+                            }
+
+                            private void execute() {
                                 LookupThrottle.Claim claim = LookupThrottle.acquire(player, 100);
                                 if (claim == null) {
                                     releaseRollback.run();
@@ -564,6 +575,7 @@ public class RollbackRestoreCommand {
                         }
                         if (!CommandExecutorPool.submitRollback(player, new BasicThread2())) {
                             releaseRollback.run();
+                            timing.finish();
                         }
                     }
                     catch (Exception e) {

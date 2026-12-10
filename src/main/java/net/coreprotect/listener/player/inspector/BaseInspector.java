@@ -23,6 +23,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.LookupThrottle;
+import net.coreprotect.utility.OperationTiming;
 
 public abstract class BaseInspector {
 
@@ -50,12 +51,14 @@ public abstract class BaseInspector {
     }
 
     protected void startInspection(Player player, InspectionTask inspection) {
+        long startNanos = System.nanoTime();
         LookupThrottle.Claim claim;
         try {
             claim = acquireInspection(player);
         }
         catch (InspectionException e) {
             Chat.sendMessage(player, e.getMessage());
+            OperationTiming.reportInspect(player, startNanos);
             return;
         }
 
@@ -64,7 +67,7 @@ public abstract class BaseInspector {
             handshakeListener.verifyNetworkingPermission(player);
         }
 
-        runLookup(player, claim, () -> {
+        if (!submitLookup(player, claim, () -> {
             try {
                 inspection.run();
             }
@@ -74,7 +77,12 @@ public abstract class BaseInspector {
             catch (Exception e) {
                 ErrorReporter.report(e);
             }
-        });
+            finally {
+                OperationTiming.reportInspect(player, startNanos);
+            }
+        })) {
+            OperationTiming.reportInspect(player, startNanos);
+        }
     }
 
     protected final void withStatement(Player player, InspectionQuery query) throws Exception {
@@ -88,16 +96,22 @@ public abstract class BaseInspector {
      * releases it, so it is only released here when the lookup is rejected or discarded at shutdown.
      */
     public static void runLookup(Player player, LookupThrottle.Claim claim, Runnable lookup) {
+        submitLookup(player, claim, lookup);
+    }
+
+    private static boolean submitLookup(Player player, LookupThrottle.Claim claim, Runnable lookup) {
         ThreadPoolExecutor executor = lookupExecutor;
         try {
             if (executor == null) {
                 throw new RejectedExecutionException();
             }
             executor.execute(new InspectorLookup(player.getName(), claim, lookup));
+            return true;
         }
         catch (RejectedExecutionException e) {
             claim.close();
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
         }
         catch (RuntimeException | Error e) {
             claim.close();

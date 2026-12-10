@@ -21,6 +21,7 @@ import net.coreprotect.model.lookup.PageRequest;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatUtils;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.OperationTiming;
 
 public final class CommandRouter {
     private final Map<String, Subcommand> byName = new HashMap<>();
@@ -94,7 +95,9 @@ public final class CommandRouter {
         Objects.requireNonNull(sender, "sender");
         String safeLabel = resolveLabel(label, command);
         if (fullArgs == null || fullArgs.length == 0) {
-            return executeDefault(sender, command, safeLabel);
+            try (OperationTiming.CommandScope ignored = OperationTiming.beginCommand(sender, safeLabel, fullArgs)) {
+                return executeDefault(sender, command, safeLabel);
+            }
         }
 
         String[] safeArgs = sanitizeArgs(fullArgs);
@@ -119,7 +122,9 @@ public final class CommandRouter {
             return true;
         }
 
-        subcommand.execute(sender, command, safeLabel, safeArgs);
+        try (OperationTiming.CommandScope ignored = OperationTiming.beginCommand(sender, safeLabel, safeArgs)) {
+            subcommand.execute(sender, command, safeLabel, safeArgs);
+        }
         return true;
     }
 

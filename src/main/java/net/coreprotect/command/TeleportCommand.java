@@ -27,6 +27,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Teleport;
 import net.coreprotect.utility.WorldUtils;
 
@@ -279,29 +280,33 @@ public class TeleportCommand {
 
         int chunkX = location.getBlockX() >> 4;
         int chunkZ = location.getBlockZ() >> 4;
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp teleport");
         try {
             // H2: Load existing chunk asynchronously with generate=false (NEVER generate new chunks).
-            world.getChunkAtAsync(chunkX, chunkZ, false).whenComplete((chunk, error) -> {
-                if (error != null) {
-                    ErrorReporter.report(error);
-                    return;
-                }
+            world.getChunkAtAsync(chunkX, chunkZ, false).thenAccept(chunk -> {
                 if (chunk == null) {
                     if (Bukkit.getServer() == server && executor.isOnline() && server.getPlayer(executor.getUniqueId()) == executor) {
                         Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
                     }
+                    timing.finish();
                     return;
                 }
-                Scheduler.runTask(CoreProtect.getInstance(), () -> {
+                Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> {
                     if (Bukkit.getServer() != server || !executor.isOnline() || server.getPlayer(executor.getUniqueId()) != executor) {
+                        timing.cancel();
                         return;
                     }
-                    Teleport.performSafeTeleport(executor, location, true, playerState);
-                }, location);
+                    Teleport.teleportCompletion(executor, location, playerState).whenComplete((result, failure) -> timing.finish());
+                }, timing::cancel, location, 0);
+            }).exceptionally(error -> {
+                timing.finish();
+                ErrorReporter.report(error);
+                return null;
             });
         }
         catch (RuntimeException | Error e) {
             claim.cancel();
+            timing.finish();
             throw e;
         }
         finally {

@@ -33,6 +33,7 @@ import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.OperationTiming;
 
 public class StatusCommand {
 
@@ -120,6 +121,7 @@ public class StatusCommand {
                 && instance.getServer().getPluginManager().getPlugin("WorldEdit") != null;
         World world = player instanceof Player ? ((Player) player).getWorld() : null;
         boolean includesSenderCommand = world != null && Config.getConfig(world).PLAYER_COMMANDS;
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp status");
         boolean submitted = CommandExecutorPool.submitStatus(player, () -> {
             try {
                 StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
@@ -132,10 +134,12 @@ public class StatusCommand {
             }
             finally {
                 claim.close();
+                timing.finish();
             }
         });
         if (!submitted) {
             claim.cancel();
+            timing.finish();
         }
     }
 

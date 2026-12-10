@@ -54,6 +54,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.ItemUtils;
+import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Throwables;
 
 public class Database extends Queue {
@@ -1194,6 +1195,7 @@ public class Database extends Queue {
             if (connection == null) {
                 return;
             }
+            long autoPurgeStart = System.nanoTime();
             PostgresPurgeExecutor.PurgeSummary summary = runAutoPurge(
                     connection,
                     dbType,
@@ -1213,6 +1215,7 @@ public class Database extends Queue {
                             + " expired slices, deleted " + summary.rowsDeleted()
                             + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
                 }
+                OperationTiming.reportConsole("auto-purge", autoPurgeStart);
             }
         }
         catch (InterruptedException interrupted) {
@@ -1319,9 +1322,13 @@ public class Database extends Queue {
                 connection = openMaintenanceConnection(false);
             }
             finally { Consumer.unlockDatabaseAccess(); }
+            long mergeStart = System.nanoTime();
             try (connection) {
-                if (connection != null) LOGGER.info("TimescaleDB cold merge: " + PostgresColdChunkMerge.mergeOne(connection,
-                        target.schema(), target.prefix(), target.policy(), System.currentTimeMillis() / 1000L, target.retention()));
+                if (connection != null) {
+                    LOGGER.info("TimescaleDB cold merge: " + PostgresColdChunkMerge.mergeOne(connection,
+                            target.schema(), target.prefix(), target.policy(), System.currentTimeMillis() / 1000L, target.retention()));
+                    OperationTiming.reportConsole("cold-merge", mergeStart);
+                }
             }
         }
         catch (SQLException e) {

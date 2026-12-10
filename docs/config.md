@@ -52,6 +52,10 @@ Leave these settings on `auto` unless you need a fixed interval. The compression
 
 **Coalescing does not delay every write.** Player events do not enter machine batches. A machine batch can flush early when it reaches its count limit or is inspected. In `COALESCE` mode, high-frequency bulk item events can be grouped for up to `rules.machine-container.sample-interval-seconds` (default: 300 seconds); in automatic mode this is also capped at 10 times the current ordinary window. `/hp farmtop` shows the current ordinary window. Existing numeric settings remain fixed windows. An invalid duration logs a warning and falls back to `auto`.
 
+## Debug Timing
+
+Set `debug-timing: true` in `config.yml` (default `false`) and run `/hp reload` to append the elapsed time (`ms`) after lookups, pagination, inspector clicks, rollbacks/restores, purges, teleports, reloads, and status checks. Messages follow the configured `language`.
+
 ## Per-World Configuration
 
 If you'd like to modify the logging settings for a specific world, simply do the following:

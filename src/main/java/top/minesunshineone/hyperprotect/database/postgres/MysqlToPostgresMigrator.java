@@ -127,15 +127,19 @@ public final class MysqlToPostgresMigrator {
     }
 
     public static boolean startAsync(Options options, Consumer<String> progressLogger) {
-        return startAsync(options, progressLogger, false);
+        return startAsync(options, progressLogger, false, null);
     }
 
     /** CLI time filters are relative; the absolute cutoff is pinned in the checkpoint. */
     public static boolean startRelativeWindowAsync(Options options, Consumer<String> progressLogger) {
-        return startAsync(options, progressLogger, true);
+        return startRelativeWindowAsync(options, progressLogger, null);
     }
 
-    private static boolean startAsync(Options options, Consumer<String> progressLogger, boolean relativeWindow) {
+    public static boolean startRelativeWindowAsync(Options options, Consumer<String> progressLogger, Runnable onFinished) {
+        return startAsync(options, progressLogger, true, onFinished);
+    }
+
+    private static boolean startAsync(Options options, Consumer<String> progressLogger, boolean relativeWindow, Runnable onFinished) {
         if (!RUNNING.compareAndSet(false, true)) {
             return false;
         }
@@ -148,10 +152,23 @@ public final class MysqlToPostgresMigrator {
         completed = false;
         lastError = null;
 
-        Thread worker = new Thread(() -> runMigration(options, progressLogger, relativeWindow), "HyperProtect-Migrate");
-        worker.setDaemon(true);
-        worker.start();
-        return true;
+        try {
+            Thread worker = new Thread(() -> {
+                try {
+                    runMigration(options, progressLogger, relativeWindow);
+                }
+                finally {
+                    if (onFinished != null) onFinished.run();
+                }
+            }, "HyperProtect-Migrate");
+            worker.setDaemon(true);
+            worker.start();
+            return true;
+        }
+        catch (RuntimeException | Error failure) {
+            RUNNING.set(false);
+            throw failure;
+        }
     }
 
     private static void runMigration(Options options, Consumer<String> logger, boolean relativeWindow) {

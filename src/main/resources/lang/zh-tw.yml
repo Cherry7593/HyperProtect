@@ -34,6 +34,8 @@ DATABASE_RECOVERY_STARTED: "資料庫無法使用。正在嘗試復原資料庫�
 DATABASE_RECOVERY_SUCCESS: "資料庫復原完成。佇列中的寫入將恢復進行。"
 DATABASE_TYPE_OVERRIDE: "選項「database-type」會覆寫「use-mysql」。"
 DATABASE_UNREACHABLE: "資料庫無法存取，正在拋棄資料並停用。"
+DEBUG_TIMING: "除錯：{0} 耗時 {1} ms。"
+DEBUG_TIMING_INSPECT: "檢查"
 DIRT_BLOCK: "已在你的下方放置了臨時安全方塊。"
 DISABLE_SUCCESS: "執行成功！已停用 {0}！"
 ENABLE_FAILED: "無法啟用 {0}。"

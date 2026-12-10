@@ -10,6 +10,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.LookupThrottle;
+import net.coreprotect.utility.OperationTiming;
 
 public class ReloadCommand {
 
@@ -40,6 +41,7 @@ public class ReloadCommand {
                 return;
             }
 
+            OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp reload");
             try {
                 new Thread(() -> {
                     try {
@@ -50,11 +52,13 @@ public class ReloadCommand {
                     }
                     finally {
                         claim.close();
+                        timing.finish();
                     }
                 }).start();
             }
             catch (RuntimeException | Error e) {
                 claim.close();
+                timing.finish();
                 throw e;
             }
         }

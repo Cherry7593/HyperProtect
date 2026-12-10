@@ -49,6 +49,10 @@ timescaledb-cold-merge-max-mib: 4096
 
 **合并不是所有事件的写入延迟。** 玩家不进入机器合并桶；机器达到数量上限或被检查时仍可提前写出。高频大宗物品在 `COALESCE` 模式下最多再汇总 `rules.machine-container.sample-interval-seconds`（默认 300 秒）；自动模式下还受当前普通窗口的 10 倍限制。`/hp farmtop` 显示当前普通合并窗口。已有数字配置仍为固定窗口。无效期限会给出警告并回退 `auto`。
 
+## 耗时调试
+
+把 `config.yml` 里的 `debug-timing` 改成 `true`（默认 `false`）并 `/hp reload`，之后每次查询、翻页、检查器点击、回滚/恢复、清理、传送、重载或状态检查完成时都会附带本次耗时（`ms`），提示语言跟随 `language` 设置。
+
 ## 按世界配置
 
 要为某个世界使用不同的日志设置，可将 `config.yml` 复制为与世界文件夹同名的 `.yml` 文件（如 `world_nether.yml`），修改其中的日志选项，然后重启服务器或执行 `/co reload`。世界配置只覆盖其中明确写出的选项；省略的选项继承全局配置。
