@@ -57,6 +57,10 @@ def exercise(db, dsn, owner):
         jid = one(f"SELECT add_compression_policy('hp_{t}', 86400::bigint)")
         if t == 'sign':
             run('SELECT alter_job(%s, scheduled => false)', (jid,))
+    run('SET timescaledb.enable_chunk_skipping = on')
+    for t in ('block', 'sign'):
+        run(f"SELECT enable_chunk_skipping('hp_{t}', 'rowid')")
+    run('SET timescaledb.enable_chunk_skipping = off')
     def schedules():
         return run("SELECT scheduled FROM timescaledb_information.jobs WHERE proc_name='policy_compression' ORDER BY hypertable_name").fetchall()
 
@@ -84,9 +88,26 @@ def exercise(db, dsn, owner):
     fails(COPY,'P0001'); run(COPY.replace("operation TEXT := 'copy'", "operation TEXT := 'restore_jobs'"))
     assert schedules() == [(True,), (False,)]
     fails(CLEAN,'P0001')
-    run('DELETE FROM hp_chat WHERE rowid=1'); run(COPY); run(COPY)
+    run('DELETE FROM hp_chat WHERE rowid=1')
+    # Simulate a leaf committed by an older migration without a range entry. Retry in a
+    # fresh session and verify immediately, before a plugin restart could hide a defect.
+    with psycopg.connect(dsn, autocommit=True, options='-c timescaledb.enable_chunk_skipping=off') as old:
+        old.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(owner)))
+        old.execute('INSERT INTO hp_sign SELECT time,rowid,payload FROM hp_pg17_backup.hp_sign WHERE rowid=1')
+    with psycopg.connect(dsn, autocommit=True) as retry:
+        retry.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(owner)))
+        retry.execute(COPY)
+    with psycopg.connect(dsn, autocommit=True, options='-c timescaledb.enable_chunk_skipping=on') as reader:
+        for t in ('block', 'sign'):
+            assert reader.execute(f'SELECT count(*) FROM hp_{t} WHERE rowid=1').fetchone() == (1,), t
+    run(COPY)
     assert schedules() == [(True,), (False,)]
     assert one('SELECT count(*) FROM hp_chat') == 3
+    assert one('SHOW timescaledb.enable_chunk_skipping') == 'off'
+    assert one("""SELECT count(*) FROM _timescaledb_catalog.chunk_column_stats s
+                  JOIN _timescaledb_catalog.hypertable h ON h.id=s.hypertable_id
+                  WHERE h.schema_name='public' AND h.table_name IN ('hp_block','hp_sign')
+                    AND s.column_name='rowid' AND s.chunk_id > 0""") == 2
     for t in TABLES:
         assert not one(f'SELECT EXISTS (SELECT * FROM hp_pg17_backup.hp_{t} EXCEPT SELECT * FROM hp_{t})')
     # Same target OID, but a row deleted or its payload changed since verification.

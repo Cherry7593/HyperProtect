@@ -25,6 +25,9 @@ DECLARE
     dst_cols text;
     missing text;
     bad record;
+    tracked_column name;
+    check_stats boolean;
+    retry boolean;
 BEGIN
     -- Fail instead of silently copying a policy-filtered subset. SET LOCAL must be
     -- renewed after each COMMIT; it never changes permissions or leaks into the caller.
@@ -42,6 +45,10 @@ BEGIN
     IF NOT ok THEN RAISE EXCEPTION 'Step 1 manifest does not match schema %, prefix %', target_schema, table_prefix; END IF;
 
     IF operation = 'copy' THEN
+        -- Load hypertable metadata with skipping enabled, before preflight opens any target.
+        check_stats := current_setting('timescaledb.enable_chunk_skipping', true) IS NOT NULL
+            AND to_regclass('_timescaledb_catalog.chunk_column_stats') IS NOT NULL;
+        IF check_stats THEN SET LOCAL timescaledb.enable_chunk_skipping = on; END IF;
         FOREACH tbl IN ARRAY names LOOP
             EXECUTE format('SELECT source_oid, children FROM %I.migration_sources WHERE table_name=$1', backup_schema)
                 INTO STRICT src, children USING tbl;
@@ -77,6 +84,7 @@ BEGIN
         END LOOP;
         COMMIT;
         SET LOCAL row_security = off;
+        IF check_stats THEN SET LOCAL timescaledb.enable_chunk_skipping = on; END IF;
 
         FOREACH tbl IN ARRAY names LOOP
             src := to_regclass(format('%I.%I', backup_schema, tbl));
@@ -101,10 +109,41 @@ BEGIN
                 END IF;
                 COMMIT;
                 SET LOCAL row_security = off;
+                IF check_stats THEN SET LOCAL timescaledb.enable_chunk_skipping = on; END IF;
             END LOOP;
+            -- 2.17.1 can retain hypertable metadata loaded while skipping was off. Also
+            -- cover chunks committed by a previous, interrupted copy. Recheck before
+            -- issuing a verification receipt, without ever writing the extension catalog.
+            IF check_stats THEN
+                FOR pass IN 1..2 LOOP
+                    retry := false;
+                    FOR tracked_column IN
+                        SELECT DISTINCT r.column_name
+                        FROM _timescaledb_catalog.hypertable h
+                        JOIN _timescaledb_catalog.chunk_column_stats r ON r.hypertable_id=h.id
+                            AND (r.chunk_id IS NULL OR r.chunk_id=0)
+                        JOIN _timescaledb_catalog.chunk c ON c.hypertable_id=h.id
+                        WHERE h.schema_name=target_schema AND h.table_name=tbl
+                          AND NOT coalesce((to_jsonb(c)->>'dropped')::boolean,false)
+                          AND NOT EXISTS (SELECT FROM _timescaledb_catalog.chunk_column_stats a
+                              WHERE a.hypertable_id=h.id AND a.chunk_id=c.id AND a.column_name=r.column_name)
+                    LOOP
+                        IF pass=2 THEN
+                            RAISE EXCEPTION 'Missing chunk statistics for %.%.%; keep backup and retry in a fresh session', target_schema,tbl,tracked_column;
+                        END IF;
+                        retry := true;
+                        EXECUTE format('SELECT %I.disable_chunk_skipping($1::regclass,$2)',ts_schema)
+                            USING to_regclass(format('%I.%I',target_schema,tbl)),tracked_column;
+                        EXECUTE format('SELECT %I.enable_chunk_skipping($1::regclass,$2)',ts_schema)
+                            USING to_regclass(format('%I.%I',target_schema,tbl)),tracked_column;
+                    END LOOP;
+                    EXIT WHEN NOT retry;
+                END LOOP;
+            END IF;
             EXECUTE format('ANALYZE %I.%I', target_schema,tbl);
             COMMIT;
             SET LOCAL row_security = off;
+            IF check_stats THEN SET LOCAL timescaledb.enable_chunk_skipping = on; END IF;
             RAISE NOTICE 'Verified %.% and all its source partitions', target_schema, tbl;
         END LOOP;
     END IF;

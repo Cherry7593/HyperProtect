@@ -56,6 +56,10 @@ public final class PostgresTuningGenerator {
         }
 
         public String toConciseStartupHint() {
+            return toConciseStartupHint(true);
+        }
+
+        String toConciseStartupHint(boolean chunkSkippingVerified) {
             StringBuilder hint = new StringBuilder(256);
             hint.append("Recommended postgresql.conf baseline (")
                     .append(backendMode.getDisplayName()).append("): ")
@@ -63,7 +67,7 @@ public final class PostgresTuningGenerator {
                     .append(", max_locks_per_transaction=").append(recommendedMaxLocksPerTransaction())
                     .append(", max_wal_size=").append(formatPostgresSize(recommendedMaxWalSizeBytes()))
                     .append(", autovacuum_vacuum_insert_scale_factor=0.02");
-            if (backendMode.isTimescaleDB()) {
+            if (backendMode.isTimescaleDB() && chunkSkippingVerified) {
                 hint.append(", timescaledb.enable_chunk_skipping=on");
             }
             return hint.toString();

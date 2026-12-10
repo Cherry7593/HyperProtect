@@ -202,6 +202,11 @@ public final class PostgresMaintenance {
             Connection connection,
             DatabaseType effectiveMode,
             Logger logger) {
+        return checkStartupTuningDiagnostics(connection, effectiveMode, logger, false);
+    }
+
+    static StartupTuningDiagnostics checkStartupTuningDiagnostics(Connection connection, DatabaseType effectiveMode,
+            Logger logger, boolean chunkSkippingVerified) {
         Objects.requireNonNull(connection, "connection");
         DatabaseType resolvedMode = (effectiveMode != null && effectiveMode.isPostgreSQL())
                 ? effectiveMode
@@ -234,7 +239,7 @@ public final class PostgresMaintenance {
             hints.add("jit = on for this session (HyperProtect lookup connections already set jit = off)");
         }
         if (resolvedMode.isTimescaleDB() && chunkSkipping != null && "off".equalsIgnoreCase(chunkSkipping.trim())) {
-            hints.add("timescaledb.enable_chunk_skipping = off (set timescaledb.enable_chunk_skipping = on for compressed chunk pruning)");
+            hints.add("timescaledb.enable_chunk_skipping = off by default (plugin sessions use the startup verification result; check missing statistics before enabling it for other clients)");
         }
         if (sharedBuffersBytes != null && sharedBuffersBytes < MIN_RECOMMENDED_SHARED_BUFFERS_BYTES) {
             hints.add("shared_buffers = " + rawSharedBuffers.trim()
@@ -248,7 +253,7 @@ public final class PostgresMaintenance {
         List<String> immutableHints = List.copyOf(hints);
         if (!immutableHints.isEmpty()) {
             targetLogger.warning("PostgreSQL startup tuning hints: " + String.join("; ", immutableHints)
-                    + ". " + rec.toConciseStartupHint());
+                    + ". " + rec.toConciseStartupHint(chunkSkippingVerified));
         }
         return new StartupTuningDiagnostics(
                 resolvedMode,
@@ -273,7 +278,12 @@ public final class PostgresMaintenance {
     }
 
     private static Map<String, String> querySettingsBatch(Connection connection, String quotedNameList) {
-        String sql = "SELECT name, current_setting(name, true) FROM unnest(ARRAY[" + quotedNameList + "]) AS t(name)";
+        // For timescaledb.enable_chunk_skipping, prefer reset_val from pg_settings so session-level
+        // SET timescaledb.enable_chunk_skipping = on during schema init does not mask a server default of off.
+        String sql = "SELECT name, "
+                + "CASE WHEN name = 'timescaledb.enable_chunk_skipping' "
+                + "THEN COALESCE(NULLIF(reset_val, ''), setting) ELSE current_setting(name, true) END "
+                + "FROM pg_settings WHERE name = ANY (ARRAY[" + quotedNameList + "])";
         Savepoint savepoint = null;
         try {
             if (!connection.getAutoCommit()) {

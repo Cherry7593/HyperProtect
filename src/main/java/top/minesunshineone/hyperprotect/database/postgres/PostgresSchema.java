@@ -268,7 +268,16 @@ public final class PostgresSchema {
             int statementsExecuted,
             TimescaleVersion timescaleVersion,
             boolean trgmExtensionAvailable,
-            FallbackReason fallbackReason) {
+            FallbackReason fallbackReason,
+            boolean chunkSkippingEnabled) {
+
+        public InitializationResult(DatabaseType requestedMode, DatabaseType effectiveMode,
+                boolean timescaleExtensionAvailable, boolean hypercoreSecondaryIndexSupported,
+                int statementsExecuted, TimescaleVersion timescaleVersion, boolean trgmExtensionAvailable,
+                FallbackReason fallbackReason) {
+            this(requestedMode, effectiveMode, timescaleExtensionAvailable, hypercoreSecondaryIndexSupported,
+                    statementsExecuted, timescaleVersion, trgmExtensionAvailable, fallbackReason, false);
+        }
 
         public InitializationResult(
                 DatabaseType requestedMode,
@@ -356,6 +365,7 @@ public final class PostgresSchema {
 
         int executed = 0;
         boolean hypercoreSupported = false;
+        boolean chunkSkippingEnabled = false;
         Set<String> compressedHypertables = Set.of();
         if (effectiveMode.isTimescaleDB()) {
             // Check shared lock capacity BEFORE running hypertable DDL so admins always see
@@ -444,8 +454,10 @@ public final class PostgresSchema {
                 }
                 if (options.createIndexes()) {
                     hypercoreSupported = applyHypercoreSecondaryIndexes(connection, statement, safePrefix, timescaleVersion);
-                    applyTimescaleChunkSkipping(connection, statement, safePrefix, timescaleVersion);
                 }
+                // Existing registrations also affect upgrades that defer index creation.
+                chunkSkippingEnabled = applyTimescaleChunkSkipping(connection, statement, safePrefix,
+                        timescaleVersion, options.createIndexes());
                 HotWindows windows = configuredHotSeconds == null ? new HotWindows(options.compressAfterSeconds(), options.smallChunkSeconds())
                         : HotWindows.resolve(connection, safePrefix, configuredHotSeconds);
                 LOGGER.info("TimescaleDB hot window: large=" + windows.large() + "s (managed schedule=" + windows.largeSchedule()
@@ -496,7 +508,7 @@ public final class PostgresSchema {
             }
         }
 
-        PostgresMaintenance.checkStartupTuningDiagnostics(connection, effectiveMode);
+        PostgresMaintenance.checkStartupTuningDiagnostics(connection, effectiveMode, LOGGER, chunkSkippingEnabled);
 
         boolean trgmAvailable = trgmOpClass != null;
         if (options.createIndexes() && requestedMode.isTimescaleDB() && !trgmAvailable) {
@@ -511,7 +523,8 @@ public final class PostgresSchema {
                 executed,
                 timescaleVersion,
                 trgmAvailable,
-                fallbackReason);
+                fallbackReason,
+                chunkSkippingEnabled);
     }
 
     private record TimescaleExtensionProbe(boolean available, TimescaleVersion version) {
@@ -1828,27 +1841,27 @@ public final class PostgresSchema {
         return any;
     }
 
-    static int applyTimescaleChunkSkipping(
-            Connection connection,
-            Statement statement,
-            String prefix,
-            TimescaleVersion timescaleVersion) throws SQLException {
-        if (timescaleVersion == null || !timescaleVersion.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
-            LOGGER.info("Skipping enable_chunk_skipping: detected TimescaleDB "
-                    + (timescaleVersion == null ? "unknown version" : timescaleVersion)
-                    + " (requires >= " + CHUNK_SKIPPING_MIN_VERSION + ").");
-            return 0;
+    static boolean applyTimescaleChunkSkipping(Connection connection, Statement statement, String prefix,
+            TimescaleVersion version, boolean registerColumns) throws SQLException {
+        if (version == null || !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
+            return false;
         }
-        // Attempt enabling chunk skipping at session scope when supported; if server-level GUC is off
-        // and restricted, optionalDdl gracefully skips without interrupting initialization.
-        optionalDdl(connection, statement, "SET timescaledb.enable_chunk_skipping = on");
-        int applied = 0;
-        for (String ddl : buildTimescaleChunkSkippingStatements(prefix, timescaleVersion)) {
-            if (optionalDdl(connection, statement, ddl)) {
-                applied++;
+        if (optionalDdl(connection, statement, "SET timescaledb.enable_chunk_skipping = on")) {
+            if (registerColumns) {
+                for (String ddl : buildTimescaleChunkSkippingStatements(prefix, version)) {
+                    optionalDdl(connection, statement, ddl);
+                }
+            }
+            if (PostgresChunkSkipping.verifyOrRepair(connection, prefix)) {
+                return true;
             }
         }
-        return applied;
+        // Never let the backfill, migration or later pools inherit an unsafe server default.
+        if (!optionalDdl(connection, statement, "SET timescaledb.enable_chunk_skipping = off")) {
+            throw new SQLException("Cannot safely disable TimescaleDB chunk skipping after an unsuccessful catalog check");
+        }
+        LOGGER.warning("TimescaleDB chunk skipping disabled for HyperProtect until the next successful startup check.");
+        return false;
     }
 
     /** Opt-in maintenance on a dedicated disposable session; never use a pooled gameplay connection. */

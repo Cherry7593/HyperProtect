@@ -545,7 +545,7 @@ public class Database extends Queue {
      * Opens a dedicated connection for long-running maintenance, purge, migration, or rollback reads.
      * On PostgreSQL / TimescaleDB this opens a direct JDBC connection outside the 4-connection Consumer
      * write pool with {@code socketTimeout=0}, {@code statement_timeout=0}, {@code jit=off},
-     * {@code plan_cache_mode=force_custom_plan} (and {@code timescaledb.enable_chunk_skipping=on} on TimescaleDB).
+     * {@code plan_cache_mode=force_custom_plan} and the same verified chunk-skipping setting as the pools.
      * On non-PostgreSQL backends, falls back cleanly to {@link #getConnection(boolean, int)}.
      */
     public static Connection openMaintenanceConnection(boolean force) {
@@ -581,18 +581,7 @@ public class Database extends Queue {
     }
 
     private static Connection openDirectPostgresMaintenanceConnection(DatabaseType type) throws SQLException {
-        String url = ConfigHandler.postgresJdbcUrl();
-        Properties properties = ConfigHandler.postgresMaintenanceProperties(type);
-        try {
-            return DriverManager.getConnection(url, properties);
-        }
-        catch (SQLException exception) {
-            if (type == DatabaseType.POSTGRESQL_TIMESCALEDB && ConfigHandler.isUnrecognizedPostgresGucError(exception)) {
-                Properties fallback = ConfigHandler.postgresMaintenanceProperties(DatabaseType.POSTGRESQL);
-                return DriverManager.getConnection(url, fallback);
-            }
-            throw exception;
-        }
+        return DriverManager.getConnection(ConfigHandler.postgresJdbcUrl(), ConfigHandler.postgresMaintenanceProperties(type));
     }
 
     private static Connection openDirectMySQLConnection(int socketTimeoutMs) throws SQLException {
@@ -798,6 +787,7 @@ public class Database extends Queue {
 
     public static void closeConnection() {
         releaseRelationalLock(true);
+        ConfigHandler.postgresInitResult = null;
         if (ConfigHandler.readOnlyHikariDataSource != null) {
             try {
                 ConfigHandler.readOnlyHikariDataSource.close();
@@ -807,7 +797,6 @@ public class Database extends Queue {
             }
             finally {
                 ConfigHandler.readOnlyHikariDataSource = null;
-                ConfigHandler.clearReadOnlyPoolMode();
             }
         }
         if (ConfigHandler.hikariDataSource != null) {
@@ -1259,7 +1248,7 @@ public class Database extends Queue {
     }
 
     private static void createPostgreSQLTables(String prefix, Connection forceConnection, DatabaseType databaseType, boolean purge, boolean createIndexes) {
-        try (Connection openedConnection = forceConnection == null ? openPostgresSchemaConnection() : null) {
+        try (Connection openedConnection = forceConnection == null ? openMaintenanceConnection(true) : null) {
             Connection connection = forceConnection == null ? openedConnection : forceConnection;
             if (connection == null) {
                 throw new SQLException("Unable to connect to PostgreSQL while initializing the schema");
@@ -1272,9 +1261,6 @@ public class Database extends Queue {
             }
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();
-            }
-            if (forceConnection == null) {
-                ConfigHandler.reconfigurePostgresReadOnlyPoolIfNeeded(result.effectiveMode());
             }
             if (!purge && forceConnection == null) {
                 try (Statement statement = connection.createStatement()) {
@@ -1422,14 +1408,6 @@ public class Database extends Queue {
         finally {
             Consumer.unlockDatabaseAccess();
         }
-    }
-
-    private static Connection openPostgresSchemaConnection() {
-        Connection maintenance = Database.openMaintenanceConnection(true);
-        if (maintenance != null) {
-            return maintenance;
-        }
-        return Database.getConnection(true, true, true, 0);
     }
 
     private static void createMySQLTables(String prefix, Connection forceConnection, boolean purge) {

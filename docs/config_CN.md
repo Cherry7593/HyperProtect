@@ -10,6 +10,8 @@ HyperProtect 支持 `timescaledb`（新安装的默认值）、`postgresql` 和 
 
 新安装请使用空数据库或空 schema。插件使用配置的表前缀（默认 `hp_`）建表，审计类型 ID 为 32 位。更换数据库引擎、数据库、schema 或表前缀会切换到另一份数据，不会迁移已有历史。
 
+**TimescaleDB 2.17.1+ 升级：** 替换 JAR 后重启服务器即可。建立连接池前，插件会检查当前 schema 下所有事件表是否有漏掉的 `chunk_column_stats` 记录，并自动在事务里只重注册缺失列（不改数据、不重压块）。修复后旧块的跳过范围会放宽，不影响查询结果；如果检查或修复失败，插件会对自身连接临时关闭 Chunk Skipping 并在下次启动重试，按日志排查权限或锁即可。如有外部脚本直接往这些表写数据建块，也需在写入会话开启 `timescaledb.enable_chunk_skipping`。
+
 后台会检查现有 MySQL 库的 `entity_spawn(block_rowid, removed)` 索引。若缺失，在维护窗口设置 `mysql-index-maintenance: true` 后执行 `/hp reload` 或重启。后台仅请求在线建索引，等锁上限 4 秒，JDBC 语句超时 60 秒；失败可稍后重试，或由管理员执行警告中的 SQL。完成后关闭开关。新建的表已包含此索引。
 
 `timescaledb-index-maintenance` 默认 `false`。仅在允许审计写入短时等待的维护窗口开启，并执行 `/hp reload`。任务只检查当前生效的目标；失败项可在下一个维护窗口重试。结束后关闭并重载。该选项不改变数据保留期限，也不适用于原生 PostgreSQL 或 MySQL。

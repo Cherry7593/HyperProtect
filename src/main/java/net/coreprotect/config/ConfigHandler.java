@@ -203,7 +203,6 @@ public class ConfigHandler {
 
     public static HikariDataSource hikariDataSource = null;
     public static HikariDataSource readOnlyHikariDataSource = null;
-    private static volatile DatabaseType postgresReadOnlyPoolMode = null;
     public static volatile PostgresSchema.InitializationResult postgresInitResult = null;
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
@@ -1874,13 +1873,28 @@ public class ConfigHandler {
         return properties;
     }
 
+    // No TimescaleDB startup parameter until the extension and its catalog have been checked.
+    // In particular, a failed repair must override even a database/role default of ON.
+    private static String chunkSkippingOption(DatabaseType mode) {
+        var init = postgresInitResult;
+        if (mode != DatabaseType.POSTGRESQL_TIMESCALEDB || init == null || !init.effectiveMode().isTimescaleDB()
+                || init.timescaleVersion() == null || !init.timescaleVersion().isAtLeast(PostgresSchema.CHUNK_SKIPPING_MIN_VERSION)) {
+            return "";
+        }
+        return " -c timescaledb.enable_chunk_skipping=" + (init.chunkSkippingEnabled() ? "on" : "off");
+    }
+
     public static String buildPostgresWriteOptions(boolean asyncCommit) {
+        return buildPostgresWriteOptions(asyncCommit, databaseType);
+    }
+
+    public static String buildPostgresWriteOptions(boolean asyncCommit, DatabaseType mode) {
         StringBuilder options = new StringBuilder();
         options.append("-c idle_in_transaction_session_timeout=").append(WRITE_IDLE_IN_TX_TIMEOUT_MS);
         if (asyncCommit) {
             options.append(" -c synchronous_commit=off");
         }
-        return options.toString();
+        return options.append(chunkSkippingOption(mode)).toString();
     }
 
     public static String buildPostgresReadOnlyOptions(DatabaseType mode) {
@@ -1890,10 +1904,7 @@ public class ConfigHandler {
                 .append(" -c statement_timeout=").append(READ_STATEMENT_TIMEOUT_MS)
                 .append(" -c lock_timeout=").append(READ_LOCK_TIMEOUT_MS)
                 .append(" -c idle_in_transaction_session_timeout=").append(READ_IDLE_IN_TX_TIMEOUT_MS);
-        if (mode == DatabaseType.POSTGRESQL_TIMESCALEDB) {
-            options.append(" -c timescaledb.enable_chunk_skipping=on");
-        }
-        return options.toString();
+        return options.append(chunkSkippingOption(mode)).toString();
     }
 
     public static String buildPostgresMaintenanceOptions(DatabaseType mode) {
@@ -1901,10 +1912,7 @@ public class ConfigHandler {
         options.append("-c jit=off")
                 .append(" -c plan_cache_mode=force_custom_plan")
                 .append(" -c statement_timeout=0");
-        if (mode == DatabaseType.POSTGRESQL_TIMESCALEDB) {
-            options.append(" -c timescaledb.enable_chunk_skipping=on");
-        }
-        return options.toString();
+        return options.append(chunkSkippingOption(mode)).toString();
     }
 
     public static Properties postgresMaintenanceProperties() {
@@ -1917,16 +1925,6 @@ public class ConfigHandler {
         properties.setProperty("socketTimeout", "0");
         properties.setProperty("options", buildPostgresMaintenanceOptions(mode));
         return properties;
-    }
-
-    public static boolean isUnrecognizedPostgresGucError(Throwable failure) {
-        return Throwables.anyMatch(failure, current -> {
-            if (current instanceof SQLException sqlException && "42704".equals(sqlException.getSQLState())) {
-                return true;
-            }
-            String message = current.getMessage();
-            return message != null && message.toLowerCase(Locale.ROOT).contains("unrecognized configuration parameter");
-        });
     }
 
     public static HikariConfig createPostgresHikariConfig() {
@@ -1976,70 +1974,43 @@ public class ConfigHandler {
         return config;
     }
 
-    public static void clearReadOnlyPoolMode() {
-        postgresReadOnlyPoolMode = null;
-        postgresInitResult = null;
-    }
-
-    /**
-     * Reconfigures the PostgreSQL read-only Hikari pool after {@code PostgresSchema.initialize(...)} resolves
-     * {@code effectiveMode}. Initial pool bootstrap uses native PG17-safe options so a missing TimescaleDB
-     * extension never crashes startup; once TimescaleDB is confirmed, this swaps in a pool with
-     * {@code timescaledb.enable_chunk_skipping=on} (falling back cleanly if the server runs TimescaleDB &lt; 2.17.1).
-     */
-    public static synchronized void reconfigurePostgresReadOnlyPoolIfNeeded(DatabaseType effectiveMode) {
-        if (effectiveMode == null || !effectiveMode.isPostgreSQL()) {
-            return;
-        }
-        HikariDataSource current = ConfigHandler.readOnlyHikariDataSource;
-        if (current == null || current.isClosed()) {
-            return;
-        }
-        if (postgresReadOnlyPoolMode == effectiveMode) {
-            return;
-        }
-        HikariDataSource replacement;
-        try {
-            replacement = new HikariDataSource(createPostgresReadOnlyHikariConfig(effectiveMode));
-        }
-        catch (RuntimeException e) {
-            if (effectiveMode == DatabaseType.POSTGRESQL_TIMESCALEDB && isUnrecognizedPostgresGucError(e)) {
-                java.util.logging.Logger.getLogger("HyperProtect").warning(
-                        "TimescaleDB server does not recognize timescaledb.enable_chunk_skipping; keeping standard PG read pool options.");
-                postgresReadOnlyPoolMode = DatabaseType.POSTGRESQL;
-                return;
-            }
-            throw e;
-        }
-        ConfigHandler.readOnlyHikariDataSource = replacement;
-        postgresReadOnlyPoolMode = effectiveMode;
-        try {
-            current.close();
-        }
-        catch (Exception closeError) {
-            ErrorReporter.report(closeError);
-        }
-    }
-
     private static boolean initializeDatabase(boolean startup) throws SQLException {
         return initializeDatabase(startup, true);
     }
 
     private static boolean initializeDatabase(boolean startup, boolean createIndexes) throws SQLException {
         QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
+        postgresInitResult = null;
         if (ConfigHandler.databaseType.isMySQL()) {
             ConfigHandler.hikariDataSource = new HikariDataSource(createMysqlHikariConfig());
             ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0 ? null : new HikariDataSource(createMysqlReadOnlyHikariConfig());
-            postgresReadOnlyPoolMode = null;
-            postgresInitResult = null;
+            return initializeSchema(startup, createIndexes);
         }
-        else {
-            ConfigHandler.hikariDataSource = new HikariDataSource(createPostgresHikariConfig());
-            // Start with native PG17-safe read pool options until PostgresSchema.initialize confirms TimescaleDB.
-            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createPostgresReadOnlyHikariConfig(DatabaseType.POSTGRESQL));
-            postgresReadOnlyPoolMode = DatabaseType.POSTGRESQL;
+        // DriverManager may have been initialized by the server before this plugin's shaded
+        // driver was visible. Hikari no longer loads it before the first direct connection.
+        if (!org.postgresql.Driver.isRegistered()) {
+            org.postgresql.Driver.register();
         }
-        return initializeSchema(startup, createIndexes);
+        // PG advisory lock and schema initialization use dedicated connections. Build both pools
+        // once, after effectiveMode and the safety of chunk skipping are known.
+        if (!initializeSchema(startup, createIndexes)) {
+            return false;
+        }
+        HikariDataSource writePool = new HikariDataSource(createPostgresHikariConfig());
+        try {
+            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createPostgresReadOnlyHikariConfig());
+        }
+        catch (RuntimeException | Error e) {
+            try {
+                writePool.close();
+            }
+            catch (Exception closeError) {
+                ErrorReporter.report(closeError);
+            }
+            throw e;
+        }
+        ConfigHandler.hikariDataSource = writePool;
+        return true;
     }
 
     private static boolean initializeSchema(boolean startup) throws SQLException {
@@ -2086,7 +2057,9 @@ public class ConfigHandler {
         }
 
         if (fallbackToLegacyCheck && startup && lockEnabled) {
-            try (Connection connection = Database.getConnection(true, 0)) {
+            try (Connection connection = ConfigHandler.databaseType.isPostgreSQL()
+                    ? Database.openMaintenanceConnection(true)
+                    : Database.getConnection(true, 0)) {
                 if (connection == null) {
                     return false;
                 }
