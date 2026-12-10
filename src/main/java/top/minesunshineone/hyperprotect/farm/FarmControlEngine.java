@@ -146,6 +146,7 @@ public final class FarmControlEngine {
 
     private final ConcurrentHashMap<Long, HotspotEntry> hotspots = new ConcurrentHashMap<>();
     private final LongAdder totalSuppressed = new LongAdder();
+    private final LongAdder totalCoalesced = new LongAdder();
 
     public FarmControlEngine(FarmControlConfig config) {
         this(config, () -> System.currentTimeMillis() / 1000L);
@@ -380,12 +381,26 @@ public final class FarmControlEngine {
     }
 
     /**
-     * Records a suppressed container item event for {@code /co farmtop} observability.
+     * Records a suppressed container item event for {@code /hp farmtop} observability.
      */
     public void recordContainerSuppression(String worldName, int x, int y, int z, String actor) {
         int wid = resolveWorldIndex(worldName);
         if (wid >= 0) {
             recordHotspot(worldName, wid, x, y, z, actor, RuleId.MACHINE_CONTAINER);
+        }
+    }
+
+    /**
+     * Records a lossless hot-bulk container coalescing batch for {@code /hp farmtop} observability
+     * without inflating {@link #totalSuppressedCount()}.
+     */
+    public void recordContainerCoalescing(String worldName, int x, int y, int z, String actor) {
+        int wid = resolveWorldIndex(worldName);
+        if (wid >= 0) {
+            long baseKey = packRegionKey(wid, RuleId.MACHINE_CONTAINER.code(), x >> 3, y >> 3, z >> 3);
+            long hotspotKey = baseKey ^ 0x517CC1B727220A95L;
+            recordHotspotInternal(worldName, x, y, z, actor, hotspotKey,
+                    RuleId.MACHINE_CONTAINER.configKey() + ":coalesce", false);
         }
     }
 
@@ -576,9 +591,16 @@ public final class FarmControlEngine {
         int shard = shardIndex(x, z);
         MobFarmCategory category = classifyBulkDropCategory(mat);
 
+        // Guardrail: never suppress or rate-limit plain bulk item pickups outside an active
+        // 8x8x8 mob-farm kill hotspot (prevents false positives when picking up bulk ores/ingots
+        // from broken storage chests under global farm-control.mode: enforce).
+        if (!isMobFarmRegionHotInternal(wid, shard, x, y, z, nowSec, cfg)) {
+            return Decision.ALLOW;
+        }
+
         // Explicit hard switch (logging.mob-farms.mob-farm-drops-pickup: false):
         // When this 8x8x8 region is an active mob-farm kill zone, always suppress plain bulk drops regardless of observe mode.
-        if (!cfg.isMobFarmDropsPickup() && isMobFarmRegionHotInternal(wid, shard, x, y, z, nowSec, cfg)) {
+        if (!cfg.isMobFarmDropsPickup()) {
             if (cfg.isEnabled()) {
                 recordMobFarmHotspot(worldName, wid, x, y, z, playerName, RuleId.MOB_FARM_DROPS_PICKUP, category);
             }
@@ -1190,6 +1212,10 @@ public final class FarmControlEngine {
         return totalSuppressed.sum();
     }
 
+    public long totalCoalescedCount() {
+        return totalCoalesced.sum();
+    }
+
     public int trackedHotspotCount() {
         return hotspots.size();
     }
@@ -1226,6 +1252,7 @@ public final class FarmControlEngine {
     public void resetStats() {
         hotspots.clear();
         totalSuppressed.reset();
+        totalCoalesced.reset();
     }
 
     public void resetAll() {
@@ -1259,7 +1286,16 @@ public final class FarmControlEngine {
     }
 
     private void recordHotspotInternal(String worldName, int x, int y, int z, String actor, long hotspotKey, String ruleKey) {
-        totalSuppressed.increment();
+        recordHotspotInternal(worldName, x, y, z, actor, hotspotKey, ruleKey, true);
+    }
+
+    private void recordHotspotInternal(String worldName, int x, int y, int z, String actor, long hotspotKey, String ruleKey, boolean countAsSuppressed) {
+        if (countAsSuppressed) {
+            totalSuppressed.increment();
+        }
+        else {
+            totalCoalesced.increment();
+        }
         long nowMillis = clockSeconds.getAsLong() * 1000L;
         HotspotEntry existing = hotspots.get(hotspotKey);
         if (existing != null) {

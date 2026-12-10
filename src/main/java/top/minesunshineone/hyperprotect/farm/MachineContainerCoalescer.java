@@ -568,7 +568,7 @@ public final class MachineContainerCoalescer {
 
         if (hotBulkDeltas != null && !hotBulkDeltas.isEmpty()) {
             totalHotCoalescedItems.addAndGet(hotBulkCount);
-            current.recordContainerSuppression(bucket.worldName,
+            current.recordContainerCoalescing(bucket.worldName,
                     bucket.location.getBlockX(), bucket.location.getBlockY(), bucket.location.getBlockZ(),
                     bucket.actor);
             accumulateHotBulkBlock(bucket, hotBulkDeltas, cfg);
@@ -707,7 +707,7 @@ public final class MachineContainerCoalescer {
 
         if (hotBulkDeltas != null && !hotBulkDeltas.isEmpty()) {
             totalHotCoalescedItems.addAndGet(hotBulkCount);
-            current.recordContainerSuppression(bucket.worldName,
+            current.recordContainerCoalescing(bucket.worldName,
                     bucket.lastLocation.getBlockX(), bucket.lastLocation.getBlockY(), bucket.lastLocation.getBlockZ(),
                     bucket.actor);
             accumulateHotBulkEntity(bucket, hotBulkDeltas, cfg);
