@@ -1041,8 +1041,13 @@ public class BukkitAdapter implements BukkitInterface {
 
     @Override
     public Boolean getSignInteractionSide(Sign sign, Player player) {
-        SignSide target = sign.getTargetSide(player);
-        return target == null ? null : target == sign.getSide(Side.FRONT);
+        try {
+            SignSide target = sign.getTargetSide(player);
+            return target == null ? null : target == sign.getSide(Side.FRONT);
+        }
+        catch (LinkageError unavailable) {
+            return null;
+        }
     }
 
     @Override
@@ -1110,7 +1115,8 @@ public class BukkitAdapter implements BukkitInterface {
 
     @Override
     public String getPaintingArtKey(Painting painting) {
-        return String.valueOf((Object) painting.getArt());
+        Art art = painting == null ? null : painting.getArt();
+        return art == null ? "" : String.valueOf((Object) art);
     }
 
     @Override
@@ -1126,7 +1132,7 @@ public class BukkitAdapter implements BukkitInterface {
             }
             return (Art) getByName.invoke(null, name.toUpperCase(Locale.ROOT));
         }
-        catch (ReflectiveOperationException e) {
+        catch (ReflectiveOperationException | LinkageError e) {
             return null;
         }
     }

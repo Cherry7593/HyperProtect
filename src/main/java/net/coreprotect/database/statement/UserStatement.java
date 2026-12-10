@@ -88,6 +88,13 @@ public class UserStatement {
         return identity == null || uuid == null || identity.getUuid() == null || uuid.equals(identity.getUuid()) ? identity : null;
     }
 
+    /** Scalar lookup for typed API predicates; keep the same identity precedence as findIdentity. */
+    public static String preferredIdByNameSql(TablePrefix tables, DatabaseType dialect) {
+        return "SELECT rowid FROM " + tables.table("user") + " WHERE "
+                + DatabaseUtils.caseInsensitiveEquals(dialect.getUserColumn(), dialect)
+                + " ORDER BY " + RELATIONAL_NAME_ORDER + " LIMIT 1";
+    }
+
     private static Identity selectIdentity(Connection connection, TablePrefix tables, DatabaseType dialect, String condition, String value, String order) throws SQLException {
         String query = "SELECT rowid AS id," + dialect.getUserColumn() + " AS username,uuid FROM " + tables.table("user")
                 + " WHERE " + condition + " ORDER BY " + order + " LIMIT 1";

@@ -373,19 +373,23 @@ public class CommandParser {
     }
 
     private static boolean scanTargets(CommandSender player, Iterable<Object> targets, List<Integer> argAction, EntityActionFilter entityActionFilter, boolean allowInteraction, boolean inferEntityActions, boolean[] flags) {
+        boolean blockAction = argAction.contains(LookupActions.BLOCK_BREAK) || argAction.contains(LookupActions.BLOCK_PLACE);
         for (Object arg : targets) {
             if (arg instanceof Material || arg instanceof String) {
                 flags[0] = true;
             }
             else if (arg instanceof EntityType) {
-                flags[1] = true;
+                EntityType entityType = (EntityType) arg;
+                if (!(blockAction && isBlockCompatibleEntity(entityType))) {
+                    flags[1] = true;
+                }
                 if (argAction.isEmpty()) {
                     if (inferEntityActions) {
                         argAction.add(LookupActions.ENTITY_KILL);
                         argAction.add(LookupActions.ENTITY_SPAWN);
                     }
                 }
-                else if (!isAllowedEntityForAction(argAction, entityActionFilter, allowInteraction, (EntityType) arg)) {
+                else if (!isAllowedEntityForAction(argAction, entityActionFilter, allowInteraction, entityType)) {
                     Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_INCLUDE_COMBO));
                     return false;
                 }

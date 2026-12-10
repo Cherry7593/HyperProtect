@@ -316,7 +316,7 @@ public class MaterialParser {
         token = normalizeDefaultNamespace(token);
         String materialToken = LocalizedNames.resolveMaterialAlias(token);
         String entityToken = LocalizedNames.resolveEntityAlias(token);
-        boolean containerAction = argAction != null && argAction.contains(LookupActions.CONTAINER);
+        boolean materialAction = argAction != null && (argAction.contains(LookupActions.CONTAINER) || argAction.contains(LookupActions.ITEM));
         boolean entityAction = argAction != null && !argAction.isEmpty()
                 && argAction.stream().allMatch(action -> action == LookupActions.ENTITY_KILL || action == LookupActions.ENTITY_SPAWN);
         if (entityAction) {
@@ -326,10 +326,10 @@ public class MaterialParser {
             }
         }
         Material material = MaterialUtils.getType(materialToken);
-        if (material != null && (containerAction || material.isBlock())) {
+        if (material != null && (materialAction || isBlockLoggedMaterial(material) || material.isBlock())) {
             return material;
         }
-        if (!containerAction && !entityAction && BlockTypeUtils.hasBlockType(materialToken)) {
+        if (!materialAction && !entityAction && BlockTypeUtils.hasBlockType(materialToken)) {
             return BlockTypeUtils.normalizeKey(materialToken);
         }
         if (!entityAction && CraftEngineBridge.isKnownId(materialToken)) {
@@ -340,6 +340,14 @@ public class MaterialParser {
             return entityType;
         }
         return material;
+    }
+
+    private static boolean isBlockLoggedMaterial(Material material) {
+        return material == Material.ARMOR_STAND
+                || material == Material.END_CRYSTAL
+                || material == Material.PAINTING
+                || material == Material.ITEM_FRAME
+                || material == Material.GLOW_ITEM_FRAME;
     }
 
     /**

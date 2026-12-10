@@ -25,6 +25,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
 import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.listener.player.PlayerDropItemListener;
+import net.coreprotect.listener.block.BlockFadeListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
@@ -184,6 +185,7 @@ public class CacheHandler implements Runnable {
             activeHandler = null;
         }
         clearBlockSources();
+        BlockFadeListener.clearBrittleIceCache();
         if (handler != null) {
             handler.cancelled = true;
         }
@@ -378,6 +380,7 @@ public class CacheHandler implements Runnable {
                         long now = System.currentTimeMillis();
                         PlayerDropItemListener.clearExpiredAttributions(now);
                         PlayerInteractListener.clearExpiredInspectorEvents(now);
+                        BlockFadeListener.clearExpiredBrittleIceCache(now);
                         EntitySpawnTracking.checkpointTrackedEntitySections();
                     }
 

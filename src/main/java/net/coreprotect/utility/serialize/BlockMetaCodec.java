@@ -277,7 +277,7 @@ public final class BlockMetaCodec {
     }
 
     private static boolean isBanner(List<Object> metadata) {
-        if (!(metadata.get(0) instanceof DyeColor)) {
+        if (!(metadata.get(0) instanceof DyeColor color) || colorIdentifier(color.name()) < 0) {
             return false;
         }
         for (int index = 1; index < metadata.size(); index++) {

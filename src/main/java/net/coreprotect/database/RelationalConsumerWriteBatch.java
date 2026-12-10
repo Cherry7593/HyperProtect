@@ -302,7 +302,12 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             Database.executeSavepoint(transactionStatement, name, () -> {
                 operation.execute();
                 if (!Database.isTransactionRollbackOnly()) {
-                    for (int index = 0; index < batchStatements.length; index++) flushPendingBatch(index);
+                    if (batchFailure != null) {
+                        throw batchFailure;
+                    }
+                    for (int index = 0; index < batchStatements.length; index++) {
+                        flushPendingBatch(index);
+                    }
                 }
             });
         }

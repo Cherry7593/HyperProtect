@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Material;
+import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Vehicle;
@@ -26,6 +27,7 @@ import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.EntityUtils;
+import net.coreprotect.utility.BlockUtils;
 
 public final class VehicleDestroyListener implements Listener {
 
@@ -150,7 +152,7 @@ public final class VehicleDestroyListener implements Listener {
         }
         if (damage instanceof EntityDamageByBlockEvent) {
             Block damagerBlock = ((EntityDamageByBlockEvent) damage).getDamager();
-            if (damagerBlock != null && damagerBlock.getType() != Material.AIR) {
+            if (damagerBlock != null && !BlockUtils.isAir(damagerBlock.getType())) {
                 return "#" + damagerBlock.getType().name().toLowerCase(Locale.ROOT);
             }
         }
@@ -176,25 +178,18 @@ public final class VehicleDestroyListener implements Listener {
         }
         // Paper's VehicleEntity#hurtServer can fire VehicleDestroyEvent without setting lastDamageCause
         // (e.g. cactus, lava, fire, or block explosion). Infer nearby hazard block or fall back to "#environment".
-        Vehicle vehicle = event.getVehicle();
-        if (vehicle.getWorld() != null) {
-            Block at = vehicle.getLocation().getBlock();
-            String inferred = inferHazardActor(at);
-            if (inferred != null) {
-                return inferred;
-            }
-        }
-        return "#environment";
+        String inferred = inferHazardActor(event.getVehicle().getLocation());
+        return inferred != null ? inferred : "#environment";
     }
 
-    private static String inferHazardActor(Block center) {
-        org.bukkit.World world = center.getWorld();
+    private static String inferHazardActor(Location center) {
+        org.bukkit.World world = center == null ? null : center.getWorld();
         if (world == null) {
             return null;
         }
-        int cx = center.getX();
-        int cy = center.getY();
-        int cz = center.getZ();
+        int cx = center.getBlockX();
+        int cy = center.getBlockY();
+        int cz = center.getBlockZ();
         int minY = world.getMinHeight();
         int maxY = world.getMaxHeight();
         int[][] offsets = { { 0, 0, 0 }, { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 } };

@@ -1427,6 +1427,9 @@ public class Database extends Queue {
                     RelationalDatabaseLock.LeaseScope leaseScope = manageLock ? beginInProcessLeaseWork() : null;
                     Statement statement = connection.createStatement()) {
                 createMySQLTableStructures(prefix, statement);
+                if (createIndexes) {
+                    ensureMySQLSpawnBlockIndex(prefix, connection);
+                }
                 if (!purge && forceConnection == null) {
                     ensureDatabaseLockRow(prefix, statement);
                 }
@@ -1437,6 +1440,32 @@ public class Database extends Queue {
         }
         catch (Exception e) {
             throw new IllegalStateException("Failed to initialize the MySQL schema", e);
+        }
+    }
+
+    private static void ensureMySQLSpawnBlockIndex(String prefix, Connection connection) throws SQLException {
+        String table = prefix + "entity_spawn";
+        String query = "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? "
+                + "GROUP BY index_name HAVING MAX(CASE WHEN seq_in_index=1 AND column_name='block_rowid' THEN 1 ELSE 0 END)=1 "
+                + "AND MAX(CASE WHEN seq_in_index=2 AND column_name='removed' THEN 1 ELSE 0 END)=1";
+        try (PreparedStatement check = connection.prepareStatement(query)) {
+            check.setString(1, table);
+            try (ResultSet rs = check.executeQuery()) {
+                if (rs.next()) {
+                    return;
+                }
+            }
+            try (Statement ddl = connection.createStatement()) {
+                ddl.executeUpdate("ALTER TABLE " + table + " ADD INDEX entity_spawn_block_rowid_index(block_rowid,removed)");
+            }
+            catch (SQLException failure) {
+                // Another server sharing this schema may have created the index concurrently.
+                try (ResultSet rs = check.executeQuery()) {
+                    if (!rs.next()) {
+                        throw failure;
+                    }
+                }
+            }
         }
     }
 
@@ -1471,7 +1500,7 @@ public class Database extends Queue {
 
         statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, data mediumblob) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
 
-        index = ", UNIQUE INDEX(uuid), UNIQUE INDEX entity_spawn_kill_rowid_index(kill_rowid), INDEX(time), INDEX(wid), INDEX(current_wid,x,z)";
+        index = ", UNIQUE INDEX(uuid), UNIQUE INDEX entity_spawn_kill_rowid_index(kill_rowid), INDEX entity_spawn_block_rowid_index(block_rowid,removed), INDEX(time), INDEX(wid), INDEX(current_wid,x,z)";
         statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity_spawn(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int,block_rowid bigint,kill_rowid int,uuid varchar(36),wid int,current_wid int,origin_x double,origin_y double,origin_z double,x double,y double,z double,yaw float,pitch float,data mediumblob NULL,removed tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
 
         index = ", INDEX(id)";

@@ -148,7 +148,7 @@ HyperProtect uses [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912) 
 
 ## Building
 
-Requires **JDK 25** to compile against `paper-api:26.3` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
+Requires **JDK 25** to compile against `paper-api:26.4.build.57-alpha` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
 
 ```bash
 mvn test     # Run unit tests

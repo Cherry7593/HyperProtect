@@ -19,7 +19,7 @@ public final class ArmorStandManipulateListener implements Listener {
 
     private final ContainerInspector inspector = new ContainerInspector();
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.LOWEST)
     protected void inspectArmorStand(PlayerArmorStandManipulateEvent event) {
         Player player = event.getPlayer();
         if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) && PlayerInteractListener.hasInspectPermission(player)) {

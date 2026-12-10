@@ -41,7 +41,7 @@ public final class PlayerInteractEntityListener implements Listener {
             return;
         }
         Player player = event.getPlayer();
-        if (!Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))) {
+        if (!Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) || !PlayerInteractListener.hasInspectPermission(player)) {
             return;
         }
         event.setCancelled(true);
@@ -72,9 +72,6 @@ public final class PlayerInteractEntityListener implements Listener {
         Player player = event.getPlayer();
         Entity entity = event.getRightClicked();
         Config config = Config.getConfig(player.getWorld());
-        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))) {
-            return;
-        }
 
         EquipmentSlot hand = event.getHand();
         if (event.isCancelled() || (hand != EquipmentSlot.HAND && hand != EquipmentSlot.OFF_HAND)) {

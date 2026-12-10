@@ -148,7 +148,7 @@ HyperProtect 使用 [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912
 
 ## 从源码构建
 
-由于依赖 `paper-api:26.3`，编译需要 **JDK 25**（通过 `--release 21` 输出 **Java 21** 字节码，可在 Java 21+ / 25 服务端运行）：
+由于依赖 `paper-api:26.4.build.57-alpha`，编译需要 **JDK 25**（通过 `--release 21` 输出 **Java 21** 字节码，可在 Java 21+ / 25 服务端运行）：
 
 ```bash
 mvn test     # 运行单元测试

@@ -260,7 +260,8 @@ public class LookupCommand {
             argAction.add(LookupActions.BLOCK_BREAK);
             argAction.add(LookupActions.BLOCK_PLACE);
         }
-        if (!(hasContainer && argAction.isEmpty()) && (!boundedNear || !argAction.isEmpty()) && !hasResolvedActionPermissions(player, argAction, implicitNearBlocks)) {
+        if (hasContainer && argAction.isEmpty() ? !player.hasPermission("coreprotect.lookup.block")
+                : !hasResolvedActionPermissions(player, argAction, implicitNearBlocks)) {
             sendNoPermission(player);
             return;
         }
@@ -440,6 +441,7 @@ public class LookupCommand {
     }
 
     static boolean hasResolvedActionPermissions(CommandSender sender, List<Integer> actions, boolean implicitNearBlocks) {
+        if (sender == null || actions == null) return false;
         if (actions.isEmpty()) return hasDefaultLookupPermissions(sender);
         if (implicitNearBlocks && !sender.isPermissionSet("coreprotect.lookup.block") && actions.size() == 2
                 && actions.contains(LookupActions.BLOCK_BREAK) && actions.contains(LookupActions.BLOCK_PLACE)) return true;
@@ -448,7 +450,7 @@ public class LookupCommand {
 
     private static boolean hasLookupActionPermissions(CommandSender player, List<Integer> actions) {
         boolean inspectedContainer = actions.contains(LookupActions.INSPECT_CONTAINER);
-        boolean blocks = !isTextOrSessionLookup(actions) && (actions.isEmpty()
+        boolean blocks = !isTextOrSessionLookup(actions) && ((inspectedContainer && actions.size() == 1)
                 || actions.contains(LookupActions.BLOCK_BREAK) || actions.contains(LookupActions.BLOCK_PLACE));
         if (blocks && !player.hasPermission("coreprotect.lookup.block")) {
             return false;

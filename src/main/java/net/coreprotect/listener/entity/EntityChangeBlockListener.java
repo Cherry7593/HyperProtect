@@ -42,6 +42,7 @@ import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.listener.player.InventoryChangeListener;
+import net.coreprotect.listener.block.BlockFadeListener;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.BlockUtils;
@@ -68,6 +69,22 @@ public final class EntityChangeBlockListener implements Listener {
         if (type == Material.FARMLAND && newType == Material.DIRT && (entity instanceof Player || config.ENTITY_CHANGE)) {
             logTrample(EntityUtils.getBreakUser(entity, "#entity"), block, newType, config);
             return;
+        }
+        if (BlockFadeListener.isBrittleIce(type)) {
+            if (newType == type) {
+                BlockFadeListener.recordBrittleIceActor(block, EntityUtils.getBreakUser(entity, "#entity"), entity instanceof Player);
+                return;
+            }
+            if (BlockUtils.isAir(newType)) {
+                String directActor = config.ENTITY_CHANGE ? getBlockChangeActor(entity, type) : null;
+                if (directActor == null) {
+                    BlockFadeListener.recordBrittleIceActor(block, EntityUtils.getBreakUser(entity, "#entity"), entity instanceof Player);
+                    return;
+                }
+                // Let the regular break path enforce farm and custom-block policies.
+                // A directly attributed event owns this break even if a policy suppresses it.
+                BlockFadeListener.markBrittleIceBreakLogged(block);
+            }
         }
 
         if (type == newType && (type == Material.REDSTONE_ORE || type.name().equals("DEEPSLATE_REDSTONE_ORE") || type.name().equals("BIG_DRIPLEAF"))) {
@@ -276,13 +293,14 @@ public final class EntityChangeBlockListener implements Listener {
         }
 
         String user = "#gravity";
-        if (originData != null) {
+        if (originData != null && originData.length > 1 && originData[1] instanceof Location) {
             Location origin = (Location) originData[1];
-            // The landing block belongs to the event region; the falling entity and its origin may not.
-            Object[] source = CacheHandler.getBlockSource(origin.getWorld(), origin.getBlockX(), origin.getBlockY(), origin.getBlockZ());
-            String lookupUser = landingActor(source, newType);
-            if (lookupUser != null) {
-                user = lookupUser;
+            if (origin.getWorld() != null) {
+                Object[] source = CacheHandler.getBlockSource(origin.getWorld(), origin.getBlockX(), origin.getBlockY(), origin.getBlockZ());
+                String lookupUser = landingActor(source, newType);
+                if (lookupUser != null) {
+                    user = lookupUser;
+                }
             }
         }
 

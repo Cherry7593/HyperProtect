@@ -31,6 +31,7 @@ import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.entity.EntitySpawnIdentity;
 import net.coreprotect.model.entity.EntitySpawnRecord;
 import net.coreprotect.utility.EntityUtils;
+import net.coreprotect.utility.StringUtils;
 import net.coreprotect.utility.WorldUtils;
 
 /**
@@ -74,11 +75,10 @@ public class EntityAPI {
                 QueryGuard.RowBudget budget = QueryGuard.newApiRowBudget();
                 while (results.next() && budget.tryConsumeRow(256)) {
                     int entityType = results.getInt("type");
+                    boolean playerType = !results.wasNull() && entityType == 0;
                     int action = results.getInt("action");
-                    int dataId = results.getInt("data");
-                    if (results.wasNull()) {
-                        dataId = 0;
-                    }
+                    long rawData = results.getLong("data");
+                    int dataId = rawData > 0 && rawData <= Integer.MAX_VALUE ? (int) rawData : 0;
                     rows.add(new EntityRow(
                             results.getLong("time"),
                             UserStatement.getName(connection, results.getInt("user")),
@@ -89,7 +89,7 @@ public class EntityAPI {
                             entityType,
                             action,
                             LookupFilter.readRolledBack(results, type),
-                            dataId
+                            dataId, playerType
                     ));
                     if (dataId > 0) {
                         if (action == LookupActions.ENTITY_SPAWN) {
@@ -122,7 +122,9 @@ public class EntityAPI {
                 UUID entityId = resolveEntityId(row, spawnIdentities, killRecords, killData);
                 result.add(new EntityResult(
                         row.time, row.username, row.worldName, row.x, row.y, row.z,
-                        row.type, row.action, row.rolledBack, entityId
+                        row.type, row.action, row.rolledBack, entityId,
+                        row.playerType && row.action == LookupActions.ENTITY_KILL && row.dataId > 0
+                                ? UserStatement.getName(connection, row.dataId) : null
                 ));
             }
         });
@@ -313,6 +315,8 @@ public class EntityAPI {
 
     private static void appendEntityTypeFilters(LookupRaw.SqlBuilder sb, String alias, LookupOptions selected,
             int[] includeEntityIds, int[] excludeEntityIds, boolean skipInclude, TablePrefix prefix, DatabaseType type) {
+        appendVictimFilter(sb, alias, selected.getVictims(), false, prefix, type);
+        appendVictimFilter(sb, alias, selected.getExcludeVictims(), true, prefix, type);
         if (type != null && type.isPostgreSQL()) {
             if (!skipInclude && !selected.getIncludeEntities().isEmpty()) {
                 appendPostgresEntityTypePredicate(sb, alias, includeEntityIds, selected.getIncludeEntities().contains(EntityType.PLAYER), true, type);
@@ -336,6 +340,27 @@ public class EntityAPI {
                 sb.addString(binding);
             }
         }
+    }
+
+    private static void appendVictimFilter(LookupRaw.SqlBuilder sb, String alias, List<String> names, boolean exclude,
+            TablePrefix prefix, DatabaseType type) {
+        if (names.isEmpty()) {
+            return;
+        }
+        // Each name is resolved independently of the event scan, using the normal user-identity order.
+        // An unknown name maps to 0; only positive victim IDs can match. Explicit NULL handling
+        // keeps unrelated or unresolved events when this predicate is negated.
+        sb.append(exclude ? " AND NOT (" : " AND (");
+        sb.append("COALESCE(").append(alias).append(".action,-1) = ? AND COALESCE(").addInt(LookupActions.ENTITY_KILL)
+                .append(alias).append(".type,-1) = 0 AND COALESCE(").append(alias).append(".data,0) > 0 AND ")
+                .append(alias).append(".data IN (");
+        String id = "COALESCE((" + UserStatement.preferredIdByNameSql(prefix, type) + "),0)";
+        StringJoiner ids = new StringJoiner(",");
+        for (String name : names) {
+            ids.add(id);
+            sb.addString(StringUtils.normalizeUsername(name));
+        }
+        sb.append(ids.toString()).append("))");
     }
 
     private static void appendPostgresEntityTypePredicate(LookupRaw.SqlBuilder sb, String alias, int[] entityIds,
@@ -476,8 +501,9 @@ public class EntityAPI {
         private final int action;
         private final int rolledBack;
         private final int dataId;
+        private final boolean playerType;
 
-        private EntityRow(long time, String username, String worldName, int x, int y, int z, int type, int action, int rolledBack, int dataId) {
+        private EntityRow(long time, String username, String worldName, int x, int y, int z, int type, int action, int rolledBack, int dataId, boolean playerType) {
             this.time = time;
             this.username = username;
             this.worldName = worldName;
@@ -488,6 +514,7 @@ public class EntityAPI {
             this.action = action;
             this.rolledBack = rolledBack;
             this.dataId = dataId;
+            this.playerType = playerType;
         }
     }
 

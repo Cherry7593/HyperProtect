@@ -25,6 +25,7 @@ import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.Bed;
 import org.bukkit.block.data.type.Bed.Part;
 import org.bukkit.block.data.type.Cake;
+import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.block.data.type.Scaffolding;
 import org.bukkit.block.data.type.SeaPickle;
 import org.bukkit.block.data.type.Slab;
@@ -43,6 +44,7 @@ import org.bukkit.inventory.BlockInventoryHolder;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.util.Vector;
 
 import net.coreprotect.CoreProtect;
@@ -52,6 +54,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.Phrase;
+import net.coreprotect.listener.block.BlockExplodeListener;
 import net.coreprotect.listener.block.CampfireStartListener;
 import net.coreprotect.listener.player.inspector.BlockInspector;
 import net.coreprotect.listener.player.inspector.ContainerInspector;
@@ -79,7 +82,7 @@ public final class PlayerInteractListener implements Listener {
             Material.EXPERIENCE_BOTTLE, Material.SPLASH_POTION, Material.LINGERING_POTION, Material.ENDER_PEARL, Material.FIREWORK_ROCKET, Material.EGG, Material.SNOWBALL);
 
     static {
-        for (String name : new String[] { "WIND_CHARGE", "BLUE_EGG", "BROWN_EGG" }) {
+        for (String name : new String[] { "WIND_CHARGE", "BLUE_EGG", "BROWN_EGG", "ICE_BALL" }) {
             Material material = Material.getMaterial(name);
             if (material != null) {
                 ENTITY_LAUNCH_ITEMS.add(material);
@@ -119,7 +122,7 @@ public final class PlayerInteractListener implements Listener {
             return false;
         }
         lastInspectorEvent.put(id, new Object[] { now, hand });
-        return hasInspectPermission(player);
+        return true;
     }
 
     private static boolean shouldInspect(PlayerInteractEvent event) {
@@ -154,6 +157,61 @@ public final class PlayerInteractListener implements Listener {
         }
 
         return null;
+    }
+
+    private static boolean isSuppressingBlockUse(Player player) {
+        if (!player.isSneaking()) {
+            return false;
+        }
+        PlayerInventory inventory = player.getInventory();
+        if (inventory == null) {
+            return false;
+        }
+        return containsItem(inventory.getItemInMainHand()) || containsItem(inventory.getItemInOffHand());
+    }
+
+    private static boolean isHoldingMaterial(Player player, Material material) {
+        PlayerInventory inventory = player.getInventory();
+        if (inventory == null) {
+            return false;
+        }
+        ItemStack mainHand = inventory.getItemInMainHand();
+        if (containsItem(mainHand) && mainHand.getType() == material) {
+            return true;
+        }
+        ItemStack offHand = inventory.getItemInOffHand();
+        return containsItem(offHand) && offHand.getType() == material;
+    }
+
+    private static void handleRespawnAnchorInteract(Player player, World world, Block interactBlock) {
+        if (isSuppressingBlockUse(player)) {
+            return;
+        }
+        Config config = Config.getConfig(world);
+        BlockData blockData = interactBlock.getBlockData();
+        if (config.PLAYER_INTERACTIONS && FarmControlEngine.active().shouldLogPlayerInteraction(
+                world, interactBlock.getX(), interactBlock.getY(), interactBlock.getZ(), player.getName(), Material.RESPAWN_ANCHOR)) {
+            Queue.queuePlayerInteraction(player.getName(), interactBlock.getLocation(), Material.RESPAWN_ANCHOR, blockData.getAsString());
+        }
+        if (config.EXPLOSIONS && (!(blockData instanceof RespawnAnchor) || ((RespawnAnchor) blockData).getCharges() > 0)) {
+            BlockExplodeListener.recordBlockDetonator(interactBlock, player.getName());
+        }
+        if (config.BLOCK_PLACE && blockData instanceof RespawnAnchor) {
+            RespawnAnchor anchor = (RespawnAnchor) blockData;
+            int beforeCharges = anchor.getCharges();
+            if (beforeCharges < anchor.getMaximumCharges() && isHoldingMaterial(player, Material.GLOWSTONE)) {
+                BlockState before = interactBlock.getState();
+                String user = player.getName();
+                Scheduler.runTask(CoreProtect.getInstance(), () -> {
+                    BlockState after = interactBlock.getState();
+                    BlockData afterData = after.getBlockData();
+                    if (after.getType() == Material.RESPAWN_ANCHOR && afterData instanceof RespawnAnchor
+                            && ((RespawnAnchor) afterData).getCharges() == beforeCharges + 1) {
+                        Queue.queueBlockPlace(user, before, Material.RESPAWN_ANCHOR, before, Material.RESPAWN_ANCHOR, -1, 0, afterData.getAsString());
+                    }
+                }, before.getLocation());
+            }
+        }
     }
 
     private static boolean isLecternBook(ItemStack itemStack) {
@@ -495,8 +553,8 @@ public final class PlayerInteractListener implements Listener {
             if (event.getAction().equals(Action.RIGHT_CLICK_BLOCK) && block != null) {
                 final Material type = block.getType();
                 if (event.useInteractedBlock() != Event.Result.DENY) {
-                    if (type == Material.RESPAWN_ANCHOR || type.name().endsWith("_BED")) {
-                        net.coreprotect.listener.block.BlockExplodeListener.recordBlockDetonator(block, player.getName());
+                    if (type.name().endsWith("_BED")) {
+                        BlockExplodeListener.recordBlockDetonator(block, player.getName());
                     }
                     boolean isCake = false;
 
@@ -546,6 +604,11 @@ public final class PlayerInteractListener implements Listener {
                                     }
                                 }, block.getLocation());
                             }
+                        }
+                    }
+                    else if (type == Material.RESPAWN_ANCHOR) {
+                        if (event.getHand() == EquipmentSlot.HAND) {
+                            handleRespawnAnchorInteract(player, world, block);
                         }
                     }
                     else if (BlockGroup.INTERACT_BLOCKS.contains(type)) {

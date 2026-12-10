@@ -231,7 +231,7 @@ public final class BlockExplodeListener extends Queue implements Listener {
     }
 
     private record DetonatorKey(UUID world, int x, int y, int z, Material type) {}
-    private record Detonator(long tick, String actor) {}
+    private record Detonator(long tick, String actor, BlockState anchor) {}
 
     private static final com.github.benmanes.caffeine.cache.Cache<DetonatorKey, Detonator> BLOCK_DETONATORS = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
             .maximumSize(4096)
@@ -248,10 +248,10 @@ public final class BlockExplodeListener extends Queue implements Listener {
             return;
         }
         Material type = block.getType();
-        if (!isDetonatingType(type) || !shouldAttributeExplosionToPlayer()) return;
+        if (!isDetonatingType(type) || (type != Material.RESPAWN_ANCHOR && !shouldAttributeExplosionToPlayer())) return;
         World world = block.getWorld();
         BLOCK_DETONATORS.put(detonatorKey(world, block.getX(), block.getY(), block.getZ(), type, block.getBlockData()),
-                new Detonator(world.getGameTime(), playerName));
+                new Detonator(world.getGameTime(), playerName, type == Material.RESPAWN_ANCHOR ? block.getState() : null));
     }
 
     static String consumeBlockDetonator(BlockState exploded) {
@@ -284,8 +284,23 @@ public final class BlockExplodeListener extends Queue implements Listener {
         if (!Config.getConfig(world).EXPLOSIONS || !BukkitAdapter.ADAPTER.shouldLogExplosion(event)) {
             return;
         }
-        Material eventMaterial = BukkitAdapter.ADAPTER.getExplodedBlock(event);
-        String detonator = consumeBlockDetonator(event.getExplodedBlockState());
+        BlockState explodedState;
+        try {
+            explodedState = event.getExplodedBlockState();
+        }
+        catch (LinkageError | UnsupportedOperationException unavailable) {
+            explodedState = event.getBlock().getState();
+        }
+        if (explodedState == null || BlockUtils.isAir(explodedState.getType())) {
+            Block origin = event.getBlock();
+            DetonatorKey key = new DetonatorKey(world.getUID(), origin.getX(), origin.getY(), origin.getZ(), Material.RESPAWN_ANCHOR);
+            Detonator cached = BLOCK_DETONATORS.getIfPresent(key);
+            if (cached != null && cached.tick() == world.getGameTime()) {
+                explodedState = cached.anchor();
+            }
+        }
+        Material eventMaterial = explodedState == null ? null : explodedState.getType();
+        String detonator = consumeBlockDetonator(explodedState);
         String user = shouldAttributeExplosionToPlayer() ? detonator : null;
         if (user == null || user.isEmpty()) {
             user = "#explosion";
@@ -302,7 +317,6 @@ public final class BlockExplodeListener extends Queue implements Listener {
         // Vanilla removes the exploded Bed / Respawn Anchor before firing BlockExplodeEvent,
         // so log its pre-explosion BlockState if it is not already present in blockList().
         try {
-            BlockState explodedState = event.getExplodedBlockState();
             if (explodedState != null && !BlockUtils.isAir(explodedState.getType())) {
                 Block explodedBlock = event.getBlock();
                 boolean alreadyInList = false;

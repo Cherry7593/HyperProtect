@@ -112,14 +112,12 @@ public class PluginInitializationService {
             if (start) {
                 new ListenerHandler(plugin);
 
-                // Display startup messages
-                displayStartupMessages(plugin);
-
                 // Start background services (starts Consumer last so pre-consumer failures stay clean)
                 startBackgroundServices(plugin);
 
                 // Mark runtime activated only after listeners and background services are live
                 runtime.markEnabled();
+                displayStartupMessages(plugin);
 
                 // Start metrics
                 enableMetrics(plugin);
@@ -239,6 +237,11 @@ public class PluginInitializationService {
             Consumer.shutdownCleanup();
         }
         runtime.markEnableFailed();
+        TickTimeMonitor.shutdown();
+        CacheHandler.stopThread(2000L);
+        NetworkHandler.stopThreads(2000L);
+        UpdateCheckService.reset();
+        BaseInspector.shutdown();
         ErrorReporter.abortOnStartupFailure();
         CoreProtectRuntime.unbindActive(runtime);
     }

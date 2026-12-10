@@ -402,7 +402,7 @@ public class PaperHandler extends PaperAdapter {
         try {
             side = sign.getInteractableSideFor(player);
         }
-        catch (NoSuchMethodError e) {
+        catch (LinkageError e) {
             missingSignInteractableSide = true;
             return null;
         }

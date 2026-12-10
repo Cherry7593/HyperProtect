@@ -25,12 +25,14 @@ public final class CauldronLevelChangeListener implements Listener {
         Block block = event.getBlock();
         World world = block.getWorld();
         Config config = Config.getConfig(world);
-        if (!config.BLOCK_PLACE && !config.BUCKETS) {
+        ChangeReason reason = event.getReason();
+        boolean bucket = reason == ChangeReason.BUCKET_FILL || reason == ChangeReason.BUCKET_EMPTY;
+        if (bucket ? !config.BUCKETS : !config.BLOCK_PLACE) {
             return;
         }
         FarmControlConfig farmConfig = FarmControlConfig.active();
         if (event.getEntity() == null) {
-            if (!farmConfig.isCauldronNaturalChange()) {
+            if (!config.UNKNOWN_LOGGING || !farmConfig.isCauldronNaturalChange()) {
                 return;
             }
         }
@@ -44,7 +46,7 @@ public final class CauldronLevelChangeListener implements Listener {
             return;
         }
 
-        String actor = resolveActor(event.getEntity(), event.getReason());
+        String actor = resolveActor(event.getEntity(), reason);
         Queue.queueBlockPlace(actor, before, before.getType(), before, after.getType(), -1, 0, after.getBlockData().getAsString());
     }
 
