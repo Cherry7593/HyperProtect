@@ -49,10 +49,21 @@ public class EntityUtils {
                 }
             }
         }
-        if (entity instanceof Projectile && ((Projectile) entity).getShooter() instanceof BlockProjectileSource) {
+        Entity source = getEntitySource(entity);
+        if (isBlockProjectileSource(source)) {
             return "#dispenser";
         }
-        return getDirectEntityUser(getEntitySource(entity));
+        return getDirectEntityUser(source);
+    }
+
+    private static boolean isBlockProjectileSource(Entity entity) {
+        if (entity instanceof Projectile) {
+            return ((Projectile) entity).getShooter() instanceof BlockProjectileSource;
+        }
+        if (entity instanceof AreaEffectCloud) {
+            return ((AreaEffectCloud) entity).getSource() instanceof BlockProjectileSource;
+        }
+        return false;
     }
 
     public static String getDirectEntityUser(Entity entity) {
